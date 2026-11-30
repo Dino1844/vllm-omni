@@ -473,6 +473,10 @@ class PinnedModuleStager:
         self._device_storages: list[torch.Tensor] = []
         self._restore_masters()
 
+    @property
+    def additional_device_storage_bytes(self) -> int:
+        return 0 if self._device_storages else sum(group.master.nbytes for group in self._groups)
+
     @staticmethod
     def _snapshot_groups(
         modules: tuple[nn.Module, ...],

@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from types import MethodType
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -588,6 +589,33 @@ def _offload_pipeline(monkeypatch):
         pipeline.audio_decoder,
     ) = components
     return pipeline, stagers
+
+
+@pytest.mark.parametrize(
+    ("free", "load_oom", "managed"), [(20, False, False), (8, False, False), (20, True, False), (8, False, True)]
+)
+def test_text_encoder_stages_only_unmanaged_dit_when_needed(monkeypatch, free, load_oom, managed):
+    pipe, stagers = _offload_pipeline(monkeypatch)
+    pipe.device_str = "cuda:0"
+    pipe._text_encoder_tp = 8
+    pipe._dit_needs_restore = pipe._transformer_is_hsdp = False
+    pipe._transformer_is_layerwise_offloaded = managed
+    pipe._offload_aux_after_use = True
+    stagers[0].additional_device_storage_bytes = 8
+    if load_oom:
+        stagers[0].load.side_effect = [torch.OutOfMemoryError("encoder staging"), None]
+    move = Mock()
+    monkeypatch.setattr(pipe.transformer, "to", move)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", Mock(return_value=free))
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.empty_cache", Mock())
+
+    with ExitStack() as stage:
+        pipe._stage_text_encoder(stage, workspace_bytes=2)
+
+    expected = [call("cpu"), call(pipe.device_str)] if not managed and (free < 10 or load_oom) else []
+    assert move.call_args_list == expected
+    assert stagers[0].load.call_count == 1 + load_oom
+    stagers[0].offload.assert_called_once()
 
 
 class _FakeLayerwiseHook:

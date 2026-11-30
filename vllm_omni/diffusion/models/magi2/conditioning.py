@@ -18,7 +18,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 from tokenizers import Regex, pre_tokenizers
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, BatchEncoding
 
 
 def _strip_empty(obj: Any) -> Any:
@@ -252,7 +252,7 @@ class Magi2Qwen35TextEncoder(nn.Module):
         )
         self.text_model.eval().requires_grad_(False)
 
-    def _tokenize(self, prompt: str, *, offsets: bool = False):
+    def tokenize(self, prompt: str, *, offsets: bool = False) -> BatchEncoding:
         return self.tokenizer(
             [normalize_prompt(prompt)],
             return_tensors="pt",
@@ -266,7 +266,7 @@ class Magi2Qwen35TextEncoder(nn.Module):
         if not target:
             return None
         normalized = normalize_prompt(prompt)
-        offsets = self._tokenize(prompt, offsets=True)["offset_mapping"][0]
+        offsets = self.tokenize(prompt, offsets=True)["offset_mapping"][0]
         start = normalized.find(target)
         if start < 0:
             return None
@@ -296,9 +296,20 @@ class Magi2Qwen35TextEncoder(nn.Module):
                 embeddings.append(text_features.new_zeros(text_features.shape[-1]))
         return torch.stack(embeddings)
 
-    @torch.inference_mode()
+    def estimate_workspace_bytes(self, inputs: tuple[BatchEncoding, ...]) -> int:
+        lengths = [tokens["input_ids"].numel() for tokens in inputs]
+        config = self.text_model.config
+        # Only one prompt holds every layer's hidden state at a time.
+        # Earlier prompts retain their output embeddings.
+        hidden_tokens = max(lengths, default=0) * config.num_hidden_layers + sum(lengths)
+        hidden_bytes = hidden_tokens * config.hidden_size * self.text_model.embed_tokens.weight.element_size()
+        return hidden_bytes + 2 * 1024**3  # Heuristic allowance for kernel and collective buffers.
+
     def encode(self, prompt: str) -> torch.Tensor:
-        inputs = self._tokenize(prompt)
+        return self.encode_tokens(self.tokenize(prompt))
+
+    @torch.inference_mode()
+    def encode_tokens(self, inputs: BatchEncoding) -> torch.Tensor:
         device = next(self.text_model.parameters()).device
         inputs = inputs.to(device)
         outputs = self.text_model(
