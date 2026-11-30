@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from itertools import chain
 from typing import Any
 
 import torch
@@ -305,13 +306,23 @@ class Magi2Qwen35TextEncoder(nn.Module):
         hidden_bytes = hidden_tokens * config.hidden_size * self.text_model.embed_tokens.weight.element_size()
         return hidden_bytes + 2 * 1024**3  # Heuristic allowance for kernel and collective buffers.
 
+    def weight_storage_bytes(self) -> int:
+        """Count unique parameter and buffer storage before staging packs it."""
+        storages = set()
+        for tensor in chain(self.parameters(), self.buffers()):
+            storage = tensor.untyped_storage()
+            storages.add((tensor.device, storage.data_ptr(), storage.nbytes()))
+        return sum(size for _, _, size in storages)
+
+    def prepare_tokens(self, inputs: BatchEncoding) -> BatchEncoding:
+        """Copy tokens to the encoder device and keep the CPU inputs for a retry."""
+        return BatchEncoding(dict(inputs)).to(next(self.text_model.parameters()).device)
+
     def encode(self, prompt: str) -> torch.Tensor:
-        return self.encode_tokens(self.tokenize(prompt))
+        return self.encode_tokens(self.prepare_tokens(self.tokenize(prompt)))
 
     @torch.inference_mode()
     def encode_tokens(self, inputs: BatchEncoding) -> torch.Tensor:
-        device = next(self.text_model.parameters()).device
-        inputs = inputs.to(device)
         outputs = self.text_model(
             input_ids=inputs["input_ids"],
             attention_mask=inputs["attention_mask"],
