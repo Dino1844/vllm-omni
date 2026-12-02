@@ -427,6 +427,13 @@ The server streams source files to temporary request-scoped storage and removes
 them after synchronous or asynchronous generation finishes. Models that do not
 declare latent-mask editing support reject these fields.
 
+With `--kv-isolate`, H3 rejects latent-mask editing during denoise preparation
+with HTTP 400. In a DLO AllGather wave, the other requests receive a retryable
+failure before any rank starts denoising.
+
+> 启用 `--kv-isolate` 时，H3 在准备去噪阶段拒绝潜变量掩码编辑并返回 HTTP 400。
+> 在 DLO AllGather 同轮并发中，其他请求会在各 rank 开始去噪前收到重试提示。
+
 ### MiniMax H3 Regenerate
 
 A server started with the
@@ -558,6 +565,14 @@ curl -s http://localhost:8091/v1/videos \
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+- MiniMax H3 rejects `continue_from` before scheduling when DLO AllGather
+  serves requests with rank-local conditioning. A source from a concurrent
+  wave is cached by its generating worker. Every rank would need the source
+  to continue it. Use the in-request latent-tail continuation on this layout.
+
+> DLO AllGather 让各 rank 独立准备请求条件时，H3 会在入队前拒绝 `continue_from`。
+> 同轮生成的源视频只缓存于生成它的 worker，跨请求续写却需要每个参与的 rank 都能读取源 latent。
+> 在此布局中，可以使用同一请求内的长视频续写。
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 

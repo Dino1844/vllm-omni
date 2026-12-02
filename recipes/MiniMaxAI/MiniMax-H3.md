@@ -198,6 +198,10 @@ conditioning across those ranks.
 The `quality=high` Cache-DiT profile is unavailable with DP AllGather
 because it can skip different weight collectives on different ranks.
 
+Deployments with rank-local conditioning and DP AllGather reject
+[`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests)
+before scheduling. Use in-request long-video continuation on this layout.
+
 #### 分布式逐层卸载下的 DP 请求（中文）
 
 启用 DiT AllGather 且每个 DP 副本只有一个 rank 时，MiniMax H3 可以在同一轮中生成不同的视频。
@@ -210,6 +214,9 @@ H3 每轮处理一条请求，参与这条请求的 rank 共用生成条件。
 
 DP AllGather 要求各 rank 执行相同的权重通信。由于各 rank 的缓存命中可能跳过不同的通信步骤，
 此配置禁用 `quality=high` 对应的 Cache-DiT 加速方案。
+
+各 rank 独立准备请求条件的 DP AllGather 部署会在入队前拒绝 `continue_from`。
+在此布局中，可以使用同一请求内的长视频续写。
 
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 

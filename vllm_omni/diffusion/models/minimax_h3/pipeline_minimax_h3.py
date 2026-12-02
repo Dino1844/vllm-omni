@@ -208,7 +208,7 @@ from .packed_tokens import (
 )
 from .pdd_lora import PDDSpec, load_minimax_h3_pdd_lora
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
-from .reference_isolation import reference_isolation_enabled
+from .reference_isolation import reference_isolation_enabled, validate_reference_isolation_inputs
 from .regenerate import (
     REGENERATE_DEFAULT_UPSCALE,
     REGENERATE_SUPPORTED_TASKS,
@@ -658,6 +658,12 @@ def get_minimax_h3_pre_process_func(
 
     def preprocess(request: OmniDiffusionRequest) -> OmniDiffusionRequest:
         extra = request.sampling_params.extra_args or {}
+        # 并发生成的源 latent 存在生成它的 worker 上。续写单独派发时也需要所有 rank 执行。
+        if rank_local and extra.get("continue_from") is not None:
+            raise OmniClientError(
+                "MiniMax H3 continue_from is unavailable with DLO AllGather and rank-local request conditioning. "
+                "Use in-request long-video continuation on this layout."
+            )
         task = extra.get("task")
         # 共享编码组件时，一个请求占一轮。组合模型用外部媒体且未指定 task 时也给独立键。
         if not rank_local or (combined and not local_media and task is None):
@@ -2934,6 +2940,12 @@ class MiniMaxH3Pipeline(
             )
             branch = inputs["branch"]
             transformer = self._transformer_for_task(task)
+            # 所有 rank 在进入去噪通信前收到掩码编辑与 KV 隔离冲突的状态。
+            validate_reference_isolation_inputs(
+                getattr(transformer, "od_config", None),
+                switches_layout=inputs.get("base_branch") is not None,
+                edits_latents=inputs["video_edit"] is not None or inputs["audio_edit"] is not None,
+            )
             # Each pass (including each output and hi-res refine) owns its cache.
             # Refine can change both the packed shape and the schedule length.
             registry = getattr(transformer, "_hook_registry", None)

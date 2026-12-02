@@ -31,7 +31,11 @@ from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .packed_sequence import MINIMAX_H3_SEQ_ALIGN
-from .reference_isolation import MiniMaxH3ReferenceIsolation, reference_isolation_enabled
+from .reference_isolation import (
+    MiniMaxH3ReferenceIsolation,
+    reference_isolation_enabled,
+    validate_reference_isolation_inputs,
+)
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
@@ -506,6 +510,12 @@ def minimax_h3_denoise_loop(
         raise ValueError("video/audio sigma schedules must have equal length")
     if len(sigmas_video) < 2:
         raise ValueError("sigma schedules need at least 2 entries")
+    # 直接调用去噪循环时也先校验，随后再分配参考隔离和去噪状态。
+    isolate_references = validate_reference_isolation_inputs(
+        getattr(model, "od_config", None),
+        switches_layout=base is not None,
+        edits_latents=video_edit is not None or audio_edit is not None,
+    )
     positive.prepare_reference_kv_sp_padding(model)
     # Keep CUDA/CPU on the reference path: its accuracy CI compares the
     # generated video against the official artifact. The table reuse is an
@@ -551,11 +561,7 @@ def minimax_h3_denoise_loop(
         if current_omni_platform.is_npu():
             base.prepare_rope_table(model)
     reference_isolation = None
-    if reference_isolation_enabled(getattr(model, "od_config", None)):
-        if base is not None:
-            raise ValueError("--kv-isolate does not support keep_steps reference-layout switching")
-        if video_edit is not None or audio_edit is not None:
-            raise ValueError("--kv-isolate does not support latent editing")
+    if isolate_references:
         reference_isolation = MiniMaxH3ReferenceIsolation(
             positive.img_pos[~positive.update_mask],
             sequence_rows=positive.seq_len,

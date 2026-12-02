@@ -151,6 +151,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
     # 两个 worker 各自生成可区分的条件。模型权重用替身，阶段同步使用真实进程组。
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.models.minimax_h3 import denoise_loop
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
@@ -232,6 +233,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                 lambda tokenizer, *, prompt, **kwargs: (torch.tensor([int(prompt)]), torch.tensor([0])),
             )
             model = module.MiniMaxH3Pipeline(od_config=config)
+            model.transformer.od_config = config
             assert any(source.prefix == "text_encoder." for source in model.weights_sources)
             model._component_on_device = nullcontext
             token = rank + 1
@@ -263,26 +265,17 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
             model.decode = lambda *args, **kwargs: (torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 1))
             weight_calls = []
 
-            def denoise(**kwargs):
-                # Drive a real collective only when all ranks reach the DiT.
-                # 用真实 all_reduce 标记进入去噪，检查输入无效时两个 rank 是否都停在此前。
+            def sample(*args, **kwargs):
+                # 保留真实的去噪准备流程，只用一次设备组通信代替采样器的 DiT 调用。
                 value = torch.ones(1)
                 dist.all_reduce(value, group=world.device_group)
                 assert value.item() == 2
                 weight_calls.append(value.item())
-                return module.minimax_h3_prepare_denoise_rows(
-                    positive=kwargs["positive"],
-                    initial_video_rows=kwargs["initial_video_rows"],
-                    initial_audio_rows=kwargs["initial_audio_rows"],
-                    keyframe_cond_rows=kwargs["keyframe_cond_rows"],
-                    audio_ref_rows=kwargs["audio_ref_rows"],
-                    device=device,
-                )
 
-            monkeypatch.setattr(module, "minimax_h3_denoise_loop", denoise)
+            monkeypatch.setattr(denoise_loop, "sampler_object", lambda _: SimpleNamespace(sample=sample))
 
             def prepare_request(raw_prompt, params):
-                # 依次让 rank 1 在参考媒体检查、首轮打包和续写第二个窗口打包时失败。
+                # 只给 rank 1 无效的输入，覆盖准备阶段、续写窗口以及掩码与 KV 隔离互斥。
                 mode = raw_prompt["mode"]
                 if mode == "invalid-reference" and rank == 1:
                     raise OmniClientError("invalid reference")
@@ -326,6 +319,12 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                             ),
                         ],
                     )
+                if mode == "kv-isolate-edit" and rank == 1:
+                    context.update(
+                        video_edit_clean_rows=torch.zeros(5, 96),
+                        video_edit_mask_rows=torch.full((5,), 0.5),
+                        video_edit_restore_mask_rows=torch.full((5,), 0.5),
+                    )
                 return context
 
             model._prepare_request_inputs = prepare_request
@@ -334,7 +333,9 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                 ("invalid-reference", "invalid reference", []),
                 ("short-pin", "seq_len 128 < used rows", []),
                 ("continuation-pin", "seq_len 128 < used rows", [2]),
+                ("kv-isolate-edit", "--kv-isolate does not support latent editing", [2]),
             ):
+                config.kv_isolate = mode == "kv-isolate-edit"
                 request = OmniDiffusionRequest({**prompt, "mode": mode}, sampling, f"{mode}-{rank}")
                 output = runner.execute_model(request)
                 if rank == 1:
@@ -449,6 +450,45 @@ def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, first_wave):
             scheduler.add_request(preprocess(request) if preprocess is not None else request)
         # Ref2VA 与文本请求走不同 DiT。首尾帧和文本请求能否同轮取决于部署布局。
         assert scheduler.schedule().scheduled_request_ids == (["text"] if other_id == "ref" else first_wave)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("parallel_kwargs", "use_allgather", "reject"),
+    [
+        ({}, True, True),
+        ({"text_encoder_tp_size": 2}, True, False),
+        ({}, False, False),
+    ],
+)
+def test_continue_from_admission_in_dlo_dp(tmp_path, parallel_kwargs, use_allgather, reject):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        model_class_name="MiniMaxH3Pipeline",
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, **parallel_kwargs),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=use_allgather,
+    )
+    preprocess = get_diffusion_pre_process_func(config)
+    request = OmniDiffusionRequest(
+        {"prompt": "Continue the source video"},
+        OmniDiffusionSamplingParams(seed=0, extra_args={"continue_from": "source-video-0"}),
+        "continuation",
+    )
+    if reject:
+        # 即使单独提交续写，入口也应明确报告布局限制，避免 worker 因缺少缓存才报错。
+        assert preprocess is not None
+        with pytest.raises(OmniClientError, match="continue_from.*DLO AllGather") as error:
+            preprocess(request)
+        assert error.value.status_code == 400
+    else:
+        assert (preprocess(request) if preprocess is not None else request) is request
 
 
 @pytest.mark.cpu
