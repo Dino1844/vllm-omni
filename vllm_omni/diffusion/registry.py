@@ -542,7 +542,10 @@ def resolve_diffusion_pipeline_cls(od_config: OmniDiffusionConfig) -> type | Non
     if uses_diffusers_adapter(od_config):
         return DiffusionModelRegistry._try_load_model_cls("DiffusersAdapterPipeline")
 
-    return DiffusionModelRegistry._try_load_model_cls(getattr(od_config, "model_class_name", None))
+    model_class_name = getattr(od_config, "model_class_name", None)
+    if model_class_name is None:
+        return None
+    return DiffusionModelRegistry._try_load_model_cls(model_class_name)
 
 
 def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:
@@ -633,7 +636,8 @@ def initialize_model(
     Raises:
         ValueError: If the model class is not found in the registry.
     """
-    model_class = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
+    model_name = od_config.model_class_name
+    model_class = DiffusionModelRegistry._try_load_model_cls(model_name) if model_name is not None else None
     if model_class is not None:
         _prepare_diffusion_quant_config(od_config, model_class)
         with set_current_diffusion_config(od_config):
@@ -904,6 +908,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "GlmImagePipeline": "get_glm_image_pre_process_func",
     "BooguImagePipeline": "get_boogu_image_pre_process_func",
     "BooguImageTurboPipeline": "get_boogu_image_pre_process_func",
+    "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
+    "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
     "QwenImageEditPipeline": "get_qwen_image_edit_pre_process_func",
     "QwenImageEditPlusPipeline": "get_qwen_image_edit_plus_pre_process_func",
     "QwenImage21Pipeline": "get_qwen_image_21_pre_process_func",
