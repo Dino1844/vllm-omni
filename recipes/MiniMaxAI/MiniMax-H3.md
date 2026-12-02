@@ -198,6 +198,19 @@ conditioning across those ranks.
 The `quality=high` Cache-DiT profile is unavailable with DP AllGather
 because it can skip different weight collectives on different ranks.
 
+#### 分布式逐层卸载下的 DP 请求（中文）
+
+启用 DiT AllGather 且每个 DP 副本只有一个 rank 时，MiniMax H3 可以在同一轮中生成不同的视频。
+每个 rank 编码自己收到的提示词和参考媒体。各 rank 使用同一套 DiT 和相同的去噪时间表，才能一起收集权重分片。
+
+文本编码器和 VAE 加载在 diffusion worker 中时，多请求同轮运行要求
+`--text-encoder-tp-size 1` 和 `--vae-patch-parallel-size 1`。
+如果部署使用文本编码器张量并行、VAE patch 并行，或每个 DP 副本包含多个 rank，
+H3 每轮处理一条请求，参与这条请求的 rank 共用生成条件。
+
+DP AllGather 要求各 rank 执行相同的权重通信。由于各 rank 的缓存命中可能跳过不同的通信步骤，
+此配置禁用 `quality=high` 对应的 Cache-DiT 加速方案。
+
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 
 For two PCIe consumer GPUs, combine TP2 with distributed layerwise offload

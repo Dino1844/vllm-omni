@@ -904,6 +904,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "GlmImagePipeline": "get_glm_image_pre_process_func",
     "BooguImagePipeline": "get_boogu_image_pre_process_func",
     "BooguImageTurboPipeline": "get_boogu_image_pre_process_func",
+    # H3 视频模型用现有的入队前钩子，把选择 DiT 所需的兼容键交给调度器。
     "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
     "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
     "QwenImageEditPipeline": "get_qwen_image_edit_pre_process_func",

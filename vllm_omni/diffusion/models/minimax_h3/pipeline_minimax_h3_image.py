@@ -457,6 +457,7 @@ class MiniMaxH3ImagePipeline(
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
 
+        # 图像 pipeline 的各 rank 合作完成同一请求，显式把已有的共享组传给条件 helper。
         self._conditioning_group = get_world_group() if torch.distributed.is_initialized() else None
         dit_group, rank, dit_world = _dit_rank_world(self._conditioning_group)
         self._dit_rank = rank
@@ -711,6 +712,7 @@ class MiniMaxH3ImagePipeline(
                 self.text_encoder.load_to_device()
                 hidden = self.text_encoder.encode_ids(ids, **vision)
             hidden = hidden[:text_len]
+        # 由组内 rank 0 提供文本特征，同一图像请求的其他 rank 在该条件组接收。
         hidden = _broadcast_tensor(
             hidden, dtype=torch.bfloat16, device=self.device, request_group=self._conditioning_group
         )

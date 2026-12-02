@@ -146,6 +146,7 @@ class MiniMaxH3QualityPolicy:
         num_inference_steps: int,
         extra_args: Mapping[str, Any] | None = None,
     ) -> MiniMaxH3QualityPlan:
+        # 从本次请求的 quality 和部署默认值解析 Cache-DiT 方案。
         if quality == "high":
             base_key = MINIMAX_H3_HIGH_CACHE_KEY
             base_config = _high_quality_cache_config()
@@ -157,6 +158,7 @@ class MiniMaxH3QualityPolicy:
                 raise OmniClientError("MiniMax H3 force-refresh arguments require an active Cache-DiT request target")
             return MiniMaxH3QualityPlan(cache_dit=None)
 
+        # 单个请求命中缓存会跳过部分 DiT 计算。同轮其他 rank 仍需要这些步骤的权重通信。
         if uses_rank_local_dp_concurrency(self._od_config):
             raise OmniClientError(
                 "MiniMax H3 Cache-DiT quality profiles cannot use DLO AllGather across data-parallel ranks. "

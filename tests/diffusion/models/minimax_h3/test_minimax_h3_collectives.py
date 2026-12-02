@@ -47,6 +47,7 @@ def _collective_worker(rank, rendezvous, backend):
         backend, init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
     )
     try:
+        # 给共享条件路径传入真实的进程组，验证同一请求的文本、媒体条件和异常能传到两个 rank。
         world = init_world_group([0, 1], rank, backend)
 
         class VisualCodec:
@@ -147,6 +148,7 @@ def _collective_worker(rank, rendezvous, backend):
 
 
 def _rank_local_dp_worker(rank, rendezvous, backend):
+    # 两个 worker 各自生成可区分的条件。模型权重用替身，阶段同步使用真实进程组。
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
@@ -175,23 +177,29 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
 
         class LocalVideoCodec(torch.nn.Module):
             def __init__(self, *args, **kwargs):
+                # 只建立测试用 Module，供真实 H3 初始化发现这个 VAE 组件。
                 super().__init__()
 
             def is_distributed_enabled(self):
+                # 此用例让每个 rank 自己完成视频编码。
                 return False
 
             def encode_video(self, frames):
+                # 用首个像素值标记 latent 来自哪条参考视频。
                 return torch.full((1, 96), float(frames[0, 0, 0, 0])), (1, 2, 2)
 
         class TextEncoder(torch.nn.Module):
             def __init__(self, *args, load_model, **kwargs):
                 super().__init__()
+                # 每个 rank 都必须实际走加载分支，才能独立编码自己的文本。
                 assert load_model
 
             def encode_ids(self, ids, **kwargs):
+                # 把 token 值保留在 embedding 里，断言可据此查出请求间串用。
                 return ids.reshape(-1, 1).to(torch.bfloat16).repeat(1, 5120)
 
         def prepare_encoder_inputs(raw_prompt, sampling, *, task, **kwargs):
+            # 用同一个请求标记构造文本和参考视频，使各自的条件可以独立检查。
             token = int(raw_prompt["prompt"])
             assert task == "ref2va"
             media = MiniMaxH3EncoderMediaInput(
@@ -227,6 +235,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
             assert any(source.prefix == "text_encoder." for source in model.weights_sources)
             model._component_on_device = nullcontext
             token = rank + 1
+            # 同一拓扑下给两个 rank 不同的标记，验证结果保留的是本地请求值。
             prompt = {"prompt": str(token), "multi_modal_data": {"video": ["ref.mp4"]}}
             sampling = OmniDiffusionSamplingParams(seed=0, extra_args={"task": "ref2va"})
             conditioning, _ = model._prepare_local_conditioning(prompt, sampling)
@@ -237,6 +246,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
             vote_groups = []
 
             def track_vote(outputs, value, *, group):
+                # 记录实际使用的组，同时执行原来的对象通信。
                 vote_groups.append(group)
                 return gather_object(outputs, value, group=group)
 
@@ -255,6 +265,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
 
             def denoise(**kwargs):
                 # Drive a real collective only when all ranks reach the DiT.
+                # 用真实 all_reduce 标记进入去噪，检查输入无效时两个 rank 是否都停在此前。
                 value = torch.ones(1)
                 dist.all_reduce(value, group=world.device_group)
                 assert value.item() == 2
@@ -271,6 +282,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
             monkeypatch.setattr(module, "minimax_h3_denoise_loop", denoise)
 
             def prepare_request(raw_prompt, params):
+                # 依次让 rank 1 在参考媒体检查、首轮打包和续写第二个窗口打包时失败。
                 mode = raw_prompt["mode"]
                 if mode == "invalid-reference" and rank == 1:
                     raise OmniClientError("invalid reference")
@@ -317,6 +329,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                 return context
 
             model._prepare_request_inputs = prepare_request
+            # 通过 runner 验证失败请求的 400 和同轮另一条请求的重试提示，并核对实际去噪次数。
             for mode, expected, calls in (
                 ("invalid-reference", "invalid reference", []),
                 ("short-pin", "seq_len 128 < used rows", []),
@@ -333,6 +346,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                 assert weight_calls == calls
 
             # The group can serve a valid wave after a later pass was rejected.
+            # 再提交一轮有效请求，证明上一轮出错后还能继续工作，且状态交换都走 CPU 组。
             request = OmniDiffusionRequest({**prompt, "mode": "valid"}, sampling, f"valid-{rank}")
             output = runner.execute_model(request)
             assert output.error is None
@@ -341,6 +355,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
             assert world.cpu_group is not world.device_group
             assert vote_groups and all(group is world.cpu_group for group in vote_groups)
 
+            # 共享文本编码器的部署仍初始化 TP2 组，覆盖独立条件模式以外的分支。
             shared_config = OmniDiffusionConfig(
                 model=config.model,
                 model_class_name=config.model_class_name,
@@ -360,6 +375,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
 
 
 def _run_collectives(tmp_path, backend, worker=_collective_worker):
+    # 启动两个 rank 并限制总等待时间。测试退出时回收仍在运行的子进程。
     context = mp.spawn(worker, args=(str(tmp_path / "rendezvous"), backend), nprocs=2, join=False)
     deadline = time.monotonic() + 150
     try:
@@ -380,6 +396,7 @@ def test_two_rank_conditioning_and_errors_gloo(tmp_path):
 
 @pytest.mark.cpu
 def test_dlo_dp_ranks_keep_their_own_prompt_and_video_reference(tmp_path):
+    # 只创建 Ref2VA 分区元数据，用双进程 Gloo 运行条件隔离和错误恢复用例。
     partition = tmp_path / "Ref2VA"
     partition.mkdir()
     (partition / "model_index.json").write_text(
@@ -399,6 +416,7 @@ def test_dlo_dp_ranks_keep_their_own_prompt_and_video_reference(tmp_path):
     ],
 )
 def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, first_wave):
+    # 走 registry、预处理和真实调度器，检查不同 DiT 以及共享编码布局会分到几轮。
     from PIL import Image
 
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
@@ -429,6 +447,7 @@ def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, first_wave):
                 request_id,
             )
             scheduler.add_request(preprocess(request) if preprocess is not None else request)
+        # Ref2VA 与文本请求走不同 DiT。首尾帧和文本请求能否同轮取决于部署布局。
         assert scheduler.schedule().scheduled_request_ids == (["text"] if other_id == "ref" else first_wave)
 
 
@@ -452,6 +471,7 @@ def test_object_collectives_use_the_cpu_group_and_tensor_collectives_keep_the_de
     input distribution, the media conditioning broadcast, the local-media
     error-status gather and the local-conditioning header broadcast.
     """
+    # 传入可区分的 CPU 组和设备组，观察每个 helper 实际把对象与张量发到哪里。
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
 
     device_group = object()
@@ -514,6 +534,7 @@ def test_object_collectives_use_the_cpu_group_and_tensor_collectives_keep_the_de
     drive(1, lambda: model._encode_local_media(object()))
     # The local-conditioning header broadcast: the rank-0 failure broadcast runs
     # first inside the method, so the header is its second object collective.
+    # 用组内 rank 1 走接收分支，捕获错误广播之后的条件元数据广播。
     world.rank_in_group = 1
     sampling = SimpleNamespace(extra_args={})
     drive(2, lambda: model._prepare_local_conditioning(None, sampling))

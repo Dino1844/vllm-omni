@@ -192,6 +192,7 @@ def _recording_release(events, releases):
 
 
 def test_forward_releases_video_after_quantization_and_before_next_seed(monkeypatch):
+    # 通过真实 forward 验证量化、释放和下一次去噪的先后顺序。测试只替换耗时的组件。
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
     # MiniMaxH3VideoVAE.decode_latent ends in frames.float(), so this is what
@@ -244,6 +245,7 @@ def test_forward_drops_the_decoded_video_before_the_next_seed_diffuses(monkeypat
     The whole point of this branch is that they are gone before the next seed
     reloads the DiT, and ``diffuse`` is where that reload happens.
     """
+    # 解码时记录弱引用，再在下一次去噪入口检查上一份浮点帧是否已经释放。
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
     decoded_refs: list[weakref.ref] = []
