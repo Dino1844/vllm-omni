@@ -152,11 +152,11 @@ def _collective_worker(rank, rendezvous, backend, rank_local_model):
 def _check_rank_local_dp(rank, backend, world, model_path):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.distributed import parallel_state
-    from vllm_omni.diffusion.models.minimax_h3 import denoise_loop
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
+    from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import PreparedEncoderInputs
@@ -171,17 +171,27 @@ def _check_rank_local_dp(rank, backend, world, model_path):
     )
     device = torch.device("cpu")
 
-    class DiT(torch.nn.Identity):
+    class DiT(torch.nn.Module):
         create_reference_kv_state = MiniMaxH3DiTModel.create_reference_kv_state
 
         def __init__(self, *args, **kwargs):
             super().__init__()
             self.attention_backend = "TORCH_SDPA"
+            self.calls = 0
             attention = SimpleNamespace(
                 _get_active_parallel_strategy=lambda: SimpleNamespace(name="none"),
                 attn_backend=SimpleNamespace(get_name=lambda: self.attention_backend),
             )
             self.blocks = [SimpleNamespace(attn=SimpleNamespace(attention=attention))]
+
+        def forward(self, *, x, audio_x, img_pos_info, audio_pos_info, **kwargs):
+            value = torch.ones(1)
+            dist.all_reduce(value, group=world.device_group)
+            assert value.item() == 2
+            self.calls += 1
+            return torch.zeros_like(x[0][img_pos_info["position_ids"]]), torch.zeros_like(
+                audio_x[0][audio_pos_info["position_ids"]]
+            )
 
     class LocalVideoCodec(torch.nn.Module):
         def __init__(self, *args, **kwargs):
@@ -234,6 +244,8 @@ def _check_rank_local_dp(rank, backend, world, model_path):
             lambda tokenizer, *, prompt, **kwargs: (torch.tensor([int(prompt)]), torch.tensor([0])),
         )
         model = module.MiniMaxH3Pipeline(od_config=config)
+        with pytest.raises(OmniClientError, match="shared request conditioning"):
+            model._quality_policy.resolve(quality="high", num_inference_steps=12)
         model.transformer.od_config = config
         assert any(source.prefix == "text_encoder." for source in model.weights_sources)
         model._component_on_device = nullcontext
@@ -260,18 +272,8 @@ def _check_rank_local_dp(rank, backend, world, model_path):
         runner.vllm_config = None
         runner.kv_transfer_manager = None
         runner.cache_backend = None
-        model.progress_bar = lambda **kwargs: nullcontext()
+        model.progress_bar = lambda **kwargs: nullcontext(SimpleNamespace(update=lambda: None))
         model.decode = lambda *args, **kwargs: (torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 1))
-        sample_calls = 0
-
-        def sample(*args, **kwargs):
-            nonlocal sample_calls
-            value = torch.ones(1)
-            dist.all_reduce(value, group=world.device_group)
-            assert value.item() == 2
-            sample_calls += 1
-
-        monkeypatch.setattr(denoise_loop, "sampler_object", lambda _: SimpleNamespace(sample=sample))
 
         def prepare_request(raw_prompt, params):
             mode = raw_prompt["mode"]
@@ -304,6 +306,11 @@ def _check_rank_local_dp(rank, backend, world, model_path):
             }
             if mode == "different-denoise-schedule" and rank == 1:
                 context["video_shift"] = 18.0
+            if mode == "locked-audio":
+                rows = torch.zeros(2 * context["audio_t"], 32)
+                if rank == 1:
+                    rows[0, 0] = float("nan")
+                context["locked_audio_rows"] = rows
             if mode == "continuation-pin":
                 later_text_len = 130 if rank == 1 else text_len
                 context.update(
@@ -343,20 +350,21 @@ def _check_rank_local_dp(rank, backend, world, model_path):
             return context
 
         model._prepare_request_inputs = prepare_request
-        for mode, expected, expected_samples in (
+        for mode, expected, expected_steps in (
             ("invalid-reference", "reference image", 0),
             ("different-denoise-schedule", "incompatible plans at denoise preparation", 0),
             ("short-pin", "seq_len 128 < used rows", 0),
-            ("continuation-pin", "seq_len 128 < used rows", 1),
+            ("continuation-pin", "seq_len 128 < used rows", 4),
             ("kv-isolate-edit", "--kv-isolate does not support latent editing", 0),
             ("reference-kv-backend", "pure Ulysses", 0),
+            ("locked-audio", "driving audio rows must be finite", 0),
         ):
             config.kv_isolate = mode in ("kv-isolate-edit", "reference-kv-backend")
             model.transformer.attention_backend = "FASTVIDEO_VSA" if mode == "reference-kv-backend" else "TORCH_SDPA"
             request = OmniDiffusionRequest({**prompt, "mode": mode}, sampling, f"{mode}-{rank}")
-            samples_before = sample_calls
+            steps_before = model.transformer.calls
             output = runner.execute_model(request)
-            assert sample_calls - samples_before == expected_samples, mode
+            assert model.transformer.calls - steps_before == expected_steps, mode
             assert output.error is not None, mode
             if mode == "different-denoise-schedule":
                 assert output.error_status_code is None
@@ -371,12 +379,12 @@ def _check_rank_local_dp(rank, backend, world, model_path):
         config.kv_isolate = False
         model.transformer.attention_backend = "TORCH_SDPA"
         request = OmniDiffusionRequest({**prompt, "mode": "valid"}, sampling, f"valid-{rank}")
-        samples_before = sample_calls
+        steps_before = model.transformer.calls
         output = runner.execute_model(request)
         assert output.error is None
         assert output.output is not None
         assert model._latent_clip_cache.get(request.request_id) is None
-        assert sample_calls - samples_before == 1
+        assert model.transformer.calls - steps_before == 4
         assert world.cpu_group is not world.device_group
         assert vote_groups and all(group is world.cpu_group for group in vote_groups)
 
@@ -394,6 +402,7 @@ def _check_rank_local_dp(rank, backend, world, model_path):
         monkeypatch.setattr(module.current_omni_platform, "dist_backend", backend)
         shared_model = module.MiniMaxH3Pipeline(od_config=shared_config)
         assert shared_model.text_encoder_group.world_size == 2
+        assert shared_model._quality_policy.resolve(quality="high", num_inference_steps=12).cache_dit is not None
 
 
 def _run_collectives(tmp_path, backend, *, rank_local_model=None):

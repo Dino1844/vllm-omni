@@ -203,8 +203,11 @@ can batch text and first-frame requests when their actual window boundaries
 match. With an external encoder, H3 uses the frame count in the inline header
 or schedules the windowed request alone if the frame count is unavailable.
 
-The `quality=high` Cache-DiT profile is unavailable with DP AllGather
-because it can skip different weight collectives on different ranks.
+With DiT DP AllGather, request-level `quality=high` supports one rank per
+DiT replica when all replicas share conditioning for one request, for example
+with text encoder TP2. Use the default `cache_backend=none` at startup.
+Independent requests and multi-rank DiT replicas still require `quality=lossless`
+or the default uncached profile.
 
 Deployments with rank-local conditioning and DP AllGather reject
 [`continue_from`](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests)

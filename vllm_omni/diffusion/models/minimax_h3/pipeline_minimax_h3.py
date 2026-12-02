@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 
 import numpy as np
 import torch
@@ -610,15 +610,19 @@ def _minimax_h3_output_seeds(seed: int, num_outputs: int) -> list[int]:
     return [int(seed) + output_index for output_index in range(int(num_outputs))]
 
 
-def _uses_rank_local_conditioning(od_config: OmniDiffusionConfig) -> bool:
+def _dlo_conditioning_layout(
+    od_config: OmniDiffusionConfig,
+) -> Literal["rank_local", "shared_single_rank_dit", "shared_multi_rank_dit"] | None:
+    if not uses_rank_local_dp_concurrency(od_config) or od_config.parallel_config.hsdp_data_parallel:
+        return None
     parallel = od_config.parallel_config
-    return (
-        uses_rank_local_dp_concurrency(od_config)
-        and parallel.data_parallel_size == parallel.world_size
-        and not parallel.hsdp_data_parallel
-        and (not od_config.model_loaded.get("text_encoder", True) or parallel.text_encoder_tp_size == 1)
-        and (not od_config.model_loaded.get("vae_decoder", True) or parallel.vae_patch_parallel_size == 1)
-    )
+    if parallel.data_parallel_size != parallel.world_size:
+        return "shared_multi_rank_dit"
+    if (od_config.model_loaded.get("text_encoder", True) and parallel.text_encoder_tp_size != 1) or (
+        od_config.model_loaded.get("vae_decoder", True) and parallel.vae_patch_parallel_size != 1
+    ):
+        return "shared_single_rank_dit"
+    return "rank_local"
 
 
 def _inline_encoder_header(prompt: object) -> tuple[str, int] | None:
@@ -644,9 +648,10 @@ def get_minimax_h3_pre_process_func(
     od_config: OmniDiffusionConfig,
 ) -> Callable[[OmniDiffusionRequest], OmniDiffusionRequest] | None:
     """Describe the DiT path to the scheduler before it builds a DLO wave."""
-    if not uses_rank_local_dp_concurrency(od_config) or od_config.parallel_config.hsdp_data_parallel:
+    layout = _dlo_conditioning_layout(od_config)
+    if layout is None:
         return None
-    rank_local = _uses_rank_local_conditioning(od_config)
+    rank_local = layout == "rank_local"
     model = str(od_config.model)
     partition = _minimax_h3_partition_for_task(od_config.task_type, model)
     combined = partition == "combined" and not is_minimax_h3_modular(model, od_config.revision)
@@ -1274,11 +1279,12 @@ class MiniMaxH3Pipeline(
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
         world_group = get_world_group() if dist.is_initialized() else None
-        if (
-            world_group is not None
-            and self._supports_rank_local_conditioning
-            and _uses_rank_local_conditioning(od_config)
-        ):
+        layout = (
+            _dlo_conditioning_layout(od_config)
+            if world_group is not None and self._supports_rank_local_conditioning
+            else None
+        )
+        if layout == "rank_local":
             self._dlo_dp_group = world_group
         else:
             self._conditioning_group = world_group
@@ -1717,7 +1723,10 @@ class MiniMaxH3Pipeline(
             elif offloads_text_encoder:
                 _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
 
-        self._quality_policy = MiniMaxH3QualityPolicy(od_config)
+        self._quality_policy = MiniMaxH3QualityPolicy(
+            od_config,
+            replicated_dits_share_request=layout == "shared_single_rank_dit",
+        )
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
         clip_capacity = latent_cache_clips(od_config.additional_config)
         self._latent_clip_cache = LatentClipCache(0 if self._dlo_dp_group is not None else clip_capacity)
@@ -2740,6 +2749,8 @@ class MiniMaxH3Pipeline(
                 raise OmniClientError(f"MiniMax H3 driving audio rows must have shape {expected}")
             branch.locked_audio_rows = locked_audio_rows.to(device=self.device, dtype=torch.float32)
             initial_audio = branch.locked_audio_rows.cpu().clone()
+            if not torch.isfinite(initial_audio).all():
+                raise OmniClientError("MiniMax H3 driving audio rows must be finite")
 
         audio_anchor = audio_condition
         if audio_anchor is not None:

@@ -135,8 +135,9 @@ class MiniMaxH3QualityPolicy:
     The pipeline owns applying the resulting target at the request boundary.
     """
 
-    def __init__(self, od_config: Any) -> None:
+    def __init__(self, od_config: Any, *, replicated_dits_share_request: bool = False) -> None:
         self._od_config = od_config
+        self._replicated_dits_share_request = replicated_dits_share_request
         self._configured_backend = str(getattr(od_config, "cache_backend", "none") or "none").lower()
 
     def resolve(
@@ -157,9 +158,10 @@ class MiniMaxH3QualityPolicy:
                 raise OmniClientError("MiniMax H3 force-refresh arguments require an active Cache-DiT request target")
             return MiniMaxH3QualityPlan(cache_dit=None)
 
-        if uses_rank_local_dp_concurrency(self._od_config):
+        if uses_rank_local_dp_concurrency(self._od_config) and not self._replicated_dits_share_request:
             raise OmniClientError(
-                "MiniMax H3 Cache-DiT quality profiles cannot use DLO AllGather across data-parallel ranks. "
+                "MiniMax H3 Cache-DiT quality profiles with DLO AllGather across data-parallel ranks "
+                "require one DiT rank per replica and shared request conditioning. "
                 "Use quality=lossless or rank-local weight transfer."
             )
 
