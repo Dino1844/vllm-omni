@@ -723,7 +723,9 @@ class DiffusionWorker:
         Graph-captured paths are safe: their eager warm-up runs before capture, so capture only
         sees cache hits.
         """
-        od_config = getattr(self, "od_config", None)
+        od_config: OmniDiffusionConfig | None = getattr(self, "od_config", None)
+        if od_config is None:
+            return nullcontext()
         enabled = self.__dict__.get("_flashinfer_autotune_on")
         if enabled is None:
             enabled = self._flashinfer_autotune_on = _flashinfer_autotune_wanted(od_config)

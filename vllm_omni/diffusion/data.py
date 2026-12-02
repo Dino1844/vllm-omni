@@ -55,6 +55,8 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
+
 # Import after TYPE_CHECKING to avoid circular imports at runtime
 # The actual import is deferred to __post_init__ to avoid import order issues
 
@@ -1437,6 +1439,8 @@ class OmniDiffusionConfig:
 
     def __post_init__(self):
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
+
+        self.weight_sharing: SharedWeightGroupConfig | None = None
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
             raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {self.dlo_chunk_size_mb!r}")
