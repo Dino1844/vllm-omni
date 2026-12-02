@@ -31,7 +31,7 @@ _OBJECT_COLLECTIVE_NAMES = frozenset(
 )
 
 
-def _collective_worker(rank, rendezvous, backend):
+def _collective_worker(rank, rendezvous, backend, rank_local_model):
     from vllm_omni.diffusion.distributed.parallel_state import init_world_group
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
     from vllm_omni.errors import OmniClientError
@@ -142,11 +142,13 @@ def _collective_worker(rank, rendezvous, backend):
             model._prepare_local_conditioning({"prompt": ""}, sampling)
         model.video_vae.fail = False
         assert model._encode_local_media(media).visual_condition_shapes == ((1, 2, 2), (1, 2, 2))
+        if rank_local_model is not None:
+            _check_rank_local_dp(rank, backend, world, rank_local_model)
     finally:
         dist.destroy_process_group()
 
 
-def _rank_local_dp_worker(rank, rendezvous, backend):
+def _check_rank_local_dp(rank, backend, world, model_path):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.minimax_h3 import denoise_loop
@@ -159,238 +161,243 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import PreparedEncoderInputs
 
-    torch.set_num_threads(1)
-    dist.init_process_group(
-        backend, init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    config = OmniDiffusionConfig(
+        model=model_path,
+        model_class_name="MiniMaxH3Pipeline",
+        task_type="ref2va",
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
     )
-    try:
-        config = OmniDiffusionConfig(
-            model=os.path.dirname(rendezvous),
-            model_class_name="MiniMaxH3Pipeline",
-            task_type="ref2va",
-            parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+    device = torch.device("cpu")
+
+    class DiT(torch.nn.Identity):
+        create_reference_kv_state = MiniMaxH3DiTModel.create_reference_kv_state
+
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.attention_backend = "TORCH_SDPA"
+            attention = SimpleNamespace(
+                _get_active_parallel_strategy=lambda: SimpleNamespace(name="none"),
+                attn_backend=SimpleNamespace(get_name=lambda: self.attention_backend),
+            )
+            self.blocks = [SimpleNamespace(attn=SimpleNamespace(attention=attention))]
+
+    class LocalVideoCodec(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+        def is_distributed_enabled(self):
+            return False
+
+        def encode_video(self, frames):
+            return torch.full((1, 96), float(frames[0, 0, 0, 0])), (1, 2, 2)
+
+    class TextEncoder(torch.nn.Module):
+        def __init__(self, *args, load_model, **kwargs):
+            super().__init__()
+            assert load_model
+
+        def encode_ids(self, ids, **kwargs):
+            return ids.reshape(-1, 1).to(torch.bfloat16).repeat(1, 5120)
+
+    def prepare_encoder_inputs(raw_prompt, sampling, *, task, **kwargs):
+        token = int(raw_prompt["prompt"])
+        assert task == "ref2va"
+        media = MiniMaxH3EncoderMediaInput(
+            task=task,
+            height=32,
+            width=32,
+            num_frames=22,
+            latent_t=5,
+            audio_t=10,
+            videos=(torch.full((4, 32, 32, 3), token, dtype=torch.uint8),),
+            video_audios=(None,),
+        )
+        return PreparedEncoderInputs(str(token), media, [], [], [], [])
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(parallel_state, "_WORLD", world)
+        monkeypatch.setattr(module, "get_local_device", lambda: device)
+        monkeypatch.setattr(module, "MiniMaxH3DiTModel", DiT)
+        monkeypatch.setattr(module, "MiniMaxH3VideoVAE", LocalVideoCodec)
+        monkeypatch.setattr(module, "MiniMaxH3AudioVAE", lambda *args, **kwargs: torch.nn.Identity())
+        monkeypatch.setattr(module, "MiniMaxH3Qwen3VLEncoder", TextEncoder)
+        monkeypatch.setattr(module, "_register_dlo_component_cache", lambda *args: None)
+        monkeypatch.setattr(module.Qwen2TokenizerFast, "from_pretrained", lambda *args, **kwargs: None)
+        processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
+        monkeypatch.setattr(module.Qwen3VLProcessor, "from_pretrained", lambda *args, **kwargs: processor)
+        monkeypatch.setattr(module, "prepare_encoder_inputs", prepare_encoder_inputs)
+        monkeypatch.setattr(
+            module,
+            "build_minimax_h3_presentation",
+            lambda tokenizer, *, prompt, **kwargs: (torch.tensor([int(prompt)]), torch.tensor([0])),
+        )
+        model = module.MiniMaxH3Pipeline(od_config=config)
+        model.transformer.od_config = config
+        assert any(source.prefix == "text_encoder." for source in model.weights_sources)
+        model._component_on_device = nullcontext
+        token = rank + 1
+        prompt = {"prompt": str(token), "multi_modal_data": {"video": ["ref.mp4"]}}
+        sampling = OmniDiffusionSamplingParams(seed=0, extra_args={"task": "ref2va"})
+        conditioning, _ = model._prepare_local_conditioning(prompt, sampling)
+        torch.testing.assert_close(conditioning.hidden_states, torch.full_like(conditioning.hidden_states, token))
+        torch.testing.assert_close(conditioning.visual_condition, torch.full((1, 96), float(token)))
+
+        gather_object = dist.all_gather_object
+        vote_groups = []
+
+        def track_vote(outputs, value, *, group):
+            vote_groups.append(group)
+            return gather_object(outputs, value, group=group)
+
+        monkeypatch.setattr(dist, "all_gather_object", track_vote)
+        monkeypatch.setattr(runner_module.current_omni_platform, "reset_peak_memory_stats", lambda: None)
+        runner = object.__new__(runner_module.DiffusionModelRunner)
+        runner.pipeline = model
+        runner.device = device
+        runner.od_config = config
+        runner.vllm_config = None
+        runner.kv_transfer_manager = None
+        runner.cache_backend = None
+        model.progress_bar = lambda **kwargs: nullcontext()
+        model.decode = lambda *args, **kwargs: (torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 1))
+        sample_calls = 0
+
+        def sample(*args, **kwargs):
+            nonlocal sample_calls
+            value = torch.ones(1)
+            dist.all_reduce(value, group=world.device_group)
+            assert value.item() == 2
+            sample_calls += 1
+
+        monkeypatch.setattr(denoise_loop, "sampler_object", lambda _: SimpleNamespace(sample=sample))
+
+        def prepare_request(raw_prompt, params):
+            mode = raw_prompt["mode"]
+            if mode == "invalid-reference" and rank == 1:
+                raise OmniClientError("invalid reference")
+            text_len = 130 if mode == "short-pin" and rank == 1 else 4
+            context = {
+                **dict.fromkeys(module._MINIMAX_H3_DENOISE_INPUT_KEYS),
+                "task": "ref2va",
+                "text_embeddings": torch.zeros((text_len, 5120), dtype=torch.bfloat16),
+                "text_tags": torch.ones(text_len, dtype=torch.long),
+                "seed": params.seed,
+                "latent_t": 5,
+                "latent_h": 2,
+                "latent_w": 2,
+                "audio_t": 10,
+                "num_frames": 22,
+                "num_steps": 4,
+                "video_shift": 12.0,
+                "audio_shift": 3.0,
+                "ref_blocks": [{"kind": "video", "ref_audio_t": 0, "latent_t": 1, "latent_h": 2, "latent_w": 2}],
+                "visual_condition": conditioning.visual_condition,
+                "visual_condition_shapes": [(1, 2, 2)],
+                "pad_seq_len": 128,
+                "num_outputs": 1,
+                "height": 32,
+                "width": 32,
+                "preencode_mp4": False,
+                "sampler": "euler",
+            }
+            if mode == "different-denoise-schedule" and rank == 1:
+                context["video_shift"] = 18.0
+            if mode == "continuation-pin":
+                later_text_len = 130 if rank == 1 else text_len
+                context.update(
+                    num_frames=39,
+                    latent_t=12,
+                    audio_t=65,
+                    continuation=(22, 5),
+                    continuation_text_conditioning=[
+                        (context["text_embeddings"], context["text_tags"]),
+                        (
+                            torch.zeros((later_text_len, 5120), dtype=torch.bfloat16),
+                            torch.ones(later_text_len, dtype=torch.long),
+                        ),
+                    ],
+                )
+            if mode == "kv-isolate-edit" and rank == 1:
+                context.update(
+                    video_edit_clean_rows=torch.zeros(5, 96),
+                    video_edit_mask_rows=torch.full((5,), 0.5),
+                    video_edit_restore_mask_rows=torch.full((5,), 0.5),
+                )
+            if mode == "reference-kv-backend":
+                context.update(
+                    task="fl2va" if rank == 1 else "t2va",
+                    ref_blocks=None,
+                    visual_condition=context["visual_condition"] if rank == 1 else None,
+                    visual_condition_shapes=[(1, 2, 2)] if rank == 1 else None,
+                    keyframe_frame_indices=[0] if rank == 1 else None,
+                )
+            if mode == "valid":
+                context["latent_cache_key"] = f"valid-{rank}"
+            return context
+
+        model._prepare_request_inputs = prepare_request
+        for mode, expected, expected_samples in (
+            ("invalid-reference", "invalid reference", 0),
+            ("different-denoise-schedule", "incompatible plans at denoise preparation", 0),
+            ("short-pin", "seq_len 128 < used rows", 0),
+            ("continuation-pin", "seq_len 128 < used rows", 1),
+            ("kv-isolate-edit", "--kv-isolate does not support latent editing", 0),
+            ("reference-kv-backend", "pure Ulysses", 0),
+        ):
+            config.kv_isolate = mode in ("kv-isolate-edit", "reference-kv-backend")
+            model.transformer.attention_backend = "FASTVIDEO_VSA" if mode == "reference-kv-backend" else "TORCH_SDPA"
+            request = OmniDiffusionRequest({**prompt, "mode": mode}, sampling, f"{mode}-{rank}")
+            samples_before = sample_calls
+            output = runner.execute_model(request)
+            assert sample_calls - samples_before == expected_samples, mode
+            assert output.error is not None, mode
+            if mode == "different-denoise-schedule":
+                assert output.error_status_code is None
+                assert expected in output.error
+            elif rank == 1:
+                assert output.error_status_code == 400
+                assert expected in output.error
+            else:
+                assert output.error_status_code is None
+                assert "Retry this request" in output.error
+
+        config.kv_isolate = False
+        model.transformer.attention_backend = "TORCH_SDPA"
+        request = OmniDiffusionRequest({**prompt, "mode": "valid"}, sampling, f"valid-{rank}")
+        samples_before = sample_calls
+        output = runner.execute_model(request)
+        assert output.error is None
+        assert output.output is not None
+        assert model._latent_clip_cache.get(request.request_id) is None
+        assert sample_calls - samples_before == 1
+        assert world.cpu_group is not world.device_group
+        assert vote_groups and all(group is world.cpu_group for group in vote_groups)
+
+        shared_config = OmniDiffusionConfig(
+            model=config.model,
+            model_class_name=config.model_class_name,
+            task_type=config.task_type,
+            parallel_config=DiffusionParallelConfig(
+                data_parallel_size=2, text_encoder_tp_size=2, vae_patch_parallel_size=2
+            ),
             enable_distributed_layerwise_offload=True,
             dlo_use_allgather=True,
         )
-        world = parallel_state.init_world_group([0, 1], rank, backend)
-        device = torch.device("cpu")
-
-        class DiT(torch.nn.Identity):
-            create_reference_kv_state = MiniMaxH3DiTModel.create_reference_kv_state
-
-            def __init__(self, *args, **kwargs):
-                super().__init__()
-                self.attention_backend = "TORCH_SDPA"
-                attention = SimpleNamespace(
-                    _get_active_parallel_strategy=lambda: SimpleNamespace(name="none"),
-                    attn_backend=SimpleNamespace(get_name=lambda: self.attention_backend),
-                )
-                self.blocks = [SimpleNamespace(attn=SimpleNamespace(attention=attention))]
-
-        class LocalVideoCodec(torch.nn.Module):
-            def __init__(self, *args, **kwargs):
-                super().__init__()
-
-            def is_distributed_enabled(self):
-                return False
-
-            def encode_video(self, frames):
-                return torch.full((1, 96), float(frames[0, 0, 0, 0])), (1, 2, 2)
-
-        class TextEncoder(torch.nn.Module):
-            def __init__(self, *args, load_model, **kwargs):
-                super().__init__()
-                assert load_model
-
-            def encode_ids(self, ids, **kwargs):
-                return ids.reshape(-1, 1).to(torch.bfloat16).repeat(1, 5120)
-
-        def prepare_encoder_inputs(raw_prompt, sampling, *, task, **kwargs):
-            token = int(raw_prompt["prompt"])
-            assert task == "ref2va"
-            media = MiniMaxH3EncoderMediaInput(
-                task=task,
-                height=32,
-                width=32,
-                num_frames=22,
-                latent_t=5,
-                audio_t=10,
-                videos=(torch.full((4, 32, 32, 3), token, dtype=torch.uint8),),
-                video_audios=(None,),
-            )
-            return PreparedEncoderInputs(str(token), media, [], [], [], [])
-
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(parallel_state, "_WORLD", world)
-            monkeypatch.setattr(module, "get_local_device", lambda: device)
-            monkeypatch.setattr(module, "MiniMaxH3DiTModel", DiT)
-            monkeypatch.setattr(module, "MiniMaxH3VideoVAE", LocalVideoCodec)
-            monkeypatch.setattr(module, "MiniMaxH3AudioVAE", lambda *args, **kwargs: torch.nn.Identity())
-            monkeypatch.setattr(module, "MiniMaxH3Qwen3VLEncoder", TextEncoder)
-            monkeypatch.setattr(module, "_register_dlo_component_cache", lambda *args: None)
-            monkeypatch.setattr(module.Qwen2TokenizerFast, "from_pretrained", lambda *args, **kwargs: None)
-            processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
-            monkeypatch.setattr(module.Qwen3VLProcessor, "from_pretrained", lambda *args, **kwargs: processor)
-            monkeypatch.setattr(module, "prepare_encoder_inputs", prepare_encoder_inputs)
-            monkeypatch.setattr(
-                module,
-                "build_minimax_h3_presentation",
-                lambda tokenizer, *, prompt, **kwargs: (torch.tensor([int(prompt)]), torch.tensor([0])),
-            )
-            model = module.MiniMaxH3Pipeline(od_config=config)
-            model.transformer.od_config = config
-            assert any(source.prefix == "text_encoder." for source in model.weights_sources)
-            model._component_on_device = nullcontext
-            token = rank + 1
-            prompt = {"prompt": str(token), "multi_modal_data": {"video": ["ref.mp4"]}}
-            sampling = OmniDiffusionSamplingParams(seed=0, extra_args={"task": "ref2va"})
-            conditioning, _ = model._prepare_local_conditioning(prompt, sampling)
-            torch.testing.assert_close(conditioning.hidden_states, torch.full_like(conditioning.hidden_states, token))
-            torch.testing.assert_close(conditioning.visual_condition, torch.full((1, 96), float(token)))
-
-            gather_object = dist.all_gather_object
-            vote_groups = []
-
-            def track_vote(outputs, value, *, group):
-                vote_groups.append(group)
-                return gather_object(outputs, value, group=group)
-
-            monkeypatch.setattr(dist, "all_gather_object", track_vote)
-            monkeypatch.setattr(runner_module.current_omni_platform, "reset_peak_memory_stats", lambda: None)
-            runner = object.__new__(runner_module.DiffusionModelRunner)
-            runner.pipeline = model
-            runner.device = device
-            runner.od_config = config
-            runner.vllm_config = None
-            runner.kv_transfer_manager = None
-            runner.cache_backend = None
-            model.progress_bar = lambda **kwargs: nullcontext()
-            model.decode = lambda *args, **kwargs: (torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 1))
-            weight_calls = []
-
-            def sample(*args, **kwargs):
-                value = torch.ones(1)
-                dist.all_reduce(value, group=world.device_group)
-                assert value.item() == 2
-                weight_calls.append(value.item())
-
-            monkeypatch.setattr(denoise_loop, "sampler_object", lambda _: SimpleNamespace(sample=sample))
-
-            def prepare_request(raw_prompt, params):
-                mode = raw_prompt["mode"]
-                if mode == "invalid-reference" and rank == 1:
-                    raise OmniClientError("invalid reference")
-                text_len = 130 if mode == "short-pin" and rank == 1 else 4
-                context = {
-                    **dict.fromkeys(module._MINIMAX_H3_DENOISE_INPUT_KEYS),
-                    "task": "ref2va",
-                    "text_embeddings": torch.zeros((text_len, 5120), dtype=torch.bfloat16),
-                    "text_tags": torch.ones(text_len, dtype=torch.long),
-                    "seed": params.seed,
-                    "latent_t": 5,
-                    "latent_h": 2,
-                    "latent_w": 2,
-                    "audio_t": 10,
-                    "num_frames": 22,
-                    "num_steps": 4,
-                    "video_shift": 12.0,
-                    "audio_shift": 3.0,
-                    "ref_blocks": [{"kind": "video", "ref_audio_t": 0, "latent_t": 1, "latent_h": 2, "latent_w": 2}],
-                    "visual_condition": conditioning.visual_condition,
-                    "visual_condition_shapes": [(1, 2, 2)],
-                    "pad_seq_len": 128,
-                    "num_outputs": 1,
-                    "height": 32,
-                    "width": 32,
-                    "preencode_mp4": False,
-                    "sampler": "euler",
-                }
-                if mode == "continuation-pin":
-                    later_text_len = 130 if rank == 1 else text_len
-                    context.update(
-                        num_frames=39,
-                        latent_t=12,
-                        audio_t=65,
-                        continuation=(22, 5),
-                        continuation_text_conditioning=[
-                            (context["text_embeddings"], context["text_tags"]),
-                            (
-                                torch.zeros((later_text_len, 5120), dtype=torch.bfloat16),
-                                torch.ones(later_text_len, dtype=torch.long),
-                            ),
-                        ],
-                    )
-                if mode == "kv-isolate-edit" and rank == 1:
-                    context.update(
-                        video_edit_clean_rows=torch.zeros(5, 96),
-                        video_edit_mask_rows=torch.full((5,), 0.5),
-                        video_edit_restore_mask_rows=torch.full((5,), 0.5),
-                    )
-                if mode == "reference-kv-backend":
-                    context.update(
-                        task="fl2va" if rank == 1 else "t2va",
-                        ref_blocks=None,
-                        visual_condition=context["visual_condition"] if rank == 1 else None,
-                        visual_condition_shapes=[(1, 2, 2)] if rank == 1 else None,
-                        keyframe_frame_indices=[0] if rank == 1 else None,
-                    )
-                if mode == "valid":
-                    context["latent_cache_key"] = f"valid-{rank}"
-                return context
-
-            model._prepare_request_inputs = prepare_request
-            for mode, expected, calls in (
-                ("invalid-reference", "invalid reference", []),
-                ("short-pin", "seq_len 128 < used rows", []),
-                ("continuation-pin", "seq_len 128 < used rows", [2]),
-                ("kv-isolate-edit", "--kv-isolate does not support latent editing", [2]),
-                ("reference-kv-backend", "pure Ulysses", [2]),
-            ):
-                config.kv_isolate = mode in ("kv-isolate-edit", "reference-kv-backend")
-                model.transformer.attention_backend = (
-                    "FASTVIDEO_VSA" if mode == "reference-kv-backend" else "TORCH_SDPA"
-                )
-                request = OmniDiffusionRequest({**prompt, "mode": mode}, sampling, f"{mode}-{rank}")
-                output = runner.execute_model(request)
-                if rank == 1:
-                    assert output.error_status_code == 400
-                    assert expected in output.error
-                else:
-                    assert output.error_status_code is None
-                    assert "Retry this request" in output.error
-                assert weight_calls == calls
-
-            config.kv_isolate = False
-            model.transformer.attention_backend = "TORCH_SDPA"
-            request = OmniDiffusionRequest({**prompt, "mode": "valid"}, sampling, f"valid-{rank}")
-            output = runner.execute_model(request)
-            assert output.error is None
-            assert output.output is not None
-            assert model._latent_clip_cache.get(request.request_id) is None
-            assert weight_calls == [2, 2]
-            assert world.cpu_group is not world.device_group
-            assert vote_groups and all(group is world.cpu_group for group in vote_groups)
-
-            shared_config = OmniDiffusionConfig(
-                model=config.model,
-                model_class_name=config.model_class_name,
-                task_type=config.task_type,
-                parallel_config=DiffusionParallelConfig(
-                    data_parallel_size=2, text_encoder_tp_size=2, vae_patch_parallel_size=2
-                ),
-                enable_distributed_layerwise_offload=True,
-                dlo_use_allgather=True,
-            )
-            monkeypatch.setenv("LOCAL_RANK", str(rank))
-            monkeypatch.setattr(module.current_omni_platform, "dist_backend", backend)
-            shared_model = module.MiniMaxH3Pipeline(od_config=shared_config)
-            assert shared_model.text_encoder_group.world_size == 2
-    finally:
-        dist.destroy_process_group()
+        monkeypatch.setenv("LOCAL_RANK", str(rank))
+        monkeypatch.setattr(module.current_omni_platform, "dist_backend", backend)
+        shared_model = module.MiniMaxH3Pipeline(od_config=shared_config)
+        assert shared_model.text_encoder_group.world_size == 2
 
 
-def _run_collectives(tmp_path, backend, worker=_collective_worker):
-    context = mp.spawn(worker, args=(str(tmp_path / "rendezvous"), backend), nprocs=2, join=False)
+def _run_collectives(tmp_path, backend, *, rank_local_model=None):
+    context = mp.spawn(
+        _collective_worker,
+        args=(str(tmp_path / "rendezvous"), backend, rank_local_model),
+        nprocs=2,
+        join=False,
+    )
     deadline = time.monotonic() + 150
     try:
         while not context.join(timeout=1):
@@ -405,77 +412,79 @@ def _run_collectives(tmp_path, backend, worker=_collective_worker):
 
 @pytest.mark.cpu
 def test_two_rank_conditioning_and_errors_gloo(tmp_path):
-    _run_collectives(tmp_path, "gloo")
-
-
-@pytest.mark.cpu
-def test_dlo_dp_ranks_keep_their_own_prompt_and_video_reference(tmp_path):
     partition = tmp_path / "Ref2VA"
     partition.mkdir()
     (partition / "model_index.json").write_text(
         json.dumps({"_minimax_h3": {"partition": "ref2va", "tasks": ["ref2va"]}}), encoding="utf-8"
     )
-    _run_collectives(tmp_path, "gloo", _rank_local_dp_worker)
+    _run_collectives(tmp_path, "gloo", rank_local_model=str(tmp_path))
+
+
+def _schedule_h3_wave(config, requests):
+    from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
+    from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
+
+    preprocess = get_diffusion_pre_process_func(config)
+    assert preprocess is not None
+    scheduler = RequestScheduler()
+    scheduler.initialize(config)
+    for request in requests:
+        scheduler.add_request(preprocess(request))
+    return scheduler.schedule().scheduled_request_ids
 
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    ("parallel_kwargs", "first_wave"),
+    ("parallel_kwargs", "other_id", "first_wave"),
     [
-        ({}, ["text", "keyframe"]),
-        ({"text_encoder_tp_size": 2}, ["text"]),
-        ({"vae_patch_parallel_size": 2}, ["text"]),
-        ({"ulysses_degree": 2}, ["text"]),
+        pytest.param({}, "keyframe", ["text", "keyframe"], id="same-dit"),
+        pytest.param({}, "reference", ["text"], id="different-dit"),
+        pytest.param({"text_encoder_tp_size": 2}, "keyframe", ["text"], id="shared-encoder"),
+        pytest.param({"vae_patch_parallel_size": 2}, "keyframe", ["text"], id="shared-vae"),
+        pytest.param({"ulysses_degree": 2}, "keyframe", ["text"], id="multi-rank-replica"),
     ],
 )
-def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, first_wave):
+def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, other_id, first_wave):
     from PIL import Image
 
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
-    from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     config = OmniDiffusionConfig(
         model=str(tmp_path),
         model_class_name="MiniMaxH3Pipeline",
+        task_type="combined",
+        max_num_seqs=2,
         parallel_config=DiffusionParallelConfig(data_parallel_size=2, **parallel_kwargs),
         enable_distributed_layerwise_offload=True,
         dlo_use_allgather=True,
     )
-    preprocess = get_diffusion_pre_process_func(config)
-    for other_id, media in (
-        ("ref", {"video": ["reference.mp4"]}),
-        ("keyframe", {"image": Image.new("RGB", (32, 32))}),
-    ):
-        scheduler = RequestScheduler()
-        scheduler.initialize(config)
-        scheduler.max_num_running_reqs = 2
-        for request_id, request_media in (("text", {}), (other_id, media)):
-            request = OmniDiffusionRequest(
-                {"prompt": request_id, "multi_modal_data": request_media},
-                OmniDiffusionSamplingParams(num_inference_steps=4, seed=0),
-                request_id,
-            )
-            scheduler.add_request(preprocess(request) if preprocess is not None else request)
-        assert scheduler.schedule().scheduled_request_ids == (["text"] if other_id == "ref" else first_wave)
+    other_media = {"video": ["reference.mp4"]} if other_id == "reference" else {"image": Image.new("RGB", (32, 32))}
+    requests = [
+        OmniDiffusionRequest(
+            {"prompt": request_id, "multi_modal_data": media},
+            OmniDiffusionSamplingParams(num_inference_steps=4, seed=0),
+            request_id,
+        )
+        for request_id, media in (("text", {}), (other_id, other_media))
+    ]
+    assert _schedule_h3_wave(config, requests) == first_wave
 
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    ("tasks", "inline", "first_wave"),
+    ("tasks", "source", "first_wave"),
     [
-        (("t2va", "t2va"), True, ["a", "b"]),
-        (("t2va", "ref2va"), True, ["a"]),
-        (("t2va", "t2va"), False, ["a"]),
+        pytest.param(("t2va", "fl2va"), "inline", ["a", "b"], id="inline-same-dit"),
+        pytest.param(("t2va", "ref2va"), "inline", ["a"], id="inline-different-dit"),
+        pytest.param(("t2va", "fl2va"), "connector", ["a"], id="connector-unknown-task"),
+        pytest.param(("t2va", "t2va"), "explicit", ["a", "b"], id="connector-explicit-task"),
     ],
 )
-def test_dlo_dp_admission_uses_inline_encoder_task(tmp_path, tasks, inline, first_wave):
+def test_split_stage_dlo_dp_wave_admission(tmp_path, tasks, source, first_wave):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
-    from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
     from vllm_omni.model_executor.stage_input_processors.minimax_h3 import encoder2diffusion
@@ -484,36 +493,37 @@ def test_dlo_dp_admission_uses_inline_encoder_task(tmp_path, tasks, inline, firs
         model=str(tmp_path),
         model_class_name="MiniMaxH3Pipeline",
         task_type="combined",
+        max_num_seqs=2,
         model_loaded={"text_encoder": False, "vae_encoder": False},
         parallel_config=DiffusionParallelConfig(data_parallel_size=2),
         enable_distributed_layerwise_offload=True,
         dlo_use_allgather=True,
     )
-    preprocess = get_diffusion_pre_process_func(config)
-    assert preprocess is not None
-    scheduler = RequestScheduler()
-    scheduler.initialize(config)
-    scheduler.max_num_running_reqs = 2
+    requests = []
     for request_id, task in zip(("a", "b"), tasks, strict=True):
-        conditioning = MiniMaxH3EncoderConditioning(
-            hidden_states=torch.zeros(3, 5120, dtype=torch.bfloat16),
-            token_tags=torch.zeros(3, dtype=torch.long),
-            task=task,
-            height=32,
-            width=32,
-            num_frames=22,
-            latent_t=5,
-            audio_t=10,
-            visual_condition=torch.ones(1, 96) if task == "ref2va" else None,
-            visual_condition_shapes=((1, 2, 2),) if task == "ref2va" else (),
-        )
-        result = SimpleNamespace(
-            outputs=[SimpleNamespace(multimodal_output=conditioning.to_omni_payload() if inline else None)]
-        )
+        payload = None
+        if source == "inline":
+            payload = MiniMaxH3EncoderConditioning(
+                hidden_states=torch.zeros(3, 5120, dtype=torch.bfloat16),
+                token_tags=torch.zeros(3, dtype=torch.long),
+                task=task,
+                height=32,
+                width=32,
+                num_frames=22,
+                latent_t=5,
+                audio_t=10,
+                visual_condition=torch.ones(1, 96) if task != "t2va" else None,
+                visual_condition_shapes=((1, 2, 2),) if task != "t2va" else (),
+                keyframe_frame_indices=(0,) if task == "fl2va" else (),
+            ).to_omni_payload()
+        result = SimpleNamespace(outputs=[SimpleNamespace(multimodal_output=payload)])
         prompt = encoder2diffusion([result], {"prompt": request_id})
-        request = OmniDiffusionRequest(prompt, OmniDiffusionSamplingParams(num_inference_steps=4), request_id)
-        scheduler.add_request(preprocess(request))
-    assert scheduler.schedule().scheduled_request_ids == first_wave
+        sampling = OmniDiffusionSamplingParams(
+            num_inference_steps=4,
+            extra_args={"task": task} if source == "explicit" else {},
+        )
+        requests.append(OmniDiffusionRequest(prompt, sampling, request_id))
+    assert _schedule_h3_wave(config, requests) == first_wave
 
 
 @pytest.mark.cpu

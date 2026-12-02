@@ -74,11 +74,11 @@ def test_zero_capacity_disables_the_cache():
 def test_disabled_cache_skips_the_latent_cpu_copy(mocker):
     pipeline, _, _ = _pipeline()
     pipeline._latent_clip_cache = LatentClipCache(capacity=0)
-    video = mocker.Mock(spec=torch.Tensor)
-    audio = mocker.Mock(spec=torch.Tensor)
-    pipeline._cache_clip_latents({"latent_cache_key": "a", "num_frames": 22}, video, audio)
-    video.detach.assert_not_called()
-    audio.detach.assert_not_called()
+    latent = mocker.Mock(spec=torch.Tensor)
+    latent.detach.return_value = latent
+    latent.to.side_effect = AssertionError("disabled cache copied a latent")
+    pipeline._cache_clip_latents({"latent_cache_key": "a", "num_frames": 22}, latent, latent)
+    assert pipeline._latent_clip_cache.get("a") is None
 
 
 def test_cache_size_comes_from_additional_config():
