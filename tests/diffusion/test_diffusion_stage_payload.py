@@ -992,6 +992,7 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
                             assert delivered["decoded"].tolist() == [turn, dp_rank]
                     else:
                         assert HANDLE_KEY not in output.custom_output
+                        assert "decoded" not in output.custom_output
     finally:
         if producer:
             producer.close()
