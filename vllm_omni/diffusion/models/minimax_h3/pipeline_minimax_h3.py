@@ -610,7 +610,6 @@ def _minimax_h3_output_seeds(seed: int, num_outputs: int) -> list[int]:
 
 
 def _uses_rank_local_conditioning(od_config: OmniDiffusionConfig) -> bool:
-    # 同轮处理不同请求，需要每个 DP 副本只有一个 rank，且已加载的文本编码器和 VAE 都能单 rank 执行。
     parallel = od_config.parallel_config
     return (
         uses_rank_local_dp_concurrency(od_config)
@@ -629,12 +628,10 @@ def _inline_encoder_task(prompt: object) -> str | None:
     try:
         return MiniMaxH3EncoderConditioning.task_from_omni_payload(payload)
     except ValueError:
-        # 入队只读任务头。完整 payload 由 worker 校验，无法判断分区时先安排单请求轮。
         return None
 
 
 def _dit_partition(task: str) -> str:
-    # Ref2VA 用自己的 DiT 分区，T2VA 和 FL2VA 共用 FL2VA 分区。
     return "ref2va" if task == "ref2va" else "fl2va"
 
 
@@ -642,7 +639,6 @@ def get_minimax_h3_pre_process_func(
     od_config: OmniDiffusionConfig,
 ) -> Callable[[OmniDiffusionRequest], OmniDiffusionRequest] | None:
     """Describe the DiT path to the scheduler before it builds a DLO wave."""
-    # DiffusionEngine 初始化时创建钩子。先解析部署的条件模式和 DiT 分区，各请求复用这些信息。
     if not uses_rank_local_dp_concurrency(od_config) or od_config.parallel_config.hsdp_data_parallel:
         return None
     rank_local = _uses_rank_local_conditioning(od_config)
@@ -653,7 +649,6 @@ def get_minimax_h3_pre_process_func(
 
     def preprocess(request: OmniDiffusionRequest) -> OmniDiffusionRequest:
         extra = request.sampling_params.extra_args or {}
-        # 并发生成的源 latent 存在生成它的 worker 上。续写单独派发时也需要所有 rank 执行。
         if rank_local and extra.get("continue_from") is not None:
             raise OmniClientError(
                 "MiniMax H3 continue_from is unavailable with DLO AllGather and rank-local request conditioning. "
@@ -671,19 +666,16 @@ def get_minimax_h3_pre_process_func(
                 )
             elif task is None:
                 task = _inline_encoder_task(request.prompt)
-            # 只有 connector handle 时，任务头要等 worker 收包后才可用。
             if task is None:
                 request.batch_compatibility_key = ("minimax_h3", "single_request", request.request_id)
             else:
                 request.batch_compatibility_key = ("minimax_h3", _dit_partition(str(task).lower()))
-        # 条件独立的单分区部署，DiT 选择固定，沿用框架原有的调度条件。
         return request
 
     return preprocess
 
 
 def _dit_rank_world(request_group: GroupCoordinator | None) -> tuple[dist.ProcessGroup | None, int, int]:
-    # None 表示各 worker 各自准备条件。下游把当前 worker 当作本地组唯一的 rank 0。
     if request_group is None:
         return None, 0, 1
     return request_group.device_group, request_group.rank_in_group, request_group.world_size
@@ -701,8 +693,9 @@ def _dit_cpu_rank_world(request_group: GroupCoordinator | None) -> tuple[dist.Pr
 
     The ranks and the world size are the same as the device group's; only the
     backend differs, so the two views stay consistent.
+    A missing request group represents rank-local execution in both views,
+    including inside an initialized distributed world.
     """
-    # 元数据、异常和阶段状态是 Python 对象，使用同一组参与者的 CPU 通信组。
     if request_group is None:
         return None, 0, 1
     return request_group.cpu_group, request_group.rank_in_group, request_group.world_size
@@ -710,27 +703,19 @@ def _dit_cpu_rank_world(request_group: GroupCoordinator | None) -> tuple[dist.Pr
 
 @dataclass
 class _DLOWaveStage:
-    # 计划保存会影响后续通信顺序的参数，供同轮各 rank 比较。
     plan: tuple[Hashable, ...] = ()
 
 
 class _DLOWaveRequestError(Exception):
-    # 同轮其他请求有输入错误或计划不一致时，用这个异常从已有的请求输出通道结束当前请求。
     """A request skipped after every rank completed a DLO wave checkpoint."""
 
 
 def _broadcast_rank0_exception(exc: Exception | None, request_group: GroupCoordinator | None) -> None:
-    """Synchronize a rank-0-only exception across every DiT rank.
+    """Publish a preparation error to ranks sharing the same request.
 
-    H3 reference-video preparation runs only on rank 0; the other DiT ranks
-    return ``None`` without touching disk. When rank 0 raises inside that
-    path it exits :meth:`prepare_encode` before reaching the downstream
-    ``dist.broadcast`` calls, and non-zero ranks then hang on those
-    collectives forever. Every rank calls this helper right after the
-    rank-0-only work, before any subsequent collective, so all ranks either
-    raise the same error together or all continue.
+    Call before broadcasting conditioning tensors so the group can exit
+    together if its rank 0 failed. Rank-local preparation raises directly.
     """
-    # 等共享条件组都知道 rank 0 的准备结果，再继续广播张量。单 rank 条件路径直接抛出本地错误。
     group, rank, world_size = _dit_cpu_rank_world(request_group)
     if world_size == 1:
         if exc is not None:
@@ -779,7 +764,6 @@ def _broadcast_tensor(
     device: torch.device,
     request_group: GroupCoordinator | None,
 ) -> torch.Tensor:
-    # 本地条件直接转为目标 dtype 和设备。共享条件先发 shape，让其他 rank 分配接收张量。
     group, rank, world_size = _dit_rank_world(request_group)
     if world_size == 1:
         if tensor is None:
@@ -843,7 +827,6 @@ class MiniMaxH3Pipeline(
     _transformer_cls: ClassVar[type[MiniMaxH3DiTModel] | None] = None
     load_vae_decoder: bool = True
     supports_request_cancellation: ClassVar[bool] = True
-    # 能处理独立条件的子类走本地编码。两个属性记录条件广播和同轮阶段检查各自使用的组。
     _supports_rank_local_conditioning: ClassVar[bool] = True
     _conditioning_group: GroupCoordinator | None = None
     _dlo_dp_group: GroupCoordinator | None = None
@@ -1256,7 +1239,6 @@ class MiniMaxH3Pipeline(
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
         self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
-        # 本地条件模式使用已有组做同轮检查。共享条件模式用这个组分发同一个请求的输入和条件。
         world_group = get_world_group() if dist.is_initialized() else None
         if (
             world_group is not None
@@ -1578,7 +1560,6 @@ class MiniMaxH3Pipeline(
             self.tokenizer = None
             self.processor = None
 
-        # 各 rank 独立编码时，这里每个 worker 都是本地 rank 0，都会加载自己的 TP1 文本编码器。
         _, rank, dit_world = _dit_rank_world(self._conditioning_group)
         self._dit_rank = rank
         if self.load_text_encoder:
@@ -2029,7 +2010,6 @@ class MiniMaxH3Pipeline(
 
     def _base_schedule_for_task(self, task: str) -> DMD2SigmaSchedule | None:
         """Return the distilled schedule of the partition that serves ``task``."""
-        # 蒸馏时间表按 DiT 分区查找，分区规则与入队时生成的兼容键一致。
         return self._base_schedule_by_partition.get(_dit_partition(task))
 
     def _resolve_task(
@@ -2041,7 +2021,6 @@ class MiniMaxH3Pipeline(
         turbo_spec: TurboSpec | None = None,
         native_spec: NativeDistilledLoRASpec | None = None,
     ) -> str:
-        # 先用与入队阶段相同的规则选任务，再检查实际 checkpoint 和已激活的适配器能否执行。
         task = resolve_minimax_h3_task(
             requested, multi_modal_data or {}, partition=self.partition, audio_mode=audio_mode
         )
@@ -2316,7 +2295,6 @@ class MiniMaxH3Pipeline(
         *,
         video_count: int,
     ) -> tuple[torch.Tensor | None, list[tuple[int, int, int]]]:
-        # 把图片和视频参考编码成去噪可用的 latent。只在同一请求由多 rank 协作时共享这些条件。
         rows: list[torch.Tensor] = []
         shapes: list[tuple[int, int, int]] = []
         _, rank, _ = _dit_rank_world(self._conditioning_group)
@@ -2893,7 +2871,6 @@ class MiniMaxH3Pipeline(
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Consume request-owned noise here so caller keyword dictionaries cannot
         # keep the host buffers alive throughout denoising.
-        # 每个 rank 先打包自己的去噪输入。打包可能报错，整轮确认后才能进入 DiT 的权重 AllGather。
         with self._dlo_wave_stage("denoise preparation") as stage:
             inputs = self._build_denoise_inputs(
                 sampler=sampler,
@@ -2954,7 +2931,6 @@ class MiniMaxH3Pipeline(
             if cache_runtime is not None:
                 cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
             if stage is not None:
-                # 比较 DiT、采样器、音视频噪声时间表和 keep_steps，确保各 rank 按同一顺序进入权重通信。
                 stage.plan = (
                     transformer is self.transformer,
                     inputs["sampler"],
@@ -2990,7 +2966,6 @@ class MiniMaxH3Pipeline(
         # image-only base layout, so unpack against the branch that was
         # active at loop exit (keep_steps < num_steps is enforced, so a
         # present base branch always means the switch already happened).
-        # 解包失败也在阶段结束时通知同轮参与者，避免其他 rank 继续执行后面的去噪。
         with self._dlo_wave_stage("denoise output"):
             final_branch = inputs.get("base_branch") if inputs.get("keep_steps") is not None else branch
             return self._unpack_denoised_rows(
@@ -3298,7 +3273,6 @@ class MiniMaxH3Pipeline(
         the schedule at the target size to put back the detail the upscaler can
         only approximate. Without an upscale it is an ordinary detail pass.
         """
-        # 精修需要再次去噪。放大后的关键帧条件和输入尺寸先在本地准备，再一起进入下一次去噪。
         with self._dlo_wave_stage("refine conditioning"):
             refine = context["latent_refine"]
             target = context["latent_upscale"]
@@ -3382,7 +3356,6 @@ class MiniMaxH3Pipeline(
         return videos
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
-        # 条件组决定谁准备文本。独立模式下各 worker 都编码自己的请求，共享模式由组内 rank 0 准备输入。
         _, rank, _ = _dit_rank_world(self._conditioning_group)
         ids = tags = hidden = None
         vision_kwargs: dict[str, torch.Tensor] = {}
@@ -3421,7 +3394,6 @@ class MiniMaxH3Pipeline(
                 error = exc
         _broadcast_rank0_exception(error, self._conditioning_group)
         if rank < self.text_encoder_tp_size:
-            # 只有文本编码器 TP 组的成员执行 Qwen。编码后把 embedding 和标签交给当前请求的各参与者。
             ids = self._distribute_encode_inputs(ids, vision_kwargs)
             hidden = self._encode_text_hidden(ids, vision_kwargs)
         return (
@@ -3430,7 +3402,6 @@ class MiniMaxH3Pipeline(
         )
 
     def _distribute_media_inputs(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaInput:
-        # 多 rank VAE 需要同一份参考媒体，先发描述和 dtype，再发张量。单 rank 直接使用本地输入。
         group, rank, world_size = _dit_cpu_rank_world(self._conditioning_group)
         if world_size == 1:
             assert media is not None
@@ -3458,7 +3429,6 @@ class MiniMaxH3Pipeline(
     def _broadcast_media_conditioning(
         self, conditioning: MiniMaxH3EncoderMediaConditioning | None
     ) -> MiniMaxH3EncoderMediaConditioning:
-        # 共享条件时，先发元数据和张量类型，再让各 rank 重建同一份音视频条件。
         group, rank, world_size = _dit_cpu_rank_world(self._conditioning_group)
         if world_size == 1:
             assert conditioning is not None
@@ -3499,7 +3469,6 @@ class MiniMaxH3Pipeline(
         return MiniMaxH3EncoderMediaConditioning(**metadata, **tensors)
 
     def _encode_local_media(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaConditioning:
-        # 本地用 VAE 编码参考媒体。开启 VAE 并行时，参与同一请求的 rank 先拿到相同的待编码媒体。
         # The error-status gather moves Python objects, so it has to travel
         # host-side over the gloo group like every other object collective
         # here (issue #10645). The tensor broadcasts keep the device group.
@@ -3525,7 +3494,6 @@ class MiniMaxH3Pipeline(
             error = exc
         if world_size > 1:
             # All participants finish the codec phase before any latent broadcast.
-            # 收齐 VAE 的错误状态后再发 latent。每个参与者都能在编码失败时结束这一步。
             errors = [None] * world_size
             info = (str(error), isinstance(error, OmniClientError)) if error is not None else None
             dist.all_gather_object(errors, info, group=group)
@@ -3669,7 +3637,6 @@ class MiniMaxH3Pipeline(
         Returns initial conditioning and optional request-owned window embeddings.
         Invalid continuation prompts are broadcast before any encoder collective.
         """
-        # 为当前请求准备文本、参考媒体和续写窗口条件。独立模式下，每个 worker 都处理自己的输入。
         group, rank, world_size = _dit_cpu_rank_world(self._conditioning_group)
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
         prepared = text_conditioning = None
@@ -3821,7 +3788,6 @@ class MiniMaxH3Pipeline(
             except Exception as exc:
                 error = exc
         _broadcast_rank0_exception(error, self._conditioning_group)
-        # 共享条件时先统一是否复用文本、要编码哪些窗口等信息，让各 rank 走相同的编码分支。
         header = [
             (
                 text_conditioning is not None,
@@ -3857,7 +3823,6 @@ class MiniMaxH3Pipeline(
                 logger.info("MiniMax H3 encoding the text-only prompt of %d later windows", text_only_windows)
                 later_text = self.encode_prompt(later_prepared)
             if reuse_text:
-                # 有外部文本条件时复用已有 embedding 和标签，按当前请求的组取值或广播。
                 hidden = _broadcast_tensor(
                     text_conditioning.hidden_states if rank == 0 else None,
                     dtype=torch.bfloat16,
@@ -4776,7 +4741,6 @@ class MiniMaxH3Pipeline(
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
-        # 框架每次给本 worker 一条请求。同轮受牵连的请求通过普通 DiffusionOutput 返回错误。
         try:
             return self._forward_request(request)
         except _DLOWaveRequestError as exc:
@@ -4787,7 +4751,6 @@ class MiniMaxH3Pipeline(
         """Publish local readiness before a DLO wave advances to its next collective."""
         group, _, world_size = _dit_cpu_rank_world(self._dlo_dp_group)
         if world_size == 1:
-            # 单 rank 直接执行这个阶段，异常由当前调用方处理。
             yield None
             return
         stage = _DLOWaveStage()
@@ -4796,28 +4759,23 @@ class MiniMaxH3Pipeline(
             yield stage
         except Exception as exc:
             error = exc
-        # 即使本地失败也参加 CPU 状态交换。其他 rank 需要知道这一轮能否安全继续。
         status = "ready" if error is None else "client_error" if isinstance(error, OmniClientError) else "failed"
         outcome = (name, status, stage.plan)
         outcomes = [outcome] * world_size
         dist.all_gather_object(outcomes, outcome, group=group)
         if error is not None:
-            # 出错的 rank 保留原始异常。输入错误的状态码由 runner 传回客户端。
             raise error
         if any(peer_status == "failed" for _, peer_status, _ in outcomes):
             raise RuntimeError(f"MiniMax H3 DLO DP {name} failed on another rank")
         if any(peer_status == "client_error" for _, peer_status, _ in outcomes):
-            # 输入无误的同轮请求收到提示重试的错误。后续 wave 可继续使用这些 worker。
             raise _DLOWaveRequestError(
                 f"Another request in the MiniMax H3 DLO DP wave failed during {name}. Retry this request."
             )
-        # 各 rank 的阶段名和后续计划一致时，整轮才继续执行。
         if any(peer != outcome for peer in outcomes):
             raise _DLOWaveRequestError(f"MiniMax H3 DLO DP wave has incompatible plans at {name}")
 
     def _forward_request(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         check_request_cancellation()
-        # 每个 worker 先准备自己的请求，并核对会决定去噪次数和阶段分支的参数。
         with self._dlo_wave_stage("request preparation") as stage:
             if len(request.prompts) != 1:
                 raise OmniClientError("MiniMax H3 supports one request at a time")
@@ -4833,9 +4791,9 @@ class MiniMaxH3Pipeline(
             continuation = context.get("continuation")
             regenerate_source = context.get("regenerate_source")
             if regenerate_source is not None and upscale_target is not None:
+                # Reuse the deterministically upscaled draft across seeds. Only refinement is seed-dependent.
                 regenerate_source = (self._upscaled_latent(regenerate_source[0], upscale_target), regenerate_source[1])
             if stage is not None:
-                # 输出次数、续写窗口和精修等分支会改变去噪次数，因此纳入同轮计划。
                 stage.plan = (
                     num_outputs,
                     context["num_frames"] if continuation is not None or prefix is not None else None,
@@ -4865,7 +4823,6 @@ class MiniMaxH3Pipeline(
             else:
                 # A continued request is one window behind its hidden prefix,
                 # or long-video windows whose first one starts behind it.
-                # 把同轮检查传给续写，让每个窗口的准备和拼接都能统一报错。
                 window_frames, overlap_frames = continuation or (
                     context["num_frames"],
                     prefix.overlap_frames,
@@ -4897,7 +4854,6 @@ class MiniMaxH3Pipeline(
                     context=context,
                     seed=output_seed,
                 )
-            # 按当前请求配置输出 latent、MP4 或解码张量。整轮确认本次输出处理完成，再处理下一个 seed。
             with self._dlo_wave_stage("output decode"):
                 if cache_clip and upscale_target is None:
                     self._cache_clip_latents(context, video_latent, audio_latent)
@@ -4939,9 +4895,6 @@ class MiniMaxH3Pipeline(
                         # loop rebinds it. post_decode() rebinds for the same reason.
                         video = self._offload_model_cpu_stage_output(_prepare_minimax_h3_video_output(video))
                         videos.append(video)
-                        # The FP32 decoded frames are quantized into the appended uint8
-                        # tensor; drop the reference and return the idle pages instead of
-                        # holding them through the next output's denoise/decode.
                         del video
                         self._release_stage_cache()
                         audios.append(audio)
@@ -4958,7 +4911,6 @@ class MiniMaxH3Pipeline(
         width: int,
         trim: dict[str, Any] | None,
     ) -> DiffusionOutput:
-        # 把本请求的输出封装成框架返回类型，也支持把 latent 转给独立的解码阶段。
         if not self.load_vae_decoder:
             return self._decoder_stage_output(
                 videos, audios, {**context, "height": height, "width": width, "trim": trim}
@@ -4985,7 +4937,6 @@ class MiniMaxH3Pipeline(
         audio_latent: torch.Tensor,
     ) -> None:
         """Keep a finished clip's base-canvas latents for later continue_from requests."""
-        # 先检查容量，避免为没有续写消费者的部署分配 CPU 快照。
         if self._latent_clip_cache.capacity == 0:
             return
         continuation = context.get("latent_continuation")

@@ -309,7 +309,7 @@ def test_encoder_samples_the_returned_clip_behind_the_hidden_overlap():
     sampling = SimpleNamespace(extra_args={"continue_from": "v"}, num_frames=124, fps=24, height=768, width=1344)
     assert resolve_minimax_h3_shape("ref2va", sampling, None)[2:4] == (141, _video_t(141))
     assert resolve_minimax_h3_shape("ref2va", sampling, None, continuation_window=False)[2] == 124
-    # The encoder picks T2VA or FL2VA from the new clip's prompt and keyframe.
+    # The new request determines the task even when it names a source clip.
     new_clip_sampling = SimpleNamespace(**(vars(sampling) | {"extra_args": {"aspect_ratio": "16:9"}}))
     prompt = "the scene continues"
     assert prepare_encoder_inputs(prompt, new_clip_sampling).media.task == "t2va"

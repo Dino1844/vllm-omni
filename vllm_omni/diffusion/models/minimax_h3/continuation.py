@@ -266,10 +266,8 @@ def diffuse_continuation(
     conditions belong to its first window and are dropped from the later ones,
     and per-window text keeps each window's own text origin.
     """
-    # 普通续写用空上下文。DLO DP 续写由调用方传入同轮检查，统一处理窗口前后的本地错误。
     stage = prepare_stage if prepare_stage is not None else lambda name: nullcontext()
     with stage("continuation preparation"):
-        # 先规划窗口和重叠帧，再确认每个窗口都能拿到相应的文本条件。
         origin = prefix.start_frame if prefix is not None else 0
         windows = plan_continuation_windows(
             kwargs["num_frames"],
@@ -289,7 +287,6 @@ def diffuse_continuation(
     media_time_origin = max(item[0].shape[0] for item in text_conditioning) if shared_origin else None
     video, audio = (prefix.video, prefix.audio) if prefix is not None else (None, None)
     for index, window in enumerate(windows):
-        # 各请求用自己的尾部 latent 和窗口提示词。打包前的错误也要通知同轮其他 rank。
         with stage("continuation window"):
             overlap_v = _video_t(window.overlap) if window.overlap else 0
             guided = video is not None and audio is not None
@@ -315,7 +312,6 @@ def diffuse_continuation(
             args["temporal_offset"],
         )
         sampled_video, sampled_audio = diffuse(**args)
-        # 只拼接新生成的后缀。最后一个窗口在同轮检查里校验累计长度。
         with stage("continuation output"):
             if video is None or audio is None:
                 video, audio = sampled_video, sampled_audio

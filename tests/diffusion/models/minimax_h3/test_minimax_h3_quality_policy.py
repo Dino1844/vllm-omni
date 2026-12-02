@@ -79,7 +79,6 @@ def test_high_quality_policy_emits_cache_profile_without_deployment_gates():
 
 @pytest.mark.parametrize("use_allgather", [True, False])
 def test_request_cache_preserves_dlo_collective_schedule(tmp_path, use_allgather):
-    # 同样的 DP2 设置下对比两种权重传输方式。只有需要同轮 AllGather 时才拒绝请求级缓存。
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
     from vllm_omni.errors import OmniClientError

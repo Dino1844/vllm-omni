@@ -602,7 +602,6 @@ class TaoMateH3Pipeline(MiniMaxH3Pipeline, SupportsStepExecution, InteractionMix
     """Streaming TaoMate-H3 on the AR-Diffusion runtime."""
 
     supports_step_execution: ClassVar[bool] = True
-    # TaoMate 走自己的流式逐步执行，由参与同一请求的 rank 共用条件。
     _supports_rank_local_conditioning: ClassVar[bool] = False
     # TaoMate returns velocity from denoise_step and updates state in step_scheduler.
     denoise_step_updates_state: ClassVar[bool] = False

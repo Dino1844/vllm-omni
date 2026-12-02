@@ -514,7 +514,6 @@ def minimax_h3_denoise_loop(
     reference_kv_state = None
     initial_branch = positive
     try:
-        # 参考 KV 初始化可能只在有参考帧的 rank 失败，先让整轮确认，再进入采样和权重通信。
         with preparation if preparation is not None else nullcontext():
             if len(sigmas_video) != len(sigmas_audio):
                 raise ValueError("video/audio sigma schedules must have equal length")

@@ -41,8 +41,6 @@ def reference_isolation_enabled(config: object | None = None) -> bool:
 
 
 def validate_reference_isolation_inputs(config: object | None, *, switches_layout: bool, edits_latents: bool) -> bool:
-    """Validate the request's layout and return whether reference isolation is enabled."""
-    # 调用方在进入 DiT 通信前用同一套规则检查是否能启用参考隔离。
     if not reference_isolation_enabled(config):
         return False
     if switches_layout:

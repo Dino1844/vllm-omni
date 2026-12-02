@@ -283,7 +283,10 @@ def resolve_minimax_h3_task(
     audio_mode: str,
     partition: str | None = None,
 ) -> str:
-    """Select the requested task before validating model-specific capabilities."""
+    """Select the requested task before validating model-specific capabilities.
+
+    A Ref2VA-only checkpoint defaults to Ref2VA even for image-only requests.
+    """
     if requested is not None:
         return str(requested).lower()
     if partition == "ref2va" or multi_modal_data.get("video") is not None:
