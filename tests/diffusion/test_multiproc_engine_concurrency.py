@@ -1615,38 +1615,6 @@ class TestExecutorShutdownCleaner:
             ("destroy", None),
         ]
 
-    def test_failed_startup_reclaims_workers_that_have_not_reported_ready(self, mocker):
-        from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-
-        readers = [mocker.Mock(), mocker.Mock()]
-        readers[0].recv.return_value = {"status": "ready", "result_handle": "rank-0"}
-        readers[1].recv.side_effect = EOFError
-        context = mocker.Mock()
-        context.Pipe.side_effect = [(reader, mocker.Mock()) for reader in readers]
-        workers = [
-            mocker.Mock(name="worker-0", pid=100, exitcode=None),
-            mocker.Mock(name="worker-1", pid=101, exitcode=1),
-        ]
-        workers[0].is_alive.side_effect = [True, True, False]
-        workers[1].is_alive.return_value = False
-        context.Process.side_effect = workers
-        mocker.patch.object(executor_module.mp, "get_context", return_value=context)
-        mocker.patch.object(executor_module.mp, "set_start_method")
-        mocker.patch.object(executor_module, "set_multiprocessing_worker_envs")
-        mocker.patch.object(executor_module.multiprocessing.connection, "wait", return_value=[readers[1]])
-
-        executor = object.__new__(executor_module.MultiprocDiffusionExecutor)
-        executor.od_config = SimpleNamespace(num_gpus=2, worker_extension_cls=None)
-        mocker.patch.object(executor, "_init_broadcast_queue", return_value=mocker.Mock())
-
-        with pytest.raises((EOFError, RuntimeError)):
-            executor._init_executor()
-
-        workers[0].terminate.assert_called_once()
-        readers[0].recv.assert_not_called()
-        for reader in readers:
-            reader.close.assert_called()
-
     def test_worker_joins_share_one_global_deadline(self, monkeypatch):
         from vllm_omni.diffusion.executor import multiproc_executor as executor_module
 

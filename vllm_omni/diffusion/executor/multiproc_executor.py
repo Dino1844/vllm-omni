@@ -13,10 +13,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import ExitStack
 from dataclasses import dataclass, field
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
 
@@ -69,7 +66,7 @@ class _ExecutorShutdownCleaner:
 
     broadcast_mq: MessageQueue | None = None
     num_workers: int = 0
-    processes: list[BaseProcess] | None = None
+    processes: list[mp.Process] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __call__(self) -> None:
@@ -139,7 +136,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     _rpc_wave_id: int = 0
 
     def _init_executor(self) -> None:
-        self._processes: list[BaseProcess] = []
+        self._processes: list[mp.Process] = []
         self._closed = False
         self._is_failed = False
         self._failure_callbacks: list[Callable[[], None]] = []
@@ -161,6 +158,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._broadcast_mq = self._init_broadcast_queue(num_workers)
         broadcast_handle = self._broadcast_mq.export_handle()
 
+        # Launch workers
+        processes, result_handles = self._launch_workers(broadcast_handle, self.wake_events)
+        self._processes = processes
+
         shutdown_cleaner = _ExecutorShutdownCleaner(
             broadcast_mq=self._broadcast_mq,
             num_workers=num_workers,
@@ -170,11 +171,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._finalizer = weakref.finalize(self, shutdown_cleaner)
 
         try:
-            result_handles = self._launch_workers(broadcast_handle, self.wake_events)
             self._result_mqs = [self._init_result_queue(handle) for handle in result_handles]
             self._result_mq = self._result_mqs[0]
-        except BaseException:
-            self._finalizer()
+        except Exception:
+            self.shutdown()
             raise
 
         # Async output: result pump thread for dispatching AsyncDiffusionOutput
@@ -344,7 +344,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self,
         broadcast_handle: Handle,
         wake_events: list[Event],
-    ) -> list[Handle]:
+    ) -> tuple[list[mp.Process], list[Handle]]:
         od_config = self.od_config
         # The shared registry is only valid as a spawn argument. Request RPCs
         # serialize od_config with ordinary pickle, which cannot carry it.
@@ -359,59 +359,65 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         set_multiprocessing_worker_envs(local_world_size=num_gpus)
         mp.set_start_method("spawn", force=True)
         mp_context = getattr(self, "_mp_context", mp.get_context("spawn"))
+        processes = []
 
         # Extract worker_extension_cls and custom_pipeline_args from od_config
         worker_extension_cls = od_config.worker_extension_cls
         custom_pipeline_args = getattr(od_config, "custom_pipeline_args", None)
 
-        result_handles: dict[int, Handle] = {}
-        pending: dict[Connection, int] = {}
-        with ExitStack() as pipes:
-            for rank in range(num_gpus):
-                reader, writer = mp_context.Pipe(duplex=False)
-                pipes.callback(reader.close)
-                pending[reader] = rank
-                try:
-                    process = mp_context.Process(
-                        target=WorkerProc.worker_main,
-                        args=(
-                            rank,
-                            od_config,
-                            writer,
-                            broadcast_handle,
-                            wake_events[rank],
-                            worker_extension_cls,
-                            custom_pipeline_args,
-                        ),
-                        kwargs={"sharing_registry": sharing_registry, "parent_pid": os.getpid()},
-                        name=f"DiffusionWorker-{rank}",
-                        daemon=True,
-                    )
-                    process.start()
-                    self._processes.append(process)
-                finally:
-                    writer.close()
+        # Launch all worker processes
+        scheduler_pipe_readers = []
+        scheduler_pipe_writers = []
 
-            while pending:
-                for ready in multiprocessing.connection.wait(pending):
-                    reader = cast(Connection, ready)
-                    rank = pending.pop(reader)
-                    try:
-                        data = reader.recv()
-                    except EOFError as exc:
-                        process = self._processes[rank]
-                        raise RuntimeError(
-                            f"Diffusion worker rank {rank} exited during startup (exit code {process.exitcode})"
-                        ) from exc
-                    if data["status"] != "ready":
-                        raise RuntimeError(f"Diffusion worker rank {rank} failed to initialize. See the worker logs.")
-                    result_handle = data.get("result_handle")
-                    if result_handle is None:
-                        raise RuntimeError(f"Diffusion worker rank {rank} did not provide a result queue handle")
-                    result_handles[rank] = result_handle
+        for i in range(num_gpus):
+            reader, writer = mp_context.Pipe(duplex=False)
+            scheduler_pipe_writers.append(writer)
+            process = mp_context.Process(
+                target=WorkerProc.worker_main,
+                args=(
+                    i,  # rank
+                    od_config,
+                    writer,
+                    broadcast_handle,
+                    wake_events[i],
+                    worker_extension_cls,
+                    custom_pipeline_args,
+                ),
+                kwargs={"sharing_registry": sharing_registry, "parent_pid": os.getpid()},
+                name=f"DiffusionWorker-{i}",
+                daemon=True,
+            )
+            scheduler_pipe_readers.append(reader)
+            process.start()
+            processes.append(process)
+
+        # Wait for all workers to be ready
+        result_handles: list[Handle] = []
+        for writer in scheduler_pipe_writers:
+            writer.close()
+
+        for i, reader in enumerate(scheduler_pipe_readers):
+            try:
+                data = reader.recv()
+            except EOFError:
+                logger.error(f"Rank {i} scheduler is dead. Please check if there are relevant logs.")
+                processes[i].join()
+                logger.error(f"Exit code: {processes[i].exitcode}")
+                raise
+
+            if data["status"] != "ready":
+                raise RuntimeError("Initialization failed. Please see the error messages above.")
+
+            result_handle = data.get("result_handle")
+            if result_handle is None:
+                raise RuntimeError(f"Rank {i} did not provide a result queue handle")
+            result_handles.append(result_handle)
+
+            reader.close()
+
         logger.debug("All workers are ready")
 
-        return [result_handles[rank] for rank in range(num_gpus)]
+        return processes, result_handles
 
     @property
     def is_dead(self) -> bool:
@@ -701,8 +707,6 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             # Propagate async_output_id to per-request RunnerOutputs so the
             # engine waits in step_streaming() instead of blocking here.
             batch_id = result.async_output_id
-            if batch_id is None:
-                raise RuntimeError("A diffusion batch compute-done reply requires an output ID")
             per_req_map: dict[str, str] = {}
             runner_outputs: list[RunnerOutput] = []
             for new_req in scheduler_output.scheduled_new_reqs:
@@ -1137,9 +1141,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 for fut in self._rpc_futures.values():
                     if not fut.done():
                         try_set_exception(fut, RuntimeError("Executor shut down"))
-                for output_future in self._output_futures.values():
-                    if not output_future.done():
-                        try_set_exception(output_future, RuntimeError("Executor shut down"))
+                for fut in self._output_futures.values():
+                    if not fut.done():
+                        try_set_exception(fut, RuntimeError("Executor shut down"))
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()
