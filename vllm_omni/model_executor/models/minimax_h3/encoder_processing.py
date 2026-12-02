@@ -276,17 +276,19 @@ def resolve_minimax_h3_shape(
     )
 
 
-def _resolve_task(
-    extra_args: Mapping[str, Any],
+def resolve_minimax_h3_task(
+    requested: str | None,
     multi_modal_data: Mapping[str, Any],
+    *,
+    audio_mode: str,
+    partition: str | None = None,
 ) -> str:
-    requested = extra_args.get("task")
+    """Select the requested task before validating model-specific capabilities."""
     if requested is not None:
         return str(requested).lower()
-    has_reference_audio = (
-        multi_modal_data.get("audio") is not None and extra_args.get("audio_mode", "native") != "lock_source"
-    )
-    if multi_modal_data.get("video") is not None or has_reference_audio:
+    if partition == "ref2va" or multi_modal_data.get("video") is not None:
+        return "ref2va"
+    if multi_modal_data.get("audio") is not None and audio_mode != "lock_source":
         return "ref2va"
     if multi_modal_data.get("image") is not None:
         return "fl2va"
@@ -609,7 +611,8 @@ def prepare_encoder_inputs(
     lock_audio = audio_mode == "lock_source"
     if lock_audio and len(audio_values) != 1:
         raise OmniClientError("MiniMax H3 lock_source requires exactly one driving audio")
-    task = task if task is not None else _resolve_task(extra_args, multi_modal_data)
+    if task is None:
+        task = resolve_minimax_h3_task(extra_args.get("task"), multi_modal_data, audio_mode=audio_mode)
     raw_images = load_minimax_h3_images(image_values) if image_values else []
 
     if task == "t2va":

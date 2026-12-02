@@ -153,6 +153,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
     from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.models.minimax_h3 import denoise_loop
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
     from vllm_omni.errors import OmniClientError
@@ -175,6 +176,18 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
         )
         world = parallel_state.init_world_group([0, 1], rank, backend)
         device = torch.device("cpu")
+
+        class DiT(torch.nn.Identity):
+            create_reference_kv_state = MiniMaxH3DiTModel.create_reference_kv_state
+
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.attention_backend = "TORCH_SDPA"
+                attention = SimpleNamespace(
+                    _get_active_parallel_strategy=lambda: SimpleNamespace(name="none"),
+                    attn_backend=SimpleNamespace(get_name=lambda: self.attention_backend),
+                )
+                self.blocks = [SimpleNamespace(attn=SimpleNamespace(attention=attention))]
 
         class LocalVideoCodec(torch.nn.Module):
             def __init__(self, *args, **kwargs):
@@ -218,7 +231,7 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
         with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setattr(parallel_state, "_WORLD", world)
             monkeypatch.setattr(module, "get_local_device", lambda: device)
-            monkeypatch.setattr(module, "MiniMaxH3DiTModel", lambda *args, **kwargs: torch.nn.Identity())
+            monkeypatch.setattr(module, "MiniMaxH3DiTModel", DiT)
             monkeypatch.setattr(module, "MiniMaxH3VideoVAE", LocalVideoCodec)
             monkeypatch.setattr(module, "MiniMaxH3AudioVAE", lambda *args, **kwargs: torch.nn.Identity())
             monkeypatch.setattr(module, "MiniMaxH3Qwen3VLEncoder", TextEncoder)
@@ -325,6 +338,17 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                         video_edit_mask_rows=torch.full((5,), 0.5),
                         video_edit_restore_mask_rows=torch.full((5,), 0.5),
                     )
+                if mode == "reference-kv-backend":
+                    # T2VA 与 FL2VA 使用同一个 DiT，但只有 FL2VA 有参考行。
+                    context.update(
+                        task="fl2va" if rank == 1 else "t2va",
+                        ref_blocks=None,
+                        visual_condition=context["visual_condition"] if rank == 1 else None,
+                        visual_condition_shapes=[(1, 2, 2)] if rank == 1 else None,
+                        keyframe_frame_indices=[0] if rank == 1 else None,
+                    )
+                if mode == "valid":
+                    context["latent_cache_key"] = f"valid-{rank}"
                 return context
 
             model._prepare_request_inputs = prepare_request
@@ -334,8 +358,12 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
                 ("short-pin", "seq_len 128 < used rows", []),
                 ("continuation-pin", "seq_len 128 < used rows", [2]),
                 ("kv-isolate-edit", "--kv-isolate does not support latent editing", [2]),
+                ("reference-kv-backend", "pure Ulysses", [2]),
             ):
-                config.kv_isolate = mode == "kv-isolate-edit"
+                config.kv_isolate = mode in ("kv-isolate-edit", "reference-kv-backend")
+                model.transformer.attention_backend = (
+                    "FASTVIDEO_VSA" if mode == "reference-kv-backend" else "TORCH_SDPA"
+                )
                 request = OmniDiffusionRequest({**prompt, "mode": mode}, sampling, f"{mode}-{rank}")
                 output = runner.execute_model(request)
                 if rank == 1:
@@ -348,10 +376,13 @@ def _rank_local_dp_worker(rank, rendezvous, backend):
 
             # The group can serve a valid wave after a later pass was rejected.
             # 再提交一轮有效请求，证明上一轮出错后还能继续工作，且状态交换都走 CPU 组。
+            config.kv_isolate = False
+            model.transformer.attention_backend = "TORCH_SDPA"
             request = OmniDiffusionRequest({**prompt, "mode": "valid"}, sampling, f"valid-{rank}")
             output = runner.execute_model(request)
             assert output.error is None
             assert output.output is not None
+            assert model._latent_clip_cache.get(request.request_id) is None
             assert weight_calls == [2, 2]
             assert world.cpu_group is not world.device_group
             assert vote_groups and all(group is world.cpu_group for group in vote_groups)
@@ -450,6 +481,60 @@ def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, first_wave):
             scheduler.add_request(preprocess(request) if preprocess is not None else request)
         # Ref2VA 与文本请求走不同 DiT。首尾帧和文本请求能否同轮取决于部署布局。
         assert scheduler.schedule().scheduled_request_ids == (["text"] if other_id == "ref" else first_wave)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("tasks", "inline", "first_wave"),
+    [
+        (("t2va", "t2va"), True, ["a", "b"]),
+        (("t2va", "ref2va"), True, ["a"]),
+        (("t2va", "t2va"), False, ["a"]),
+    ],
+)
+def test_dlo_dp_admission_uses_inline_encoder_task(tmp_path, tasks, inline, first_wave):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
+    from vllm_omni.model_executor.stage_input_processors.minimax_h3 import encoder2diffusion
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        model_class_name="MiniMaxH3Pipeline",
+        task_type="combined",
+        model_loaded={"text_encoder": False, "vae_encoder": False},
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+    preprocess = get_diffusion_pre_process_func(config)
+    assert preprocess is not None
+    scheduler = RequestScheduler()
+    scheduler.initialize(config)
+    scheduler.max_num_running_reqs = 2
+    for request_id, task in zip(("a", "b"), tasks, strict=True):
+        conditioning = MiniMaxH3EncoderConditioning(
+            hidden_states=torch.zeros(3, 5120, dtype=torch.bfloat16),
+            token_tags=torch.zeros(3, dtype=torch.long),
+            task=task,
+            height=32,
+            width=32,
+            num_frames=22,
+            latent_t=5,
+            audio_t=10,
+            visual_condition=torch.ones(1, 96) if task == "ref2va" else None,
+            visual_condition_shapes=((1, 2, 2),) if task == "ref2va" else (),
+        )
+        result = SimpleNamespace(
+            outputs=[SimpleNamespace(multimodal_output=conditioning.to_omni_payload() if inline else None)]
+        )
+        prompt = encoder2diffusion([result], {"prompt": request_id})
+        request = OmniDiffusionRequest(prompt, OmniDiffusionSamplingParams(num_inference_steps=4), request_id)
+        scheduler.add_request(preprocess(request))
+    assert scheduler.schedule().scheduled_request_ids == first_wave
 
 
 @pytest.mark.cpu

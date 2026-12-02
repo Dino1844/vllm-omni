@@ -104,6 +104,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     continuation_inherits_source_canvas,
     encode_media,
     prepare_encoder_inputs,
+    resolve_minimax_h3_task,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     check_continuation_conditions,
@@ -208,7 +209,7 @@ from .packed_tokens import (
 )
 from .pdd_lora import PDDSpec, load_minimax_h3_pdd_lora
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
-from .reference_isolation import reference_isolation_enabled, validate_reference_isolation_inputs
+from .reference_isolation import reference_isolation_enabled
 from .regenerate import (
     REGENERATE_DEFAULT_UPSCALE,
     REGENERATE_SUPPORTED_TASKS,
@@ -620,22 +621,16 @@ def _uses_rank_local_conditioning(od_config: OmniDiffusionConfig) -> bool:
     )
 
 
-def _select_task(
-    requested: str | None,
-    media: Mapping[str, Any],
-    *,
-    partition: str,
-    audio_mode: str,
-) -> str:
-    # 调度前和 worker 内复用这套任务推断。请求显式指定 task 时，以请求为准。
-    if requested is not None:
-        return str(requested).lower()
-    # 参考视频和可变的参考音频走 Ref2VA。使用锁定音轨时，任务仍按已加载分区和视觉输入选择。
-    if partition == "ref2va" or media.get("video") is not None:
-        return "ref2va"
-    if media.get("audio") is not None and audio_mode != "lock_source":
-        return "ref2va"
-    return "fl2va" if media.get("image") is not None else "t2va"
+def _inline_encoder_task(prompt: object) -> str | None:
+    additional = prompt.get("additional_information") if isinstance(prompt, Mapping) else None
+    payload = additional.get("encoder_output") if isinstance(additional, Mapping) else None
+    if not isinstance(payload, Mapping):
+        return None
+    try:
+        return MiniMaxH3EncoderConditioning.task_from_omni_payload(payload)
+    except ValueError:
+        # 入队只读任务头。完整 payload 由 worker 校验，无法判断分区时先安排单请求轮。
+        return None
 
 
 def _dit_partition(task: str) -> str:
@@ -664,16 +659,23 @@ def get_minimax_h3_pre_process_func(
                 "MiniMax H3 continue_from is unavailable with DLO AllGather and rank-local request conditioning. "
                 "Use in-request long-video continuation on this layout."
             )
-        task = extra.get("task")
-        # 共享编码组件时，一个请求占一轮。组合模型用外部媒体且未指定 task 时也给独立键。
-        if not rank_local or (combined and not local_media and task is None):
+        if not rank_local:
             request.batch_compatibility_key = ("minimax_h3", "single_request", request.request_id)
         elif combined:
-            # 调度器会比较这个键。两条请求可以有不同的内容，选到的 DiT 分区需要相同。
-            prompt = request.prompt
-            media = (prompt.get("multi_modal_data") or {}) if isinstance(prompt, dict) else {}
-            task = _select_task(task, media, partition=partition, audio_mode=extra.get("audio_mode", "native"))
-            request.batch_compatibility_key = ("minimax_h3", _dit_partition(task))
+            task = extra.get("task")
+            if local_media:
+                prompt = request.prompt
+                media = (prompt.get("multi_modal_data") or {}) if isinstance(prompt, dict) else {}
+                task = resolve_minimax_h3_task(
+                    task, media, partition=partition, audio_mode=extra.get("audio_mode", "native")
+                )
+            elif task is None:
+                task = _inline_encoder_task(request.prompt)
+            # 只有 connector handle 时，任务头要等 worker 收包后才可用。
+            if task is None:
+                request.batch_compatibility_key = ("minimax_h3", "single_request", request.request_id)
+            else:
+                request.batch_compatibility_key = ("minimax_h3", _dit_partition(str(task).lower()))
         # 条件独立的单分区部署，DiT 选择固定，沿用框架原有的调度条件。
         return request
 
@@ -1702,7 +1704,8 @@ class MiniMaxH3Pipeline(
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
-        self._latent_clip_cache = LatentClipCache(latent_cache_clips(od_config.additional_config))
+        clip_capacity = latent_cache_clips(od_config.additional_config)
+        self._latent_clip_cache = LatentClipCache(0 if self._dlo_dp_group is not None else clip_capacity)
 
         if file_backed:
             self.prepare_file_backed_offload()
@@ -2039,7 +2042,9 @@ class MiniMaxH3Pipeline(
         native_spec: NativeDistilledLoRASpec | None = None,
     ) -> str:
         # 先用与入队阶段相同的规则选任务，再检查实际 checkpoint 和已激活的适配器能否执行。
-        task = _select_task(requested, multi_modal_data or {}, partition=self.partition, audio_mode=audio_mode)
+        task = resolve_minimax_h3_task(
+            requested, multi_modal_data or {}, partition=self.partition, audio_mode=audio_mode
+        )
         if task not in self.supported_tasks:
             raise OmniClientError(
                 f"checkpoint partition {self.partition!r} supports {sorted(self.supported_tasks)}, got task={task!r}"
@@ -2940,12 +2945,6 @@ class MiniMaxH3Pipeline(
             )
             branch = inputs["branch"]
             transformer = self._transformer_for_task(task)
-            # 所有 rank 在进入去噪通信前收到掩码编辑与 KV 隔离冲突的状态。
-            validate_reference_isolation_inputs(
-                getattr(transformer, "od_config", None),
-                switches_layout=inputs.get("base_branch") is not None,
-                edits_latents=inputs["video_edit"] is not None or inputs["audio_edit"] is not None,
-            )
             # Each pass (including each output and hi-res refine) owns its cache.
             # Refine can change both the packed shape and the schedule length.
             registry = getattr(transformer, "_hook_registry", None)
@@ -2984,6 +2983,7 @@ class MiniMaxH3Pipeline(
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
                     update_progress=lambda step, video, audio: progress.update(),
+                    preparation=self._dlo_wave_stage("denoise state preparation"),
                 )
 
         # keep_steps: after the mid-loop switch the running rows live on the
@@ -4848,7 +4848,6 @@ class MiniMaxH3Pipeline(
         check_request_cancellation()
         videos = []
         audios = []
-        cached_clip = None
         # Each seed appends one count on the output owner and none on peers;
         # decode_to_mp4 rejects multiple MP4 outputs for a single seed.
         frame_counts = []
@@ -4887,10 +4886,9 @@ class MiniMaxH3Pipeline(
             # before the upscale; otherwise cache what the client receives.
             cache_clip = output_index == 0 and context.get("latent_cache_key") is not None
             if upscale_target is not None and regenerate_source is None:
-                # 续写缓存用放大前的 latent。先保存快照，等请求输出成功再写入缓存。
                 with self._dlo_wave_stage("latent upscale"):
                     if cache_clip:
-                        cached_clip = self._snapshot_clip_latents(context, video_latent, audio_latent)
+                        self._cache_clip_latents(context, video_latent, audio_latent)
                     video_latent = self._upscaled_latent(video_latent, upscale_target)
             if latent_refine is not None:
                 video_latent, audio_latent = self._refined_latents(
@@ -4902,7 +4900,7 @@ class MiniMaxH3Pipeline(
             # 按当前请求配置输出 latent、MP4 或解码张量。整轮确认本次输出处理完成，再处理下一个 seed。
             with self._dlo_wave_stage("output decode"):
                 if cache_clip and upscale_target is None:
-                    cached_clip = self._snapshot_clip_latents(context, video_latent, audio_latent)
+                    self._cache_clip_latents(context, video_latent, audio_latent)
                 if context.get("regenerate_output_audio") is not None:
                     audio_latent = context["regenerate_output_audio"]
                 if not self.load_vae_decoder:
@@ -4947,12 +4945,8 @@ class MiniMaxH3Pipeline(
                         del video
                         self._release_stage_cache()
                         audios.append(audio)
-        # 收齐本轮输出准备结果后再发布续写缓存，避免后续请求引用已失败的生成结果。
         with self._dlo_wave_stage("output preparation"):
-            output = self._build_request_output(videos, audios, frame_counts, context, height, width, trim)
-        if cached_clip is not None:
-            self._latent_clip_cache.put(context["latent_cache_key"], cached_clip)
-        return output
+            return self._build_request_output(videos, audios, frame_counts, context, height, width, trim)
 
     def _build_request_output(
         self,
@@ -4991,23 +4985,19 @@ class MiniMaxH3Pipeline(
         audio_latent: torch.Tensor,
     ) -> None:
         """Keep a finished clip's base-canvas latents for later continue_from requests."""
-        # 走逐步执行等直接写入路径时，沿用同一个 latent 快照格式。
-        self._latent_clip_cache.put(
-            context["latent_cache_key"], self._snapshot_clip_latents(context, video_latent, audio_latent)
-        )
-
-    @staticmethod
-    def _snapshot_clip_latents(
-        context: Mapping[str, Any], video_latent: torch.Tensor, audio_latent: torch.Tensor
-    ) -> CachedClip:
-        # 把音视频 latent 复制到 CPU，并保存起始帧和帧数，供后续续写定位重叠片段。
+        # 先检查容量，避免为没有续写消费者的部署分配 CPU 快照。
+        if self._latent_clip_cache.capacity == 0:
+            return
         continuation = context.get("latent_continuation")
-        return CachedClip(
-            video=video_latent.detach().to("cpu", copy=True),
-            audio=audio_latent.detach().to("cpu", copy=True),
-            # A continued clip starts with the tail it repeats.
-            start_frame=continuation.prefix.start_frame if continuation is not None else 0,
-            num_frames=context["num_frames"],
+        self._latent_clip_cache.put(
+            context["latent_cache_key"],
+            CachedClip(
+                video=video_latent.detach().to("cpu", copy=True),
+                audio=audio_latent.detach().to("cpu", copy=True),
+                # A continued clip starts with the tail it repeats.
+                start_frame=continuation.prefix.start_frame if continuation is not None else 0,
+                num_frames=context["num_frames"],
+            ),
         )
 
     def _decoder_stage_output(

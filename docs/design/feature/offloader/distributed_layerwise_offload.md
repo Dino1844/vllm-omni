@@ -507,20 +507,24 @@ failure.
 
 ## Request and loading constraints
 
-AllGather DP multi-concurrency requires:
-
-- explicit `num_inference_steps`;
-- the same `num_inference_steps` for all requests in a wave; and
-- identical request arguments that affect the collective execution path.
+Requests in an AllGather DP wave must have compatible scheduling parameters
+and follow the same collective execution path. The scheduler groups requests
+with the same explicit `num_inference_steps` value or with that field omitted
+for all requests. When requests omit it, the pipeline defaults must resolve
+to the same denoise schedule.
 
 MiniMax H3 supplies its DiT selection through the model preprocessor.
 H3 configurations that share request conditioning across ranks use
-single-request waves. When conditioning is local to each rank, H3 checks
-that all ranks have packed their inputs before each denoise pass. A client
-validation error completes the affected wave with request-level results.
+single-request waves. A combined H3 deployment with an external encoder can
+use the task from inline encoder conditioning. If the task is absent and the
+worker must fetch the conditioning through a connector, H3 schedules one
+request per wave. With rank-local conditioning, H3 checks the packed plan
+and the result of local denoise state initialization before sampling starts.
+A client validation error completes the affected wave with request-level results.
 
 > MiniMax H3 在请求入队前通过模型预处理器提供 DiT 选择信息。多个 rank 共用请求条件时，H3 每轮处理一条请求。
-> 各 rank 独立准备条件时，每次开始 DiT 去噪前，H3 会检查所有 rank 的输入是否都已打包。
+> 双分区部署可读取外部编码器内联条件里的任务。任务要等 worker 通过 connector 收包后才可用时，每轮处理一条请求。
+> 各 rank 独立准备条件时，H3 在每次采样前检查打包后的计划和本地去噪状态初始化结果。
 > 某条请求的输入校验失败时，该轮会结束，各请求收到各自的结果。
 
 The no-AllGather path does not impose these DLO-specific synchronized-wave

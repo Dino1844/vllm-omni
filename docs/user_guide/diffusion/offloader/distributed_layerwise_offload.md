@@ -394,11 +394,11 @@ undeclared auxiliary components remain resident.
 
 ## Data-parallel concurrency
 
-With `data_parallel_size > 1` and AllGather enabled, the scheduler can process
-up to `dp_size` requests per denoising step. Concurrent requests must resolve
-to the same denoise schedule, so every request must provide the same explicit
-`num_inference_steps`. Pipeline defaults are rejected because different request
-modes can resolve the same `None` value to different schedules.
+With `data_parallel_size > 1` and AllGather enabled, a wave can serve up to
+`dp_size` requests. Concurrent requests must resolve to the same denoise
+schedule. Use the same explicit `num_inference_steps` value across the wave,
+or omit it for all requests when the pipeline resolves the same default for
+each request.
 
 ## Limitations
 
@@ -426,7 +426,6 @@ modes can resolve the same `None` value to different schedules.
   affected component until their runtime layouts are validated.
 - Resident leading layers require DiT `rank-local` transfer and a model
   `OffloadPlan` that declares eligible `resident_dit_paths`.
-- DP concurrency requires an explicit, identical inference-step count.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a
 normalized HWR producer is a follow-up design in
