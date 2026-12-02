@@ -694,7 +694,11 @@ def get_minimax_h3_pre_process_func(
         elif not local_media and header is None:
             request.batch_compatibility_key = single_request
         else:
-            frames = header[1] if header is not None else resolve_minimax_h3_num_frames(task, request.sampling_params)
+            if header is None:
+                frames = resolve_minimax_h3_num_frames(task, request.sampling_params)
+            else:
+                encoded_task, frames = header
+                validate_encoded_frame_limit(extra, encoded_task, frames)
             try:
                 windows = _continuation_wave_plan(frames, continuation)
             except ValueError as exc:

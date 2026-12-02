@@ -511,10 +511,13 @@ Requests in an AllGather DP wave must have compatible scheduling parameters
 and follow the same collective execution path. The scheduler groups requests
 with the same explicit `num_inference_steps` value or with that field omitted
 for all requests. When requests omit it, the pipeline defaults must resolve
-to the same denoise schedule. When dispatch repeats requests to fill idle DP
-lanes, each distinct request consumes and publishes its stage payload once.
-The worker forwards the received payload to the lanes repeating that request.
-Input failures propagate to all participating ranks before model execution.
+to the same denoise schedule.
+
+For DLO stage payloads with CFG and pipeline parallel sizes of one, the TP/SP
+leader consumes and publishes each distinct request's payload once. When a
+request repeats to fill idle DP lanes, its owner forwards the payload to
+those lanes. Input failures propagate before model execution. This transport
+applies to DP AllGather with TP/SP payload groups.
 
 MiniMax H3 supplies its DiT selection through the model preprocessor.
 H3 configurations that share request conditioning across ranks use

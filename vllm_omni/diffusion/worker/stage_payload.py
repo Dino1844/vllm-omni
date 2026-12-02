@@ -35,7 +35,12 @@ def dp_stage_payload_wave(
     config: OmniDiffusionConfig, dispatch: OmniDiffusionRequest | list[NewRequestData]
 ) -> Iterator[None]:
     """Bind stage transport to the worker's request assignment for this forward."""
-    if not uses_rank_local_dp_concurrency(config) or config.parallel_config.hsdp_data_parallel:
+    if not (
+        uses_rank_local_dp_concurrency(config)
+        and not config.parallel_config.hsdp_data_parallel
+        and config.parallel_config.cfg_parallel_size == 1
+        and config.parallel_config.pipeline_parallel_size == 1
+    ):
         yield
         return
     requests = [item.req for item in dispatch] if isinstance(dispatch, list) else [dispatch]

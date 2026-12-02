@@ -898,7 +898,7 @@ def test_send_elects_one_tp_sp_leader(monkeypatch, tp_size, accepted):
         assert all(output[HANDLE_KEY] == outputs[0][HANDLE_KEY] for output in outputs)
 
 
-def _dp_connector_worker(rank, directory, prefix):
+def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
     from contextlib import nullcontext
     from datetime import timedelta
 
@@ -913,15 +913,16 @@ def _dp_connector_worker(rank, directory, prefix):
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.platforms import current_omni_platform
 
-    size = 3
+    size = dp_size * tp_size
     dist.init_process_group(
         "gloo", init_method=f"file://{directory}/rdv", rank=rank, world_size=size, timeout=timedelta(seconds=20)
     )
     parallel_state.init_distributed_environment(world_size=size, rank=rank, local_rank=rank, backend="gloo")
-    parallel_state.initialize_model_parallel(data_parallel_size=size, backend="gloo")
+    parallel_state.initialize_model_parallel(data_parallel_size=dp_size, tensor_parallel_size=tp_size, backend="gloo")
+    dp_rank = parallel_state.get_data_parallel_rank()
     config = OmniDiffusionConfig(
         model=str(directory),
-        parallel_config=DiffusionParallelConfig(data_parallel_size=size),
+        parallel_config=DiffusionParallelConfig(data_parallel_size=dp_size, tensor_parallel_size=tp_size),
         enable_distributed_layerwise_offload=True,
         dlo_use_allgather=True,
         stage_id=1,
@@ -941,7 +942,7 @@ def _dp_connector_worker(rank, directory, prefix):
     runner.device = torch.device("cpu")
 
     def forward(batch):
-        value = batch.prompts[0]["additional_information"]["encoded"]["value%"][0]
+        value = batch.prompts[0]["additional_information"]["encoded"]["value"][0]
         return DiffusionOutput(output=value, custom_output={"decoded": value})
 
     runner.pipeline = SimpleNamespace(
@@ -960,14 +961,14 @@ def _dp_connector_worker(rank, directory, prefix):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(current_omni_platform, "reset_peak_memory_stats", lambda: None)
             patch.setattr(runner, "_sample_peak_memory_mb", lambda: 0.0)
-            for turn, (count, missing) in enumerate(((3, False), (1, False), (2, True), (2, False))):
+            for turn, (count, missing) in enumerate(((dp_size, False), (1, False), (2, True), (2, False))):
                 requests = []
                 for index in range(count):
                     request_id = f"{prefix}-{turn}-{index}"
                     req = OmniDiffusionRequest({"prompt": request_id}, OmniDiffusionSamplingParams(seed=1), request_id)
                     requests.append(NewRequestData(request_id, req))
                     if producer and not (missing and index == 1):
-                        payload = {"encoded": {"value%": [torch.tensor([turn, index])]}}
+                        payload = {"encoded": {"value": [torch.tensor([turn, index])]}}
                         assert producer.put("0", "1", request_id + "_0_0", payload)[0]
                 dist.barrier()
                 envelope = requests[0].req if count == 1 else requests
@@ -978,11 +979,12 @@ def _dp_connector_worker(rank, directory, prefix):
                     output = worker.execute_model(envelope, config)
                     if count > 1:
                         output = output["output"]
-                    assert output.output.tolist() == [turn, rank % count]
-                    if rank < count:
+                    assert output.output.tolist() == [turn, dp_rank % count]
+                    if dp_rank < count:
                         handle = output.custom_output[HANDLE_KEY]
-                        delivered, _ = manager.connector.get("1", "2", handle["key"], handle["metadata"])
-                        assert delivered["decoded"].tolist() == [turn, rank]
+                        if runner.is_data_transfer_rank():
+                            delivered, _ = manager.connector.get("1", "2", handle["key"], handle["metadata"])
+                            assert delivered["decoded"].tolist() == [turn, dp_rank]
                     else:
                         assert HANDLE_KEY not in output.custom_output
     finally:
@@ -993,7 +995,21 @@ def _dp_connector_worker(rank, directory, prefix):
         parallel_state.destroy_distributed_env()
 
 
-def test_dp_workers_share_one_connector_read_per_dispatched_request(tmp_path):
+@pytest.mark.parametrize(("dp_size", "tp_size"), [(3, 1), (2, 2)])
+def test_dp_workers_share_one_connector_read_per_dispatched_request(tmp_path, dp_size, tp_size):
+    import time
     from uuid import uuid4
 
-    torch.multiprocessing.spawn(_dp_connector_worker, args=(tmp_path, uuid4().hex), nprocs=3)
+    processes = torch.multiprocessing.spawn(
+        _dp_connector_worker, args=(tmp_path, uuid4().hex, dp_size, tp_size), nprocs=dp_size * tp_size, join=False
+    )
+    deadline = time.monotonic() + 150
+    try:
+        while not processes.join(timeout=1):
+            if time.monotonic() >= deadline:
+                pytest.fail("DP stage-payload workers did not finish within 150 seconds")
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)

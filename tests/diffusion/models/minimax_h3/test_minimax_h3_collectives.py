@@ -513,6 +513,7 @@ def test_continuation_wave_uses_effective_windows(tmp_path, frames, expected, pa
         pytest.param(("t2va", "fl2va"), "inline", ["a", "b"], id="inline-same-dit"),
         pytest.param(("t2va", "ref2va"), "inline", ["a"], id="inline-different-dit"),
         pytest.param(("t2va", "fl2va"), "window", ["a"], id="encoded-window-count"),
+        pytest.param(("t2va", "t2va"), "over-limit", None, id="encoded-frame-limit"),
         pytest.param(("t2va", "fl2va"), "connector", ["a"], id="connector-unknown-task"),
         pytest.param(("t2va", "t2va"), "explicit", ["a", "b"], id="connector-explicit-task"),
     ],
@@ -520,6 +521,7 @@ def test_continuation_wave_uses_effective_windows(tmp_path, frames, expected, pa
 def test_split_stage_dlo_dp_wave_admission(tmp_path, tasks, source, first_wave):
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
     from vllm_omni.model_executor.stage_input_processors.minimax_h3 import encoder2diffusion
@@ -537,8 +539,9 @@ def test_split_stage_dlo_dp_wave_admission(tmp_path, tasks, source, first_wave):
     requests = []
     for request_id, task in zip(("a", "b"), tasks, strict=True):
         payload = None
-        if source in ("inline", "window"):
-            frames, video_t, audio_t = (209, 62, 348) if source == "window" else (22, 7, 37)
+        encoded_shapes = {"inline": (22, 7, 37), "window": (209, 62, 348), "over-limit": (379, 112, 632)}
+        if source in encoded_shapes:
+            frames, video_t, audio_t = encoded_shapes[source]
             payload = MiniMaxH3EncoderConditioning(
                 hidden_states=torch.zeros(3, 5120, dtype=torch.bfloat16),
                 token_tags=torch.zeros(3, dtype=torch.long),
@@ -554,12 +557,16 @@ def test_split_stage_dlo_dp_wave_admission(tmp_path, tasks, source, first_wave):
             ).to_omni_payload()
         result = SimpleNamespace(outputs=[SimpleNamespace(multimodal_output=payload)])
         prompt = encoder2diffusion([result], {"prompt": request_id})
-        options = {"explicit": {"task": task}, "window": {"long_video_mode": "continuation"}}
-        sampling = OmniDiffusionSamplingParams(
-            num_inference_steps=4, num_frames=124, extra_args=options.get(source, {})
-        )
+        extra = {"task": task} if source == "explicit" else {}
+        if source in ("window", "over-limit"):
+            extra["long_video_mode"] = "continuation"
+        sampling = OmniDiffusionSamplingParams(num_inference_steps=4, num_frames=124, extra_args=extra)
         requests.append(OmniDiffusionRequest(prompt, sampling, request_id))
-    assert _schedule_h3_wave(config, requests) == first_wave
+    if first_wave is None:
+        with pytest.raises(OmniClientError, match="output duration exceeds"):
+            _schedule_h3_wave(config, requests)
+    else:
+        assert _schedule_h3_wave(config, requests) == first_wave
 
 
 @pytest.mark.cpu

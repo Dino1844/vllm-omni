@@ -65,8 +65,10 @@ def load_minimax_h3_images(value: Any) -> list[Image.Image]:
                 raise OmniClientError(f"MiniMax H3 expected one image, got {len(loaded)}")
             images.extend(loaded)
         return images
-    if isinstance(value, (str, os.PathLike)):
+    if isinstance(value, (str, os.PathLike, Image.Image)):
         try:
+            if isinstance(value, Image.Image):
+                return [value.convert("RGB")]
             if os.path.getsize(value) > MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES:
                 raise OmniClientError("MiniMax H3 reference image exceeds the 30 MiB size limit")
             with open_image(value) as image:
@@ -77,11 +79,10 @@ def load_minimax_h3_images(value: Any) -> list[Image.Image]:
                     )
                 return [image.convert("RGB")]
         except (OSError, Image.DecompressionBombError) as exc:
-            if isinstance(exc, OSError) and exc.errno is not None and not isinstance(exc, FileNotFoundError):
+            path_error = isinstance(exc, (FileNotFoundError, NotADirectoryError, IsADirectoryError))
+            if isinstance(exc, OSError) and exc.errno is not None and not path_error:
                 raise
             raise OmniClientError("MiniMax H3 could not read the reference image") from exc
-    if isinstance(value, Image.Image):
-        return [value.convert("RGB")]
     if isinstance(value, torch.Tensor):
         tensor = value.detach().float().cpu()
         if tensor.ndim == 4 and tensor.shape[0] == 1:
