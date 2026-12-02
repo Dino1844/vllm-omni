@@ -199,6 +199,9 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
             return
         route = _dp_payload_route.get()
         if route is not None and route.source_rank is not None:
+            for output in outputs:
+                for key in payload_keys:
+                    output.custom_output.pop(key, None)
             return
         from_stage, to_stage = self._kv_transfer_manager.send_stages
         if not from_stage or not to_stage:

@@ -527,8 +527,10 @@ A client validation error completes the affected wave with request-level results
 For DLO stage payloads with CFG and pipeline parallel sizes of one, the worker
 identifies the DP rank that owns each request and the ranks that repeat it.
 The owner reads and publishes each connector payload once through its TP/SP
-leader. Repeated ranks receive the input from the owner. If any input is
-missing, all ranks leave the wave before model execution.
+leader. Repeated ranks receive the input from the owner and omit the declared
+stage payload from their replies. If a dictionary prompt is missing a required
+stage input, all ranks leave the wave before model execution. Plain text
+prompts bypass stage-payload lookup.
 
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.
