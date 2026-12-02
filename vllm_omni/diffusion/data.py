@@ -17,7 +17,7 @@ import huggingface_hub
 import numpy as np
 import torch
 from PIL import Image
-from pydantic import model_validator
+from pydantic import TypeAdapter, model_validator
 from typing_extensions import Self
 from vllm.config import KernelConfig
 from vllm.config.utils import config
@@ -54,6 +54,8 @@ from vllm_omni.quantization import build_quant_config
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
+
+    from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
 
 # Import after TYPE_CHECKING to avoid circular imports at runtime
 # The actual import is deferred to __post_init__ to avoid import order issues
@@ -1438,6 +1440,8 @@ class OmniDiffusionConfig:
     def __post_init__(self):
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
+        self.weight_sharing: SharedWeightGroupConfig | None = None
+
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
             raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {self.dlo_chunk_size_mb!r}")
 
@@ -1464,7 +1468,9 @@ class OmniDiffusionConfig:
             raise ValueError("vae_spatial_temporal_chunk_size must be a positive integer")
         if self.vae_fast_path not in VAE_FAST_PATH_LEVELS:
             raise ValueError(f"vae_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {self.vae_fast_path!r}")
-        kernels = KernelConfig(moe_backend=self.moe_backend, linear_backend=self.linear_backend)
+        kernels = TypeAdapter[KernelConfig](KernelConfig).validate_python(
+            {"moe_backend": self.moe_backend, "linear_backend": self.linear_backend}
+        )
         self.moe_backend = kernels.moe_backend
         self.linear_backend = kernels.linear_backend
 
@@ -1846,7 +1852,7 @@ class OmniDiffusionConfig:
         self.max_multimodal_image_inputs = metadata.max_multimodal_image_inputs
         self.supports_mixed_reference_inputs = metadata.supports_mixed_reference_inputs
 
-    def _load_component_transformer_config(self) -> bool:
+    def _load_component_transformer_config(self, model: str) -> bool:
         """Load a registered pipeline's component-level DiT configuration."""
         from vllm.transformers_utils.config import get_hf_file_to_dict
 
@@ -1854,16 +1860,16 @@ class OmniDiffusionConfig:
 
         transformer_subfolder = get_transformer_config_subfolder(
             self.model_class_name,
-            model=self.model,
+            model=model,
             revision=self.revision,
         )
         tf_config_dict = get_hf_file_to_dict(
             f"{transformer_subfolder}/config.json",
-            self.model,
+            model,
             revision=self.revision,
         )
         if tf_config_dict is None:
-            tf_config_dict = get_hf_file_to_dict("unet/config.json", self.model, revision=self.revision)
+            tf_config_dict = get_hf_file_to_dict("unet/config.json", model, revision=self.revision)
         if tf_config_dict is None:
             return False
         self.set_tf_model_config(TransformerConfig.from_dict(tf_config_dict))
@@ -1950,7 +1956,7 @@ class OmniDiffusionConfig:
                             exc,
                         )
                 else:
-                    if not self._load_component_transformer_config():
+                    if not self._load_component_transformer_config(self.model):
                         self.set_tf_model_config(TransformerConfig())
             else:
                 raise FileNotFoundError("Diffusers pipeline index not found")
@@ -1995,7 +2001,7 @@ class OmniDiffusionConfig:
 
                     if (
                         self.model_class_name in DiffusionModelRegistry.get_supported_archs()
-                        and self._load_component_transformer_config()
+                        and self._load_component_transformer_config(self.model)
                     ):
                         logger.info(
                             "Using explicitly selected diffusion pipeline %r with component-level configuration.",
@@ -2084,7 +2090,7 @@ class OmniDiffusionConfig:
                         MING_IMAGE_PIPELINE.diffusers_class_name,
                         *MING_IMAGE_PIPELINE.diffusers_class_aliases,
                     ):
-                        if not self._load_component_transformer_config():
+                        if not self._load_component_transformer_config(self.model):
                             self.set_tf_model_config(TransformerConfig())
                     else:
                         self.tf_model_config = TransformerConfig()

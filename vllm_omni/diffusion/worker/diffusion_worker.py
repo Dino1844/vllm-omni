@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -48,6 +48,7 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
+    uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -86,6 +87,7 @@ from vllm_omni.diffusion.sched.interface import (
 )
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin, DPStagePayloadRoute
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.inputs.data import OmniInteractionPrompt
@@ -102,6 +104,11 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
+
+
+class _StartWeightUpdateWithId(Protocol):
+    def __call__(self, *, update_id: str) -> None: ...
+
 
 logger = init_logger(__name__)
 
@@ -370,6 +377,36 @@ def _device_capability_at_least(capability: int) -> bool:
     return bool(current_platform.has_device_capability(capability))
 
 
+def _stage_payload_scope(
+    config: OmniDiffusionConfig,
+    dispatch: OmniDiffusionRequest | list[NewRequestData],
+    request_index: int,
+    dp_rank: int | None,
+) -> AbstractContextManager[None]:
+    if not uses_rank_local_dp_concurrency(config):
+        return nullcontext()
+    parallel = config.parallel_config
+    if parallel.hsdp_data_parallel or parallel.cfg_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+        return nullcontext()
+    requests = (item.req for item in dispatch) if isinstance(dispatch, list) else (dispatch,)
+    receives_input = bool(config.stage_input_payload_keys) or any(
+        isinstance(req.prompt, dict)
+        and isinstance(req.prompt.get(DiffusionStagePayloadMixin._STAGE_PAYLOAD_HANDLE_KEY), dict)
+        for req in requests
+    )
+    if not receives_input and not config.stage_output_payload_keys:
+        return nullcontext()
+    # A singleton RPC carries the same request on every lane and only lane zero owns it.
+    dp_group = get_dp_group()
+    if dp_rank is None:
+        dp_rank = dp_group.rank_in_group
+    count = len(dispatch) if isinstance(dispatch, list) else 1
+    ranks = range(request_index, dp_group.world_size, count)
+    if dp_rank == ranks.start:
+        return DPStagePayloadRoute(None, ranks[1:], receives_input).bind()
+    return DPStagePayloadRoute(ranks.start, range(0), receives_input).bind()
+
+
 def _flashinfer_autotune_wanted(od_config: Any) -> bool:
     """Resolve ``diffusion_flashinfer_autotune``: True / False are explicit; None (default) means auto.
 
@@ -456,6 +493,8 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    vllm_config: VllmConfig | None = None
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 
@@ -476,7 +515,6 @@ class DiffusionWorker:
         self.od_config = od_config
         self.set_proc_title = set_proc_title
         self.device: torch.device | None = None
-        self.vllm_config: VllmConfig | None = None
         self.model_runner: DiffusionModelRunner | None = None
         self.init_snapshot: MemorySnapshot | None = None
         self.requested_memory: int | None = None
@@ -534,7 +572,8 @@ class DiffusionWorker:
                 # forward, which reads the compilation config from the current
                 # ``VllmConfig``. Publish it for the duration, as the other
                 # model-touching init steps do.
-                with set_current_vllm_config(self.vllm_config):
+                config = self.vllm_config
+                with set_current_vllm_config(config) if config is not None else nullcontext():
                     self.init_lora_manager()
         except Exception:
             # init_device() owns process-global distributed state. If anything
@@ -546,7 +585,7 @@ class DiffusionWorker:
 
     def _init_weight_transfer_engine(self) -> None:
         """Create the WTE after the current pipeline has been materialized."""
-        if self.weight_transfer_engine is not None:
+        if self.weight_transfer_engine is not None or self.vllm_config is None:
             return
         wt_config = getattr(self.vllm_config, "weight_transfer_config", None)
         if wt_config is None:
@@ -681,6 +720,8 @@ class DiffusionWorker:
 
     def _create_profiler(self) -> WorkerProfiler | None:
         profiler_config = self.od_config.profiler_config
+        if profiler_config is None or isinstance(profiler_config, dict):
+            return None
         profiler_type = getattr(profiler_config, "profiler", None)
         if profiler_type == "torch":
             return create_omni_profiler(
@@ -722,7 +763,9 @@ class DiffusionWorker:
         Graph-captured paths are safe: their eager warm-up runs before capture, so capture only
         sees cache hits.
         """
-        od_config = getattr(self, "od_config", None)
+        od_config: OmniDiffusionConfig | None = getattr(self, "od_config", None)
+        if od_config is None:
+            return nullcontext()
         enabled = self.__dict__.get("_flashinfer_autotune_on")
         if enabled is None:
             enabled = self._flashinfer_autotune_on = _flashinfer_autotune_wanted(od_config)
@@ -844,7 +887,6 @@ class DiffusionWorker:
         )
         with (
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
-            set_current_vllm_config(self.vllm_config),
             cutlass_fp8_context,
         ):
             self.model_runner.load_model(
@@ -1169,8 +1211,9 @@ class DiffusionWorker:
             if update_id is not None:
                 from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                start = engine.start_weight_update
+                if _accepts_update_id(start):
+                    cast(_StartWeightUpdateWithId, start)(update_id=update_id)
                 else:
                     engine.start_weight_update()
             else:
@@ -1289,31 +1332,28 @@ class DiffusionWorker:
         # DP multi-concurrency: pick one request per DP rank.
         # Use rank_in_group (DP rank) not global rank, so that SP/TP/CFG
         # ranks within the same DP replica select the same request.
-        is_batch = isinstance(req, list)
+        dp_rank = None
+        request_index = 0
         if isinstance(req, list):
             from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
 
             dp_rank = get_data_parallel_rank()
-            idx = dp_rank % len(req)
-            new_req = req[idx]
+            request_index = dp_rank % len(req)
+            new_req = req[request_index]
             validate_new_request_data_identity(new_req)
             request = new_req.req
             diffusion_kv_metadata = new_req.diffusion_kv_metadata
         else:
             request = req
 
-        if self.lora_manager is not None:
-            try:
-                self.lora_manager.set_request_adapters(
-                    request.sampling_params.lora_request, request.sampling_params.lora_scale
-                )
-            except Exception as exc:
-                if request.sampling_params.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+        self._set_request_adapters(request.sampling_params.lora_request, request.sampling_params.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with ctx, self._flashinfer_autotune_context([request]):
+        with (
+            ctx,
+            self._flashinfer_autotune_context([request]),
+            _stage_payload_scope(od_config, req, request_index, dp_rank),
+        ):
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
@@ -1324,10 +1364,8 @@ class DiffusionWorker:
         # Each primary rank returns its own output tagged with its DP rank
         # so the executor can match results to requests by dp_rank.
         # Non-primary ranks (SP/TP > 0) do not reply.
-        if is_batch:
-            from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
-
-            return {"dp_rank": get_data_parallel_rank(), "output": output}
+        if dp_rank is not None:
+            return {"dp_rank": dp_rank, "output": output}
         return output
 
     def execute_model_batch(
@@ -1338,12 +1376,7 @@ class DiffusionWorker:
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            try:
-                self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
-            except Exception as exc:
-                if sp.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            self._set_request_adapters(sp.lora_request, sp.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
@@ -1425,8 +1458,16 @@ class DiffusionWorker:
                 lora_request, lora_scale = entry
                 break
 
+        self._set_request_adapters(lora_request, lora_scale)
+
+    def _set_request_adapters(
+        self, lora_request: LoRARequest | list[LoRARequest] | None, lora_scale: float | list[float]
+    ) -> None:
+        if self.lora_manager is None:
+            return
         try:
-            self.lora_manager.set_request_adapters(lora_request, lora_scale)
+            adapters = tuple(lora_request) if isinstance(lora_request, list) else lora_request
+            self.lora_manager.set_request_adapters(adapters, lora_scale)
         except Exception as exc:
             if lora_request is not None:
                 raise
@@ -1849,7 +1890,7 @@ class WorkerProc:
         self.context = zmq.Context(io_threads=2)
 
         # Initialize MessageQueue reader from handle
-        self.mq = MessageQueue.create_from_handle(broadcast_handle, gpu_id)
+        self.mq: MessageQueue | None = MessageQueue.create_from_handle(broadcast_handle, gpu_id)
 
         self.result_mq = None
         self.result_mq_handle = None
@@ -2294,7 +2335,10 @@ class WorkerProc:
 
     def recv_message(self) -> Any:
         """Receive one complete broadcast message without dropping overflow data."""
-        return self.mq.dequeue(indefinite=True)
+        mq = self.mq
+        if mq is None:
+            raise RuntimeError("The diffusion worker request queue is closed")
+        return mq.dequeue(indefinite=True)
 
     def _worker_busy_loop(self) -> None:
         """Main busy loop for Multiprocessing Workers."""
