@@ -435,9 +435,6 @@ AllGather wave, the other requests receive a retry message.
 `--kv-isolate` with reference rows also requires an attention backend that
 supports compact reference KV. `FASTVIDEO_VSA` does not support this case.
 
-> 启用 `--kv-isolate` 时，H3 在采样前拒绝潜变量掩码编辑。同步接口直接返回 HTTP 400。
-> 异步接口先创建任务，客户端查询失败任务时收到 400。DLO AllGather 同轮的其他请求收到重试提示。
-
 ### MiniMax H3 Regenerate
 
 A server started with the
@@ -576,11 +573,6 @@ curl -s http://localhost:8091/v1/videos \
   HTTP 400. The asynchronous endpoint creates a job, and polling the failed
   job returns HTTP 400.
   Use the in-request latent-tail continuation on this layout.
-
-> DLO AllGather 让各 rank 独立准备请求条件时，H3 会在入队前拒绝 `continue_from`。
-> 跨请求续写需要所有 rank 读取同一份源 latent，因此该布局关闭每个 worker 的视频 latent 缓存。
-> 同步接口直接返回 HTTP 400。异步接口先创建任务，客户端查询失败任务时收到 400。
-> 在此布局中，可以使用同一请求内的长视频续写。
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 

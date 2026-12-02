@@ -522,11 +522,6 @@ request per wave. With rank-local conditioning, H3 checks the packed plan
 and the result of local denoise state initialization before sampling starts.
 A client validation error completes the affected wave with request-level results.
 
-> MiniMax H3 在请求入队前通过模型预处理器提供 DiT 选择信息。多个 rank 共用请求条件时，H3 每轮处理一条请求。
-> 双分区部署可读取外部编码器内联条件里的任务。任务要等 worker 通过 connector 收包后才可用时，每轮处理一条请求。
-> 各 rank 独立准备条件时，H3 在每次采样前检查打包后的计划和本地去噪状态初始化结果。
-> 某条请求的输入校验失败时，该轮会结束，各请求收到各自的结果。
-
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.
 
