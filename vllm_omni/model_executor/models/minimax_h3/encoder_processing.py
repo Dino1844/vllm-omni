@@ -181,32 +181,21 @@ def continuation_inherits_source_canvas(task: str, sampling: Any) -> bool:
     )
 
 
-def resolve_minimax_h3_shape(
-    task: str,
-    sampling: Any,
-    image: Image.Image | None,
-    *,
-    continuation_window: bool = True,
-) -> tuple[int, int, int, int, int]:
-    """Resolve the sampled canvas and length.
+def _minimax_h3_target(extra: Mapping[str, Any]) -> Mapping[str, Any]:
+    target = extra.get("target")
+    if target is not None and not isinstance(target, Mapping):
+        raise OmniClientError("MiniMax H3 extra_args['target'] must be an object")
+    return target or {}
 
-    A ``continue_from`` request describes the clip it returns; its sampled
-    window prepends the hidden overlap unless ``continuation_window`` is off.
-    """
-    # The diffusion package exports a pipeline that imports this shared module.
-    from vllm_omni.diffusion.models.minimax_h3.time_request import (
-        MINIMAX_H3_SHAPE_PLANNER,
-        minimax_h3_align_frame_count,
-    )
+
+def resolve_minimax_h3_num_frames(task: str, sampling: Any, *, continuation_window: bool = True) -> int:
+    from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_align_frame_count
 
     fps = int(getattr(sampling, "fps", None) or MINIMAX_H3_FPS)
     if fps != MINIMAX_H3_FPS:
         raise OmniClientError(f"MiniMax H3 output fps is fixed at {MINIMAX_H3_FPS}")
     extra = sampling.extra_args or {}
-    target = extra.get("target")
-    if target is not None and not isinstance(target, Mapping):
-        raise OmniClientError("MiniMax H3 extra_args['target'] must be an object")
-    target = target if isinstance(target, Mapping) else {}
+    target = _minimax_h3_target(extra)
     max_seconds = max_output_seconds(extra, task)
     duration_range = f"in [4, {max_seconds:g}] seconds"
     duration = target.get("duration_seconds", extra.get("duration_seconds", extra.get("duration")))
@@ -241,6 +230,26 @@ def resolve_minimax_h3_shape(
                 f"got {requested_frames / fps:.3f} seconds"
             )
 
+    return num_frames
+
+
+def resolve_minimax_h3_shape(
+    task: str,
+    sampling: Any,
+    image: Image.Image | None,
+    *,
+    continuation_window: bool = True,
+) -> tuple[int, int, int, int, int]:
+    """Resolve the sampled canvas and length.
+
+    A ``continue_from`` request describes the clip it returns; its sampled
+    window prepends the hidden overlap unless ``continuation_window`` is off.
+    """
+    from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_SHAPE_PLANNER
+
+    num_frames = resolve_minimax_h3_num_frames(task, sampling, continuation_window=continuation_window)
+    extra = sampling.extra_args or {}
+    target = _minimax_h3_target(extra)
     height = getattr(sampling, "height", None)
     width = getattr(sampling, "width", None)
     if task == "t2va" and (height is None) != (width is None) and resolve_continuation_request(extra) is not None:
@@ -272,7 +281,7 @@ def resolve_minimax_h3_shape(
         width,
         num_frames,
         MINIMAX_H3_SHAPE_PLANNER.video_latent_t(num_frames),
-        MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(num_frames / fps),
+        MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(num_frames / MINIMAX_H3_FPS),
     )
 
 

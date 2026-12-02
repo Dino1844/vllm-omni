@@ -511,14 +511,19 @@ Requests in an AllGather DP wave must have compatible scheduling parameters
 and follow the same collective execution path. The scheduler groups requests
 with the same explicit `num_inference_steps` value or with that field omitted
 for all requests. When requests omit it, the pipeline defaults must resolve
-to the same denoise schedule.
+to the same denoise schedule. When dispatch repeats requests to fill idle DP
+lanes, each distinct request consumes and publishes its stage payload once.
+The worker forwards the received payload to the lanes repeating that request.
+Input failures propagate to all participating ranks before model execution.
 
 MiniMax H3 supplies its DiT selection through the model preprocessor.
 H3 configurations that share request conditioning across ranks use
 single-request waves. A combined H3 deployment with an external encoder can
 use the task from inline encoder conditioning. If the task is absent and the
 worker must fetch the conditioning through a connector, H3 schedules one
-request per wave. With rank-local conditioning, H3 checks the packed plan
+request per wave. Windowed H3 requests also need matching continuation window
+boundaries. When only the connector knows the encoded frame count, each windowed
+request runs alone. With rank-local conditioning, H3 checks the packed plan
 and the result of local denoise state initialization before sampling starts.
 A client validation error completes the affected wave with request-level results.
 

@@ -198,7 +198,10 @@ conditioning across those ranks.
 With separate encoder and diffusion stages, a combined H3 deployment groups
 requests using the task in inline encoder conditioning or an explicit task.
 If the task only becomes available after a worker fetches the conditioning
-through a connector, H3 schedules one request per wave.
+through a connector, H3 schedules one request per wave. In-request continuation
+can batch text and first-frame requests when their actual window boundaries
+match. With an external encoder, H3 uses the frame count in the inline header
+or schedules the windowed request alone if the frame count is unavailable.
 
 The `quality=high` Cache-DiT profile is unavailable with DP AllGather
 because it can skip different weight collectives on different ranks.

@@ -896,3 +896,104 @@ def test_send_elects_one_tp_sp_leader(monkeypatch, tp_size, accepted):
     assert len(connector.put_calls) == 1
     if accepted:
         assert all(output[HANDLE_KEY] == outputs[0][HANDLE_KEY] for output in outputs)
+
+
+def _dp_connector_worker(rank, directory, prefix):
+    from contextlib import nullcontext
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.platforms import current_omni_platform
+
+    size = 3
+    dist.init_process_group(
+        "gloo", init_method=f"file://{directory}/rdv", rank=rank, world_size=size, timeout=timedelta(seconds=20)
+    )
+    parallel_state.init_distributed_environment(world_size=size, rank=rank, local_rank=rank, backend="gloo")
+    parallel_state.initialize_model_parallel(data_parallel_size=size, backend="gloo")
+    config = OmniDiffusionConfig(
+        model=str(directory),
+        parallel_config=DiffusionParallelConfig(data_parallel_size=size),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+        stage_id=1,
+        stage_input_payload_keys=["encoded"],
+        stage_output_payload_keys=["decoded"],
+        omni_kv_config={
+            "stage_id": 1,
+            "omni_from_stage": "1",
+            "omni_to_stage": "2",
+            "engine_input_source": [0],
+            "connector_config": {"type": "SharedMemoryConnector"},
+        },
+    )
+    manager = OmniKVTransferManager.from_od_config(config)
+    runner = object.__new__(DiffusionModelRunner)
+    runner.od_config = config
+    runner.device = torch.device("cpu")
+
+    def forward(batch):
+        value = batch.prompts[0]["additional_information"]["encoded"]["value%"][0]
+        return DiffusionOutput(output=value, custom_output={"decoded": value})
+
+    runner.pipeline = SimpleNamespace(
+        device=runner.device,
+        forward=forward,
+    )
+    runner.init_omni_connectors(config, manager, synchronous=True)
+    runner.kv_transfer_manager = runner.cache_backend = runner.vllm_config = None
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = runner
+    worker.lora_manager = None
+    worker._get_profiler = lambda: None
+    worker._flashinfer_autotune_context = lambda requests: nullcontext()
+    producer = SharedMemoryConnector({}) if rank == 0 else None
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(current_omni_platform, "reset_peak_memory_stats", lambda: None)
+            patch.setattr(runner, "_sample_peak_memory_mb", lambda: 0.0)
+            for turn, (count, missing) in enumerate(((3, False), (1, False), (2, True), (2, False))):
+                requests = []
+                for index in range(count):
+                    request_id = f"{prefix}-{turn}-{index}"
+                    req = OmniDiffusionRequest({"prompt": request_id}, OmniDiffusionSamplingParams(seed=1), request_id)
+                    requests.append(NewRequestData(request_id, req))
+                    if producer and not (missing and index == 1):
+                        payload = {"encoded": {"value%": [torch.tensor([turn, index])]}}
+                        assert producer.put("0", "1", request_id + "_0_0", payload)[0]
+                dist.barrier()
+                envelope = requests[0].req if count == 1 else requests
+                if missing:
+                    with pytest.raises(RuntimeError, match="Stage payload unavailable"):
+                        worker.execute_model(envelope, config)
+                else:
+                    output = worker.execute_model(envelope, config)
+                    if count > 1:
+                        output = output["output"]
+                    assert output.output.tolist() == [turn, rank % count]
+                    if rank < count:
+                        handle = output.custom_output[HANDLE_KEY]
+                        delivered, _ = manager.connector.get("1", "2", handle["key"], handle["metadata"])
+                        assert delivered["decoded"].tolist() == [turn, rank]
+                    else:
+                        assert HANDLE_KEY not in output.custom_output
+    finally:
+        if producer:
+            producer.close()
+        manager.connector.close()
+        parallel_state.destroy_model_parallel()
+        parallel_state.destroy_distributed_env()
+
+
+def test_dp_workers_share_one_connector_read_per_dispatched_request(tmp_path):
+    from uuid import uuid4
+
+    torch.multiprocessing.spawn(_dp_connector_worker, args=(tmp_path, uuid4().hex), nprocs=3)

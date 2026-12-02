@@ -846,12 +846,13 @@ class MiniMaxH3EncoderConditioning:
         )
 
     @staticmethod
-    def task_from_omni_payload(payload: Mapping[str, Any]) -> str | None:
-        """Read the task header when admission can access it without a device copy."""
+    def admission_header(payload: Mapping[str, Any]) -> tuple[str, int] | None:
+        """Read the task and encoded frame count without copying conditioning off the device."""
         layout = _wire_layout(payload)
         if layout.device.type != "cpu" or layout.layout != torch.strided:
             return None
-        return _wire_layout_task(layout[:_ENCODER_LAYOUT_HEADER_SIZE].tolist())
+        header = layout[:_ENCODER_LAYOUT_HEADER_SIZE].tolist()
+        return _wire_layout_task(header), header[5]
 
     @classmethod
     def from_omni_payload(cls, payload: Mapping[str, Any]) -> MiniMaxH3EncoderConditioning:

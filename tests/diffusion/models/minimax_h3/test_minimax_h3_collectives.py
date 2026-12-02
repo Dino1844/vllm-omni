@@ -8,6 +8,7 @@ import os
 import time
 from contextlib import nullcontext
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -156,7 +157,6 @@ def _check_rank_local_dp(rank, backend, world, model_path):
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
-    from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import PreparedEncoderInputs
@@ -276,7 +276,7 @@ def _check_rank_local_dp(rank, backend, world, model_path):
         def prepare_request(raw_prompt, params):
             mode = raw_prompt["mode"]
             if mode == "invalid-reference" and rank == 1:
-                raise OmniClientError("invalid reference")
+                module.load_minimax_h3_images(Path(model_path) / "bad.png")
             text_len = 130 if mode == "short-pin" and rank == 1 else 4
             context = {
                 **dict.fromkeys(module._MINIMAX_H3_DENOISE_INPUT_KEYS),
@@ -334,12 +334,17 @@ def _check_rank_local_dp(rank, backend, world, model_path):
                     keyframe_frame_indices=[0] if rank == 1 else None,
                 )
             if mode == "valid":
-                context["latent_cache_key"] = f"valid-{rank}"
+                context.update(
+                    latent_t=7,
+                    audio_t=37,
+                    continuation=(277 if rank == 0 else 141, 22),
+                    latent_cache_key=f"valid-{rank}",
+                )
             return context
 
         model._prepare_request_inputs = prepare_request
         for mode, expected, expected_samples in (
-            ("invalid-reference", "invalid reference", 0),
+            ("invalid-reference", "reference image", 0),
             ("different-denoise-schedule", "incompatible plans at denoise preparation", 0),
             ("short-pin", "seq_len 128 < used rows", 0),
             ("continuation-pin", "seq_len 128 < used rows", 1),
@@ -412,6 +417,7 @@ def _run_collectives(tmp_path, backend, *, rank_local_model=None):
 
 @pytest.mark.cpu
 def test_two_rank_conditioning_and_errors_gloo(tmp_path):
+    (tmp_path / "bad.png").write_bytes(b"invalid image")
     partition = tmp_path / "Ref2VA"
     partition.mkdir()
     (partition / "model_index.json").write_text(
@@ -473,11 +479,40 @@ def test_dlo_dp_wave_admission(tmp_path, parallel_kwargs, other_id, first_wave):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(("frames", "expected"), [(124, ["text", "keyframe"]), (209, ["text"])])
+@pytest.mark.parametrize("partition", ["combined", "fl2va"])
+def test_continuation_wave_uses_effective_windows(tmp_path, frames, expected, partition):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        model_class_name="MiniMaxH3Pipeline",
+        task_type=partition,
+        max_num_seqs=2,
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+    requests = [
+        OmniDiffusionRequest(
+            {"prompt": name, "multi_modal_data": media},
+            OmniDiffusionSamplingParams(num_frames=frames, extra_args={"long_video_mode": "continuation"}),
+            name,
+        )
+        for name, media in (("text", {}), ("keyframe", {"image": "frame.png"}))
+    ]
+    assert _schedule_h3_wave(config, requests) == expected
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize(
     ("tasks", "source", "first_wave"),
     [
         pytest.param(("t2va", "fl2va"), "inline", ["a", "b"], id="inline-same-dit"),
         pytest.param(("t2va", "ref2va"), "inline", ["a"], id="inline-different-dit"),
+        pytest.param(("t2va", "fl2va"), "window", ["a"], id="encoded-window-count"),
         pytest.param(("t2va", "fl2va"), "connector", ["a"], id="connector-unknown-task"),
         pytest.param(("t2va", "t2va"), "explicit", ["a", "b"], id="connector-explicit-task"),
     ],
@@ -502,25 +537,26 @@ def test_split_stage_dlo_dp_wave_admission(tmp_path, tasks, source, first_wave):
     requests = []
     for request_id, task in zip(("a", "b"), tasks, strict=True):
         payload = None
-        if source == "inline":
+        if source in ("inline", "window"):
+            frames, video_t, audio_t = (209, 62, 348) if source == "window" else (22, 7, 37)
             payload = MiniMaxH3EncoderConditioning(
                 hidden_states=torch.zeros(3, 5120, dtype=torch.bfloat16),
                 token_tags=torch.zeros(3, dtype=torch.long),
                 task=task,
                 height=32,
                 width=32,
-                num_frames=22,
-                latent_t=5,
-                audio_t=10,
+                num_frames=frames,
+                latent_t=video_t,
+                audio_t=audio_t,
                 visual_condition=torch.ones(1, 96) if task != "t2va" else None,
                 visual_condition_shapes=((1, 2, 2),) if task != "t2va" else (),
                 keyframe_frame_indices=(0,) if task == "fl2va" else (),
             ).to_omni_payload()
         result = SimpleNamespace(outputs=[SimpleNamespace(multimodal_output=payload)])
         prompt = encoder2diffusion([result], {"prompt": request_id})
+        options = {"explicit": {"task": task}, "window": {"long_video_mode": "continuation"}}
         sampling = OmniDiffusionSamplingParams(
-            num_inference_steps=4,
-            extra_args={"task": task} if source == "explicit" else {},
+            num_inference_steps=4, num_frames=124, extra_args=options.get(source, {})
         )
         requests.append(OmniDiffusionRequest(prompt, sampling, request_id))
     assert _schedule_h3_wave(config, requests) == first_wave

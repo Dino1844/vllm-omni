@@ -104,6 +104,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     continuation_inherits_source_canvas,
     encode_media,
     prepare_encoder_inputs,
+    resolve_minimax_h3_num_frames,
     resolve_minimax_h3_task,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
@@ -620,19 +621,23 @@ def _uses_rank_local_conditioning(od_config: OmniDiffusionConfig) -> bool:
     )
 
 
-def _inline_encoder_task(prompt: object) -> str | None:
+def _inline_encoder_header(prompt: object) -> tuple[str, int] | None:
     additional = prompt.get("additional_information") if isinstance(prompt, Mapping) else None
     payload = additional.get("encoder_output") if isinstance(additional, Mapping) else None
     if not isinstance(payload, Mapping):
         return None
     try:
-        return MiniMaxH3EncoderConditioning.task_from_omni_payload(payload)
+        return MiniMaxH3EncoderConditioning.admission_header(payload)
     except ValueError:
         return None
 
 
 def _dit_partition(task: str) -> str:
     return "ref2va" if task == "ref2va" else "fl2va"
+
+
+def _continuation_wave_plan(frames: int, continuation: tuple[int, int]) -> tuple[tuple[int, int], ...]:
+    return tuple((window.start, window.end) for window in plan_continuation_windows(frames, *continuation))
 
 
 def get_minimax_h3_pre_process_func(
@@ -654,22 +659,47 @@ def get_minimax_h3_pre_process_func(
                 "MiniMax H3 continue_from is unavailable with DLO AllGather and rank-local request conditioning. "
                 "Use in-request long-video continuation on this layout."
             )
+        single_request = ("minimax_h3", "single_request", request.request_id)
         if not rank_local:
-            request.batch_compatibility_key = ("minimax_h3", "single_request", request.request_id)
-        elif combined:
-            task = extra.get("task")
-            if local_media:
-                prompt = request.prompt
-                media = (prompt.get("multi_modal_data") or {}) if isinstance(prompt, dict) else {}
-                task = resolve_minimax_h3_task(
-                    task, media, partition=partition, audio_mode=extra.get("audio_mode", "native")
-                )
-            elif task is None:
-                task = _inline_encoder_task(request.prompt)
-            if task is None:
-                request.batch_compatibility_key = ("minimax_h3", "single_request", request.request_id)
-            else:
-                request.batch_compatibility_key = ("minimax_h3", _dit_partition(str(task).lower()))
+            request.batch_compatibility_key = single_request
+            return request
+        windowed = extra.get("long_video_mode", "continuation" if extra.get("long_video") else "full") == "continuation"
+        if not (combined or windowed):
+            return request
+
+        task = extra.get("task")
+        header = None
+        if local_media:
+            prompt = request.prompt
+            media = (prompt.get("multi_modal_data") or {}) if isinstance(prompt, dict) else {}
+            if task is None and windowed and partition == "combined" and not combined:
+                # Modular weights select their default task during worker initialization.
+                request.batch_compatibility_key = single_request
+                return request
+            task = resolve_minimax_h3_task(
+                task, media, partition=partition, audio_mode=extra.get("audio_mode", "native")
+            )
+        else:
+            header = _inline_encoder_header(request.prompt)
+            if task is None and header is not None:
+                task = header[0]
+        if task is None:
+            request.batch_compatibility_key = single_request
+            return request
+        task = str(task).lower()
+        key = ("minimax_h3", _dit_partition(task))
+        continuation = resolve_continuation(extra, task=task, step_execution=bool(od_config.step_execution))
+        if continuation is None:
+            request.batch_compatibility_key = key
+        elif not local_media and header is None:
+            request.batch_compatibility_key = single_request
+        else:
+            frames = header[1] if header is not None else resolve_minimax_h3_num_frames(task, request.sampling_params)
+            try:
+                windows = _continuation_wave_plan(frames, continuation)
+            except ValueError as exc:
+                raise OmniClientError(str(exc)) from exc
+            request.batch_compatibility_key = (*key, windows)
         return request
 
     return preprocess
@@ -4797,7 +4827,7 @@ class MiniMaxH3Pipeline(
                 stage.plan = (
                     num_outputs,
                     context["num_frames"] if continuation is not None or prefix is not None else None,
-                    continuation,
+                    _continuation_wave_plan(context["num_frames"], continuation) if continuation else None,
                     prefix.overlap_frames if prefix is not None else None,
                     regenerate_source is not None,
                     upscale_target is not None,
