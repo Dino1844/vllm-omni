@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -104,6 +104,11 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
+
+
+class _StartWeightUpdateWithId(Protocol):
+    def __call__(self, *, update_id: str) -> None: ...
+
 
 logger = init_logger(__name__)
 
@@ -488,6 +493,8 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    vllm_config: VllmConfig | None = None
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 
@@ -508,7 +515,6 @@ class DiffusionWorker:
         self.od_config = od_config
         self.set_proc_title = set_proc_title
         self.device: torch.device | None = None
-        self.vllm_config: VllmConfig | None = None
         self.model_runner: DiffusionModelRunner | None = None
         self.init_snapshot: MemorySnapshot | None = None
         self.requested_memory: int | None = None
@@ -566,7 +572,8 @@ class DiffusionWorker:
                 # forward, which reads the compilation config from the current
                 # ``VllmConfig``. Publish it for the duration, as the other
                 # model-touching init steps do.
-                with set_current_vllm_config(self.vllm_config):
+                config = self.vllm_config
+                with set_current_vllm_config(config) if config is not None else nullcontext():
                     self.init_lora_manager()
         except Exception:
             # init_device() owns process-global distributed state. If anything
@@ -578,7 +585,7 @@ class DiffusionWorker:
 
     def _init_weight_transfer_engine(self) -> None:
         """Create the WTE after the current pipeline has been materialized."""
-        if self.weight_transfer_engine is not None:
+        if self.weight_transfer_engine is not None or self.vllm_config is None:
             return
         wt_config = getattr(self.vllm_config, "weight_transfer_config", None)
         if wt_config is None:
@@ -713,6 +720,8 @@ class DiffusionWorker:
 
     def _create_profiler(self) -> WorkerProfiler | None:
         profiler_config = self.od_config.profiler_config
+        if profiler_config is None or isinstance(profiler_config, dict):
+            return None
         profiler_type = getattr(profiler_config, "profiler", None)
         if profiler_type == "torch":
             return create_omni_profiler(
@@ -878,7 +887,6 @@ class DiffusionWorker:
         )
         with (
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
-            set_current_vllm_config(self.vllm_config),
             cutlass_fp8_context,
         ):
             self.model_runner.load_model(
@@ -1203,8 +1211,9 @@ class DiffusionWorker:
             if update_id is not None:
                 from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                start = engine.start_weight_update
+                if _accepts_update_id(start):
+                    cast(_StartWeightUpdateWithId, start)(update_id=update_id)
                 else:
                     engine.start_weight_update()
             else:
@@ -1337,15 +1346,7 @@ class DiffusionWorker:
         else:
             request = req
 
-        if self.lora_manager is not None:
-            try:
-                self.lora_manager.set_request_adapters(
-                    request.sampling_params.lora_request, request.sampling_params.lora_scale
-                )
-            except Exception as exc:
-                if request.sampling_params.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+        self._set_request_adapters(request.sampling_params.lora_request, request.sampling_params.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
         with (
@@ -1375,12 +1376,7 @@ class DiffusionWorker:
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            try:
-                self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
-            except Exception as exc:
-                if sp.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            self._set_request_adapters(sp.lora_request, sp.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
@@ -1462,8 +1458,16 @@ class DiffusionWorker:
                 lora_request, lora_scale = entry
                 break
 
+        self._set_request_adapters(lora_request, lora_scale)
+
+    def _set_request_adapters(
+        self, lora_request: LoRARequest | list[LoRARequest] | None, lora_scale: float | list[float]
+    ) -> None:
+        if self.lora_manager is None:
+            return
         try:
-            self.lora_manager.set_request_adapters(lora_request, lora_scale)
+            adapters = tuple(lora_request) if isinstance(lora_request, list) else lora_request
+            self.lora_manager.set_request_adapters(adapters, lora_scale)
         except Exception as exc:
             if lora_request is not None:
                 raise
@@ -1886,7 +1890,7 @@ class WorkerProc:
         self.context = zmq.Context(io_threads=2)
 
         # Initialize MessageQueue reader from handle
-        self.mq = MessageQueue.create_from_handle(broadcast_handle, gpu_id)
+        self.mq: MessageQueue | None = MessageQueue.create_from_handle(broadcast_handle, gpu_id)
 
         self.result_mq = None
         self.result_mq_handle = None
@@ -2331,7 +2335,10 @@ class WorkerProc:
 
     def recv_message(self) -> Any:
         """Receive one complete broadcast message without dropping overflow data."""
-        return self.mq.dequeue(indefinite=True)
+        mq = self.mq
+        if mq is None:
+            raise RuntimeError("The diffusion worker request queue is closed")
+        return mq.dequeue(indefinite=True)
 
     def _worker_busy_loop(self) -> None:
         """Main busy loop for Multiprocessing Workers."""
