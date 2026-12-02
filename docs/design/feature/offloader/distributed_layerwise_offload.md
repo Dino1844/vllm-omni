@@ -513,12 +513,6 @@ with the same explicit `num_inference_steps` value or with that field omitted
 for all requests. When requests omit it, the pipeline defaults must resolve
 to the same denoise schedule.
 
-For DLO stage payloads with CFG and pipeline parallel sizes of one, the TP/SP
-leader consumes and publishes each distinct request's payload once. When a
-request repeats to fill idle DP lanes, its owner forwards the payload to
-those lanes. Input failures propagate before model execution. This transport
-applies to DP AllGather with TP/SP payload groups.
-
 MiniMax H3 supplies its DiT selection through the model preprocessor.
 H3 configurations that share request conditioning across ranks use
 single-request waves. A combined H3 deployment with an external encoder can
@@ -529,6 +523,12 @@ boundaries. When only the connector knows the encoded frame count, each windowed
 request runs alone. With rank-local conditioning, H3 checks the packed plan
 and the result of local denoise state initialization before sampling starts.
 A client validation error completes the affected wave with request-level results.
+
+For DLO stage payloads with CFG and pipeline parallel sizes of one, the worker
+identifies the DP rank that owns each request and the ranks that repeat it.
+The owner reads and publishes each connector payload once through its TP/SP
+leader. Repeated ranks receive the input from the owner. If any input is
+missing, all ranks leave the wave before model execution.
 
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.

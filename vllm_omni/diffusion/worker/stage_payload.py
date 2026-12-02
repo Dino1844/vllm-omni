@@ -6,57 +6,36 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, uses_rank_local_dp_concurrency
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
-
-if TYPE_CHECKING:
-    from vllm_omni.diffusion.sched.interface import NewRequestData
 
 logger = init_logger(__name__)
 
 
-class _DPStagePayloadWave(NamedTuple):
-    size: int
-    receives: bool
+class DPStagePayloadRoute(NamedTuple):
+    """DP group ranks for one assigned request. Only its owner reads and publishes."""
+
+    source_rank: int | None  # An assigned repeat receives from its owner.
+    repeat_ranks: range
+    receives_input: bool
+
+    @contextmanager
+    def bind(self) -> Iterator[None]:
+        token = _dp_payload_route.set(self)
+        try:
+            yield
+        finally:
+            _dp_payload_route.reset(token)
 
 
-_dp_payload_wave: ContextVar[_DPStagePayloadWave | None] = ContextVar("dp_stage_payload_wave", default=None)
-
-
-@contextmanager
-def dp_stage_payload_wave(
-    config: OmniDiffusionConfig, dispatch: OmniDiffusionRequest | list[NewRequestData]
-) -> Iterator[None]:
-    """Bind stage transport to the worker's request assignment for this forward."""
-    if not (
-        uses_rank_local_dp_concurrency(config)
-        and not config.parallel_config.hsdp_data_parallel
-        and config.parallel_config.cfg_parallel_size == 1
-        and config.parallel_config.pipeline_parallel_size == 1
-    ):
-        yield
-        return
-    requests = [item.req for item in dispatch] if isinstance(dispatch, list) else [dispatch]
-    receives = bool(config.stage_input_payload_keys) or any(
-        isinstance(req.prompt, dict)
-        and isinstance(req.prompt.get(DiffusionStagePayloadMixin._STAGE_PAYLOAD_HANDLE_KEY), dict)
-        for req in requests
-    )
-    if not receives and not config.stage_output_payload_keys:
-        yield
-        return
-    token = _dp_payload_wave.set(_DPStagePayloadWave(len(requests), receives))
-    try:
-        yield
-    finally:
-        _dp_payload_wave.reset(token)
+_dp_payload_route: ContextVar[DPStagePayloadRoute | None] = ContextVar("dp_stage_payload_route", default=None)
 
 
 def _to_device(value: Any, device: torch.device) -> Any:
@@ -109,24 +88,22 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         return tuple(groups)
 
     def _maybe_recv_stage_payload(self, req: OmniDiffusionRequest) -> None:
-        wave = _dp_payload_wave.get()
-        if wave is None:
+        route = _dp_payload_route.get()
+        if route is None:
             self._install_stage_payload(req, self._receive_stage_payload(req))
             return
-        if not wave.receives:
+        if not route.receives_input:
             return
         from vllm_omni.diffusion.distributed.parallel_state import get_dp_group, get_world_group
 
         dp = get_dp_group()
-        rank = dp.rank_in_group
         error = None
         payload = None
-        if rank < wave.size:
-            replicas = range(rank + wave.size, dp.world_size, wave.size)
+        if route.source_rank is None:
             packet: dict[str, Any] = {}
             try:
                 payload = self._receive_stage_payload(req)
-                if replicas:
+                if route.repeat_ranks:
                     leaves, structure = tree_flatten(payload)
                     packet["structure"] = structure
                     packet["leaves"] = {
@@ -138,10 +115,10 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
                 packet = {"error": error}
             # Dispatch repeats the first requests on spare DP lanes. Send an
             # error packet too, so their workers can reach the same checkpoint.
-            for replica in replicas:
+            for replica in route.repeat_ranks:
                 dp.send_tensor_dict(packet, dst=replica)
         else:
-            received = dp.recv_tensor_dict(src=rank % wave.size)
+            received = dp.recv_tensor_dict(src=route.source_rank)
             assert received is not None
             error = received.get("error")
             if error is None:
@@ -220,12 +197,9 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         payload_keys = tuple(getattr(self.od_config, "stage_output_payload_keys", ()) or ())
         if not payload_keys:
             return
-        wave = _dp_payload_wave.get()
-        if wave is not None:
-            from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
-
-            if get_data_parallel_rank() >= wave.size:
-                return
+        route = _dp_payload_route.get()
+        if route is not None and route.source_rank is not None:
+            return
         from_stage, to_stage = self._kv_transfer_manager.send_stages
         if not from_stage or not to_stage:
             logger.warning("Stage %s declares payload keys but has no outgoing edge", self.od_config.stage_id)

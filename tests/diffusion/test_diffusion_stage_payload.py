@@ -976,7 +976,12 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
                     with pytest.raises(RuntimeError, match="Stage payload unavailable"):
                         worker.execute_model(envelope, config)
                 else:
+                    before = manager.connector.health()
                     output = worker.execute_model(envelope, config)
+                    after = manager.connector.health()
+                    transfers = int(dp_rank < count and runner.is_data_transfer_rank())
+                    assert after["gets"] - before["gets"] == transfers
+                    assert after["puts"] - before["puts"] == transfers
                     if count > 1:
                         output = output["output"]
                     assert output.output.tolist() == [turn, dp_rank % count]
@@ -995,7 +1000,7 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
         parallel_state.destroy_distributed_env()
 
 
-@pytest.mark.parametrize(("dp_size", "tp_size"), [(3, 1), (2, 2)])
+@pytest.mark.parametrize(("dp_size", "tp_size"), [(4, 1), (2, 2)])
 def test_dp_workers_share_one_connector_read_per_dispatched_request(tmp_path, dp_size, tp_size):
     import time
     from uuid import uuid4
