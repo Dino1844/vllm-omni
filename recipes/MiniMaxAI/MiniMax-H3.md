@@ -181,6 +181,23 @@ To use whole-component behavior, change the config to
 offload swaps the complete encoder and DiT and therefore has a higher
 encode-phase peak than encoder blockwise offload.
 
+### Data-parallel requests with distributed layerwise offload
+
+With DiT AllGather enabled and one rank per DP replica, MiniMax H3 can
+generate different videos in the same wave. Each rank encodes its own prompt
+and references. The ranks must use the same DiT and follow the same denoise
+schedule so they can gather the weight shards together.
+
+When loaded in the diffusion worker, the text encoder must use
+`--text-encoder-tp-size 1` and the VAE must use
+`--vae-patch-parallel-size 1` for concurrent requests. If the
+deployment uses encoder tensor parallelism, VAE patch parallelism, or
+multiple ranks per DP replica, H3 runs one request per wave and shares
+conditioning across those ranks.
+
+The `quality=high` Cache-DiT profile is unavailable with DP AllGather
+because it can skip different weight collectives on different ranks.
+
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 
 For two PCIe consumer GPUs, combine TP2 with distributed layerwise offload

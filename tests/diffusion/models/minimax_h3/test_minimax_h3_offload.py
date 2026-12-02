@@ -214,23 +214,18 @@ def test_forward_releases_video_after_quantization_and_before_next_seed(monkeypa
     # ``forward`` indexes ``preencode_mp4`` (#7018): this test drives the
     # tensor-decode branch, which is the one the release hook wraps.
     context = {"num_outputs": 2, "seed": 41, "height": 4, "width": 4, "preencode_mp4": False}
-    pipeline = SimpleNamespace(
-        load_vae_decoder=True,
-        od_config=SimpleNamespace(),
-        _extract_prompt=lambda raw: ("a prompt", {}),
-        _extract_text_conditioning=lambda raw: None,
-        _extract_prepared_reference_videos=lambda raw: None,
-        _prepare_request_inputs=lambda *args, **kwargs: context,
-        _denoise_kwargs=lambda ctx: {},
-        diffuse=diffuse,
-        decode=decode,
-        _offload_model_cpu_stage_output=_recording_release(events, releases),
-        _release_stage_cache=lambda: None,
-    )
-    pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace()
+    pipeline._prepare_request_inputs = lambda *args, **kwargs: context
+    pipeline._denoise_kwargs = lambda ctx: {}
+    pipeline.diffuse = diffuse
+    pipeline.decode = decode
+    pipeline._offload_model_cpu_stage_output = _recording_release(events, releases)
+    pipeline._release_stage_cache = lambda: None
     request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
 
-    output = MiniMaxH3Pipeline.forward(pipeline, request)
+    output = pipeline.forward(request)
 
     # The release must see the quantized frames, not the decoded floats.
     assert len(releases) == 2
@@ -266,23 +261,18 @@ def test_forward_drops_the_decoded_video_before_the_next_seed_diffuses(monkeypat
     # ``forward`` indexes ``preencode_mp4`` (#7018): this test drives the
     # tensor-decode branch, which is the one the release hook wraps.
     context = {"num_outputs": 2, "seed": 41, "height": 4, "width": 4, "preencode_mp4": False}
-    pipeline = SimpleNamespace(
-        load_vae_decoder=True,
-        od_config=SimpleNamespace(),
-        _extract_prompt=lambda raw: ("a prompt", {}),
-        _extract_text_conditioning=lambda raw: None,
-        _extract_prepared_reference_videos=lambda raw: None,
-        _prepare_request_inputs=lambda *args, **kwargs: context,
-        _denoise_kwargs=lambda ctx: {},
-        diffuse=diffuse,
-        decode=decode,
-        _offload_model_cpu_stage_output=lambda value: value.clone(),
-        _release_stage_cache=lambda: None,
-    )
-    pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace()
+    pipeline._prepare_request_inputs = lambda *args, **kwargs: context
+    pipeline._denoise_kwargs = lambda ctx: {}
+    pipeline.diffuse = diffuse
+    pipeline.decode = decode
+    pipeline._offload_model_cpu_stage_output = lambda value: value.clone()
+    pipeline._release_stage_cache = lambda: None
     request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
 
-    MiniMaxH3Pipeline.forward(pipeline, request)
+    pipeline.forward(request)
 
     assert len(decoded_refs) == 2
     # Seed 1's diffuse sees nothing decoded yet; seed 2's must not see seed 1's

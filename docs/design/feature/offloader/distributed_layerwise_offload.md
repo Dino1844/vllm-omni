@@ -513,6 +513,12 @@ AllGather DP multi-concurrency requires:
 - the same `num_inference_steps` for all requests in a wave; and
 - identical request arguments that affect the collective execution path.
 
+MiniMax H3 supplies its DiT selection through the model preprocessor.
+H3 configurations that share request conditioning across ranks use
+single-request waves. When conditioning is local to each rank, H3 checks
+that all ranks have packed their inputs before each denoise pass. A client
+validation error completes the affected wave with request-level results.
+
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.
 
