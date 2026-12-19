@@ -13,7 +13,9 @@ import asyncio
 import contextlib
 import multiprocessing.connection
 import signal
-from collections.abc import AsyncGenerator, Awaitable, Callable
+import threading
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
@@ -38,8 +40,10 @@ from vllm_omni.diffusion.data import (
     is_diffusion_request_started_output,
 )
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.stage_control import HOST_LOCAL_METHODS, ensure_cohort_control_supported
 from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
     OmniMsgpackEncoder,
@@ -76,10 +80,12 @@ class StageDiffusionProc:
     DIFFUSION_PROC_DEAD = b"DIFFUSION_PROC_DEAD"
     _DEAD_SENTINEL_SEND_TIMEOUT_S = 5.0
     _sharing_quiesced = False
+    _bootstrap_spec: BootstrapSpec | None = None
 
-    def __init__(self, model: str, od_config: OmniDiffusionConfig) -> None:
+    def __init__(self, model: str, od_config: OmniDiffusionConfig, bootstrap_spec: BootstrapSpec | None = None) -> None:
         self._model = model
         self._od_config = od_config
+        self._bootstrap_spec = bootstrap_spec
         self._engine: DiffusionEngine | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._closed = False
@@ -162,7 +168,7 @@ class StageDiffusionProc:
     def initialize(self) -> None:
         """Enrich config, create DiffusionEngine and thread pool."""
         self._enrich_config()
-        self._engine = DiffusionEngine.make_engine(self._od_config)
+        self._engine = DiffusionEngine.make_engine(self._od_config, bootstrap_spec=self._bootstrap_spec)
         self._executor = ThreadPoolExecutor(max_workers=1)
         logger.info("StageDiffusionProc initialized with model: %s", self._model)
 
@@ -179,7 +185,7 @@ class StageDiffusionProc:
         request_id: str,
         prompt: Any,
         sampling_params_dict: dict,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         on_request_started: Callable[[OmniRequestOutput], Awaitable[None]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
@@ -199,6 +205,7 @@ class StageDiffusionProc:
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
         result = None
+        assert self._engine is not None
         async for results in self._engine.step_streaming(request):
             output = results[0]
             if is_diffusion_request_started_output(output) and on_request_started is not None:
@@ -218,7 +225,7 @@ class StageDiffusionProc:
         request_id: str,
         prompt: Any,
         sampling_params_dict: dict,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
@@ -234,7 +241,8 @@ class StageDiffusionProc:
             payload_sender_info=payload_sender_info,
         )
 
-        async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
+        assert self._engine is not None
+        async for results in self._engine.step_streaming(request):
             result = results[0]
             if not result.request_id:
                 result.request_id = request_id
@@ -256,6 +264,8 @@ class StageDiffusionProc:
         LoRA methods remap arguments and post-process results to match
         the contract that ``AsyncOmni`` provides.
         """
+        if self._bootstrap_spec is not None:
+            ensure_cohort_control_supported(method)
         if method in ("weight_sharing_quiesce", "weight_sharing_drain"):
             if method == "weight_sharing_quiesce":
                 self._sharing_quiesced = True
@@ -269,7 +279,7 @@ class StageDiffusionProc:
             return True
         # Feedback only changes condition-protected host state and must not
         # wait behind an executor RPC for the current GPU chunk.
-        if method in ("update_streaming_playback", "track_streaming_interaction", "release_streaming_output"):
+        if method in HOST_LOCAL_METHODS:
             assert self._engine is not None
             return getattr(self._engine, method)(*args, **(kwargs or {}))
 
@@ -290,8 +300,8 @@ class StageDiffusionProc:
                     pass
                 raise
 
+        assert self._engine is not None
         if method == "profile":
-            assert self._engine is not None
             is_start = args[0] if args else True
             profile_prefix = args[1] if len(args) > 1 else None
             return await run_executor(partial(self._engine.profile, is_start, profile_prefix, **(kwargs or {})))
@@ -451,7 +461,7 @@ class StageDiffusionProc:
             request_id: str,
             prompt: Any,
             sampling_params_dict: dict,
-            kv_sender_info: dict[str, Any] | None = None,
+            kv_sender_info: dict[int, dict[str, Any]] | None = None,
             kv_transfer_params: dict[str, Any] | None = None,
             payload_sender_info: dict[str, Any] | None = None,
         ) -> None:
@@ -500,6 +510,9 @@ class StageDiffusionProc:
                     )
             except Exception as e:
                 logger.exception("Diffusion request %s failed: %s", request_id, e)
+                if self._bootstrap_spec is not None and self._is_executor_dead():
+                    self._signal_fatal_engine_failure(f"add_request {request_id}: {e!s}")
+                    return
                 status_code, error_type = client_error_metadata(e)
                 await response_socket.send(
                     encoder.encode(
@@ -588,6 +601,7 @@ class StageDiffusionProc:
                                 await waiter
                 if rpc_task in done:
                     await rpc_task
+                    break
                 if fatal_event.is_set():
                     raise RuntimeError(
                         "StageDiffusionProc executor reported permanent failure; tearing down the diffusion subprocess."
@@ -613,17 +627,14 @@ class StageDiffusionProc:
                     tasks[request_id] = task
 
                 elif msg_type == "abort":
+                    assert self._engine is not None
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.
                         self._engine.abort(rid)
 
                 elif msg_type == "collective_rpc":
-                    if msg["method"] in (
-                        "update_streaming_playback",
-                        "track_streaming_interaction",
-                        "release_streaming_output",
-                    ):
+                    if msg["method"] in HOST_LOCAL_METHODS:
                         await _dispatch_rpc(msg)
                     else:
                         try:
@@ -670,6 +681,10 @@ class StageDiffusionProc:
                 elif msg_type == "shutdown":
                     break
 
+        except (asyncio.CancelledError, SystemExit):
+            if self._bootstrap_spec is not None:
+                await notify_client_dead()
+            raise
         except Exception:
             # Notify before draining rpc_task: cancelling it waits for any
             # in-flight executor RPC thread, which may block for a long time.
@@ -677,6 +692,11 @@ class StageDiffusionProc:
             raise
 
         finally:
+            if self._bootstrap_spec is not None and self._engine is not None:
+                try:
+                    self._engine.close()
+                except Exception:
+                    logger.warning("Error closing independent diffusion engine during run_loop teardown", exc_info=True)
             rpc_task.cancel()
             for task in tasks.values():
                 task.cancel()
@@ -756,6 +776,9 @@ class StageDiffusionProc:
         omni_coordinator_address: str | None = None,
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
+        bootstrap_spec: BootstrapSpec | None = None,
+        startup_pipe: multiprocessing.connection.Connection | None = None,
+        startup_addresses: EngineZmqAddresses | None = None,
     ) -> None:
         """Entry point for the diffusion subprocess.
 
@@ -788,30 +811,43 @@ class StageDiffusionProc:
         # applied again before the engine is constructed.
         load_omni_general_plugins()
 
-        proc = cls(model, od_config)
+        bootstrap = {"bootstrap_spec": bootstrap_spec} if bootstrap_spec is not None else {}
+        proc = cls(model, od_config, **bootstrap)
         coord_client: OmniCoordClientForStage | None = None
         handshake_ctx: zmq.Context | None = None
         handshake_socket: zmq.Socket | None = None
         try:
-            handshake_ctx, handshake_socket, addresses = cls._open_startup_handshake(
-                handshake_address,
-                local_client=local_client,
-                headless=headless,
-            )
+            if startup_pipe is None:
+                handshake_ctx, handshake_socket, addresses = cls._open_startup_handshake(
+                    handshake_address,
+                    local_client=local_client,
+                    headless=headless,
+                )
+            else:
+                assert bootstrap_spec is not None and startup_addresses is not None
+                addresses = startup_addresses
             request_address = addresses.inputs[0]
             response_address = addresses.outputs[0]
 
             proc.initialize()
 
-            cls._send_startup_ready(
-                handshake_socket,
-                local_client=local_client,
-                headless=headless,
-            )
-            handshake_socket.close()
-            handshake_ctx.term()
-            handshake_socket = None
-            handshake_ctx = None
+            if startup_pipe is not None:
+                assert proc._engine is not None
+                proc._engine.run_startup_warmup()
+                startup_pipe.send("READY")
+                startup_pipe.close()
+                startup_pipe = None
+            else:
+                assert handshake_socket is not None and handshake_ctx is not None
+                cls._send_startup_ready(
+                    handshake_socket,
+                    local_client=local_client,
+                    headless=headless,
+                )
+                handshake_socket.close()
+                handshake_ctx.term()
+                handshake_socket = None
+                handshake_ctx = None
 
             # Wire OmniCoordClientForStage *after* READY. The address pair is
             # owned by the frontend client; this proc connects to it as the
@@ -847,6 +883,8 @@ class StageDiffusionProc:
             logger.exception("StageDiffusionProc encountered a fatal error.")
             raise
         finally:
+            if startup_pipe is not None:
+                startup_pipe.close()
             if handshake_socket is not None:
                 handshake_socket.close(linger=0)
             if handshake_ctx is not None:
@@ -864,6 +902,9 @@ class StageDiffusionProcManager:
     CoreEngineProcManager while keeping diffusion's custom wire protocol.
     """
 
+    _startup_pipe: multiprocessing.connection.Connection | None = None
+    bootstrap_spec: BootstrapSpec | None = None
+
     def __init__(
         self,
         *,
@@ -875,7 +916,9 @@ class StageDiffusionProcManager:
         omni_coordinator_address: str | None = None,
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
+        bootstrap_spec: BootstrapSpec | None = None,
     ) -> None:
+        bootstrap = {"bootstrap_spec": bootstrap_spec} if bootstrap_spec is not None else {}
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
         handshake_address = handshake_address or get_open_zmq_ipc_path()
         addresses = addresses or EngineZmqAddresses(
@@ -890,6 +933,10 @@ class StageDiffusionProcManager:
         self.sharing_workers = getattr(od_config, "_sharing_worker_registry", None)
         if CONFIG_KEY in od_config.additional_config and not isinstance(self.sharing_workers, ConsumerWorkerRegistry):
             raise RuntimeError("shared consumer startup requires the owner's worker registry")
+        child_pipe = None
+        if bootstrap_spec is not None:
+            self._startup_pipe, child_pipe = ctx.Pipe(duplex=False)
+            bootstrap.update(startup_pipe=child_pipe, startup_addresses=addresses)
         proc = ctx.Process(
             target=StageDiffusionProc.run_diffusion_proc,
             name="StageDiffusionProc",
@@ -902,6 +949,7 @@ class StageDiffusionProcManager:
                 "omni_coordinator_address": omni_coordinator_address,
                 "omni_stage_id": omni_stage_id,
                 "omni_replica_id": omni_replica_id,
+                **bootstrap,
             },
         )
         self.proc = proc
@@ -909,11 +957,16 @@ class StageDiffusionProcManager:
         self.addresses = addresses
         self.manager_stopped = False
         self.failed_proc_name: str | None = None
+        self.bootstrap_spec = bootstrap_spec
 
         try:
             proc.start()
-            self._wait_until_started(handshake_address, stage_init_timeout)
+            if bootstrap_spec is None:
+                self._wait_until_started(handshake_address, stage_init_timeout)
         except Exception as exc:
+            if self._startup_pipe is not None:
+                self._startup_pipe.close()
+                self._startup_pipe = None
             if self.sharing_workers is None:
                 raise
             from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerStartupError
@@ -923,6 +976,45 @@ class StageDiffusionProcManager:
             except Exception:
                 logger.exception("Shared consumer startup cleanup is unconfirmed")
             raise ConsumerStartupError(str(exc), registry=self.sharing_workers) from exc
+        finally:
+            if child_pipe is not None:
+                child_pipe.close()
+
+    @staticmethod
+    def wait_for_cohort_startup(
+        managers: Sequence[StageDiffusionProcManager], deadline: float, cancelled: threading.Event
+    ) -> None:
+        """Wait for every diffusion subprocess to finish its worker-domain warmup."""
+        pending = {}
+        for manager in managers:
+            assert manager._startup_pipe is not None
+            pending[manager._startup_pipe] = manager
+        sentinels = {manager.proc.sentinel: manager.proc for manager in managers}
+        while pending:
+            if cancelled.is_set():
+                raise RuntimeError("Diffusion cohort initialization was cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Diffusion cohort did not become ready before the startup deadline")
+            ready = multiprocessing.connection.wait([*pending, *sentinels], timeout=min(remaining, 0.1))
+            for handle in ready:
+                if handle in sentinels:
+                    proc = sentinels[handle]
+                    raise RuntimeError(f"Diffusion subprocess {proc.pid} exited during startup ({proc.exitcode})")
+            for pipe in ready:
+                assert isinstance(pipe, multiprocessing.connection.Connection)
+                manager = pending.pop(pipe)
+                try:
+                    status = pipe.recv()
+                except EOFError as exc:
+                    raise RuntimeError("Diffusion subprocess closed its startup pipe before readiness") from exc
+                if status != "READY":
+                    raise RuntimeError(f"Unexpected diffusion startup message {status!r}")
+                pipe.close()
+                manager._startup_pipe = None
+        for proc in sentinels.values():
+            if proc.exitcode is not None:
+                raise RuntimeError(f"Diffusion subprocess {proc.pid} exited during startup ({proc.exitcode})")
 
     @classmethod
     def launch_headless(
@@ -996,7 +1088,15 @@ class StageDiffusionProcManager:
 
     def shutdown(self, timeout: float | None = None) -> None:
         self.manager_stopped = True
-        shutdown([self.proc], timeout=timeout)
+        try:
+            shutdown([self.proc], timeout=timeout)
+            self.proc.join(timeout=2.0)
+            if self.proc.is_alive():
+                raise RuntimeError(f"Diffusion subprocess {self.proc.pid} did not exit after shutdown")
+        finally:
+            if self._startup_pipe is not None:
+                self._startup_pipe.close()
+                self._startup_pipe = None
 
     def wait_for_shutdown(self, timeout: float | None = None) -> bool:
         """Wait for subprocess cleanup without sending a termination signal."""

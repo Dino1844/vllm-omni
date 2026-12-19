@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -40,6 +41,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.workspace import init_workspace_manager
 
+from vllm_omni.diffusion.admission import validate_cohort_request
 from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
@@ -48,6 +50,7 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
+    validate_cohort_capabilities,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -55,6 +58,9 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
     shutdown_kv_connector,
 )
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
+from vllm_omni.diffusion.distributed.cohort_control import GenerationFault
+from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
 from vllm_omni.diffusion.distributed.parallel_state import (
     BorrowedWorld,
     destroy_distributed_env,
@@ -95,6 +101,7 @@ from vllm_omni.diffusion.weight_management.startup import (
     set_process_weight_stack,
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
+from vllm_omni.diffusion.worker.dp_progress import DPProgress
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.inputs.data import OmniInteractionPrompt
@@ -161,32 +168,20 @@ def _cleanup_after_execution_error(exc: Exception) -> None:
         logger.warning("Failed to release device memory after an execution error", exc_info=True)
 
 
-def _all_gather_rank_values(value: Any) -> list[Any]:
-    if not dist.is_available() or not dist.is_initialized():
+def _replica_group(bootstrap: BootstrapSpec | None) -> GroupCoordinator | None:
+    """Only workers owned by one engine may enter the same control collective."""
+    if bootstrap is not None or not dist.is_available() or not dist.is_initialized():
+        return None
+    return get_world_group()
+
+
+def _all_gather_rank_values(value: Any, bootstrap: BootstrapSpec | None) -> list[Any]:
+    group = _replica_group(bootstrap)
+    if group is None or group.world_size == 1:
         return [value]
-    values: list[Any] = [None] * dist.get_world_size()
-    # Object collectives are control-plane traffic. Using the default NCCL
-    # group serializes them through temporary CUDA tensors, adding pointless
-    # H2D/DtoH copies to every rank-wide status check. Reuse the world
-    # coordinator's Gloo group, as vLLM does for CPU metadata collectives.
-    dist.all_gather_object(values, value, group=get_world_group().cpu_group)
+    values: list[Any] = [None] * group.world_size
+    dist.all_gather_object(values, value, group=group.cpu_group)
     return values
-
-
-def _run_and_gather_rank_values(operation: str, func: Callable[[], Any]) -> list[Any]:
-    """Run one rank-local probe without stranding peers on local failure."""
-
-    try:
-        local_result = (True, func())
-    except Exception as exc:
-        logger.exception("%s failed on this Worker rank", operation)
-        local_result = (False, f"{type(exc).__name__}: {exc}")
-
-    rank_results = _all_gather_rank_values(local_result)
-    failures = [f"rank {rank}: {result}" for rank, (ok, result) in enumerate(rank_results) if not ok]
-    if failures:
-        raise RuntimeError(f"{operation} failed on " + "; ".join(failures))
-    return [result for _, result in rank_results]
 
 
 def _setup_diffusion_worker_proc_title_and_log_prefix(
@@ -478,11 +473,13 @@ class DiffusionWorker:
         skip_load_model: bool = False,
         distributed_init_method: str | None = None,
         set_proc_title: bool = True,
+        bootstrap_spec: BootstrapSpec | None = None,
     ):
         self.distributed_init_method = distributed_init_method
         self.local_rank = local_rank
         self.rank = rank
         self.od_config = od_config
+        self.bootstrap_spec = bootstrap_spec
         self.set_proc_title = set_proc_title
         self.device: torch.device | None = None
         self.vllm_config: VllmConfig | None = None
@@ -500,6 +497,8 @@ class DiffusionWorker:
         self.stage_id = getattr(od_config, "stage_id", 0)
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
+        if self.bootstrap_spec is not None:
+            validate_cohort_capabilities(self.od_config, self.bootstrap_spec)
         stack = parse_weight_stack(vars(od_config).get("weight_backend"))
         inherited_group = torch.distributed.is_initialized()
         inherited_parallel = model_parallel_is_initialized()
@@ -536,6 +535,7 @@ class DiffusionWorker:
                 # model-touching init steps do.
                 with set_current_vllm_config(self.vllm_config):
                     self.init_lora_manager()
+                self._start_dp()
         except BaseException:
             created_group = self._owns_world and torch.distributed.is_initialized()
             created_parallel = self._owns_parallel and model_parallel_is_initialized()
@@ -578,14 +578,26 @@ class DiffusionWorker:
 
                 self.weight_transfer_engine.cpu_group = get_world_group().cpu_group
 
+    stage_id: int = 0
+    bootstrap_spec: BootstrapSpec | None = None
+
     def init_device(self) -> None:
         """Initialize the device and distributed environment."""
-        world_size = self.od_config.num_gpus
+        bootstrap = self.bootstrap_spec
+        world_size = bootstrap.dp_size if bootstrap is not None else self.od_config.num_gpus
         assert world_size is not None, "num_gpus must be resolved before worker initialization"
         rank = self.rank
 
         # Set environment variables for local distributed initialization.
-        if self.distributed_init_method is None:
+        rendezvous: dict[str, Any] = {}
+        if bootstrap is not None:
+            os.environ["MASTER_ADDR"] = bootstrap.master_addr
+            os.environ["MASTER_PORT"] = str(bootstrap.master_port)
+            rendezvous = {
+                "store": bootstrap.connect_store(),
+                "timeout": timedelta(seconds=bootstrap.startup_timeout_s),
+            }
+        elif self.distributed_init_method is None:
             os.environ["MASTER_ADDR"] = "localhost"
             os.environ["MASTER_PORT"] = str(self.od_config.master_port)
         os.environ["LOCAL_RANK"] = str(self.local_rank)
@@ -622,12 +634,13 @@ class DiffusionWorker:
                 rank=rank,
                 distributed_init_method=self.distributed_init_method or "env://",
                 local_rank=self.local_rank,
+                **rendezvous,
             )
             logger.info(f"Worker {self.rank}: Initialized device and distributed environment.")
 
             parallel_config = self.od_config.parallel_config
             initialize_model_parallel(
-                data_parallel_size=parallel_config.data_parallel_size,
+                data_parallel_size=bootstrap.dp_size if bootstrap is not None else parallel_config.data_parallel_size,
                 cfg_parallel_size=parallel_config.cfg_parallel_size,
                 sequence_parallel_size=parallel_config.sequence_parallel_size,
                 ulysses_degree=parallel_config.ulysses_degree,
@@ -902,13 +915,29 @@ class DiffusionWorker:
             detach=detach_shared_model,
         )
 
+    def _run_and_gather_rank_values(self, operation: str, func: Callable[[], Any]) -> list[Any]:
+        """Run one rank-local probe without stranding peers on local failure."""
+
+        try:
+            local_result = (True, func())
+        except Exception as exc:
+            logger.exception("%s failed on this Worker rank", operation)
+            local_result = (False, f"{type(exc).__name__}: {exc}")
+
+        rank_results = _all_gather_rank_values(local_result, bootstrap=self.bootstrap_spec)
+        failures = [f"rank {rank}: {result}" for rank, (ok, result) in enumerate(rank_results) if not ok]
+        if failures:
+            raise RuntimeError(f"{operation} failed on " + "; ".join(failures))
+        return [result for _, result in rank_results]
+
     def get_mixfusion_capabilities(self) -> list[MixFusionCapability]:
         from vllm_omni.diffusion.mixfusion.setup import inspect_mixfusion_capability
 
         assert self.model_runner is not None and self.model_runner.pipeline is not None
         pipeline = self.model_runner.pipeline
-        return _run_and_gather_rank_values(
-            "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
+        return self._run_and_gather_rank_values(
+            "MixFusion capability discovery",
+            lambda: inspect_mixfusion_capability(pipeline),
         )
 
     def get_denoise_graph_warmup_status(self) -> bool:
@@ -928,7 +957,7 @@ class DiffusionWorker:
         """Return native rank-local specs for every diffusion Worker."""
 
         assert self.model_runner is not None
-        return _run_and_gather_rank_values(
+        return self._run_and_gather_rank_values(
             "Diffusion KV cache spec discovery",
             self.model_runner.get_kv_cache_spec,
         )
@@ -997,7 +1026,7 @@ class DiffusionWorker:
 
         return [
             int(value)
-            for value in _run_and_gather_rank_values(
+            for value in self._run_and_gather_rank_values(
                 "Diffusion KV memory discovery",
                 determine_local_memory,
             )
@@ -1040,7 +1069,7 @@ class DiffusionWorker:
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
         runner = self.model_runner
         assert runner is not None, "Model runner not initialized"
-        return _run_and_gather_rank_values(
+        return self._run_and_gather_rank_values(
             "Diffusion KV receive",
             lambda: runner.prepare_kv_for_forward(scheduler_output),
         )
@@ -1076,7 +1105,10 @@ class DiffusionWorker:
             lora_path = lora_path[0]
 
         lora_backend = self.od_config.lora_backend
-        if lora_backend == LoRABackend.PEFT or getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True:
+        fixed = getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True
+        if lora_backend == LoRABackend.PEFT or fixed:
+            if not fixed and not lora_path and self.bootstrap_spec is not None:
+                return
             lora_scale = self.od_config.lora_scale
             if isinstance(lora_scale, list) and len(lora_scale) == 1:
                 lora_scale = lora_scale[0]
@@ -1349,7 +1381,7 @@ class DiffusionWorker:
         # DP multi-concurrency: pick one request per DP rank.
         # Use rank_in_group (DP rank) not global rank, so that SP/TP/CFG
         # ranks within the same DP replica select the same request.
-        is_batch = isinstance(req, list)
+        dp_rank = None
         if isinstance(req, list):
             from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
 
@@ -1362,6 +1394,26 @@ class DiffusionWorker:
         else:
             request = req
 
+        if self.bootstrap_spec is not None:
+            validate_cohort_request(request)
+        output = self._execute_model_body(
+            request,
+            kv_prefetch_job=kv_prefetch_job,
+            diffusion_kv_metadata=diffusion_kv_metadata,
+        )
+
+        if dp_rank is not None:
+            return {"dp_rank": dp_rank, "output": output}
+        return output
+
+    def _execute_model_body(
+        self,
+        request: OmniDiffusionRequest,
+        *,
+        kv_prefetch_job: KVPrefetchJob | None = None,
+        diffusion_kv_metadata: DiffusionKVMetadata | None = None,
+    ) -> DiffusionOutput:
+        assert self.model_runner is not None, "Model runner not initialized"
         if self.lora_manager is not None:
             try:
                 self.lora_manager.set_request_adapters(
@@ -1373,21 +1425,16 @@ class DiffusionWorker:
                 logger.warning("LoRA activation skipped: %s", exc)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with ctx, self._flashinfer_autotune_context([request]):
+        dp_request = self._dp.request() if self._dp is not None else nullcontext()
+        with ctx, self._flashinfer_autotune_context([request]), dp_request:
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
             output = self.model_runner.execute_model(request, **kwargs)
+            if self._dp is not None:
+                output._record_device_ready()
         if profiler:
             profiler.step()
-
-        # Each primary rank returns its own output tagged with its DP rank
-        # so the executor can match results to requests by dp_rank.
-        # Non-primary ranks (SP/TP > 0) do not reply.
-        if is_batch:
-            from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
-
-            return {"dp_rank": get_data_parallel_rank(), "output": output}
         return output
 
     def execute_model_batch(
@@ -1637,9 +1684,25 @@ class DiffusionWorker:
             raise TimeoutError("Diffusion KV prefetch did not finish before pause")
         current_omni_platform.synchronize()
 
-    def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
-        from vllm_omni.platforms import current_omni_platform
+    def _finish_sleep_wake_task(self, ack: OmniACK) -> OmniACK | None:
+        acks = _all_gather_rank_values(ack, bootstrap=self.bootstrap_spec)
+        if ack.rank != acks[0].rank:
+            return None
+        errors = [f"rank {item.rank}: {item.error_msg}" for item in acks if item.status == "ERROR"]
+        if errors:
+            return OmniACK(
+                task_id=ack.task_id,
+                status="ERROR",
+                stage_id=ack.stage_id,
+                rank=ack.rank,
+                error_msg="; ".join(errors),
+            )
+        ack.freed_bytes = sum(item.freed_bytes for item in acks)
+        if "total_freed_gib" in ack.metadata:
+            ack.metadata["total_freed_gib"] = f"{ack.freed_bytes / GiB_bytes:.2f}"
+        return ack
 
+    def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id
         try:
             if isinstance(task, dict):
@@ -1654,15 +1717,6 @@ class DiffusionWorker:
             phys_freed = max(0, free_after - free_before)
             real_freed = max(int(allocator_freed), phys_freed)
             logger.info(f"[Worker {self.rank}] Preparing ACK: freed_bytes={real_freed / GiB_bytes:.2f} GiB.")
-
-            # Ensure all ranks have completed sleep before measuring memory and sending ACK
-            if torch.distributed.is_initialized():
-                t_freed = torch.tensor([float(real_freed)], device=self.device)
-                torch.distributed.all_reduce(t_freed)
-                real_freed = int(t_freed.item())
-
-            if self.rank != 0:
-                return None
 
             try:
                 total_mem = current_omni_platform.get_device_total_memory()
@@ -1684,30 +1738,18 @@ class DiffusionWorker:
                     "rank_residual_gib": f"{residual_gib:.2f}",
                 },
             )
-            logger.info(f"[Worker {self.rank}] ACK emitted. Freed {real_freed / GiB_bytes:.2f} GiB.")
-            return ack
         except Exception as e:
             logger.error(f"Sleep failed: {e}", exc_info=True)
-            if torch.distributed.is_initialized():
-                try:
-                    torch.distributed.barrier()
-                except Exception:
-                    pass
-            return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
+            ack = OmniACK(task_id=task_id, status="ERROR", stage_id=self.stage_id, rank=self.rank, error_msg=str(e))
+        return self._finish_sleep_wake_task(ack)
 
     def handle_wake_task(self, task: OmniWakeTask | dict) -> OmniACK | None:
-        from vllm_omni.platforms import current_omni_platform
-
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id
         try:
             if isinstance(task, dict):
                 task = OmniWakeTask(**task)
             logger.info(f"[Worker {self.rank}] Responding to Wake-up Task: {task.task_id}")
             self.wake_up(tags=task.tags)
-
-            logger.info(f"[Worker {self.rank}] wake_up logic finished, entering barrier...")
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier()
 
             current_omni_platform.synchronize()
             free_now = current_omni_platform.get_free_memory(self.device)
@@ -1717,11 +1759,7 @@ class DiffusionWorker:
                 total_mem = torch.cuda.get_device_properties(self.device).total_memory
             current_used_gib = (total_mem - free_now) / (1024**3)
 
-            if self.rank != 0:
-                return None
-            logger.info(f"[Worker {self.rank}] PASSED barrier, about to return to loop.")
-
-            return OmniACK(
+            ack = OmniACK(
                 task_id=task.task_id,
                 status="SUCCESS",
                 stage_id=self.stage_id,
@@ -1734,12 +1772,8 @@ class DiffusionWorker:
             )
         except Exception as e:
             logger.error(f"Wake-up failed on Rank {self.rank}: {e}", exc_info=True)
-            if torch.distributed.is_initialized():
-                try:
-                    torch.distributed.barrier()
-                except Exception:
-                    pass
-            return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
+            ack = OmniACK(task_id=task_id, status="ERROR", stage_id=self.stage_id, rank=self.rank, error_msg=str(e))
+        return self._finish_sleep_wake_task(ack)
 
     def _sleep_allocator(self, tag: str) -> Any:
         if not getattr(self.od_config, "enable_sleep_mode", False):
@@ -1762,11 +1796,66 @@ class DiffusionWorker:
         logger.info(f"[Worker {self.rank}] Activating Diffusion CuMem pool for tag: {tag}")
         return allocator.use_memory_pool(tag=tag)
 
+    _dp: DPProgress | None = None
+
+    def _start_dp(self) -> None:
+        """Connect cross-engine workers after the final LoRA/offload wrapping."""
+        if self.bootstrap_spec is None:
+            return
+        if self._dp is not None:
+            raise RuntimeError("DP worker already connected")
+        if self.device is None:
+            raise RuntimeError("Initialize the worker device before starting cross-engine DP")
+        if self.device.type not in ("cuda", "cpu"):
+            raise NotImplementedError(f"Unsupported cohort device type {self.device.type!r}")
+        assert self.model_runner is not None
+        group = get_dp_group()
+        stream = current_omni_platform.Stream(priority=-1) if self.device.type == "cuda" else None
+        with torch.inference_mode(False):
+            binding = self.model_runner.bind_dp_forward(group, self.bootstrap_spec.generation, stream)
+        try:
+            self._dp = DPProgress(group, self.bootstrap_spec, self.device, binding, stream)
+            self._dp.start()
+        except BaseException:
+            self._stop_dp()
+            raise
+
+    def _stop_dp(self) -> None:
+        if self._dp is not None:
+            self._dp.close()
+            self._dp = None
+        assert self.model_runner is not None
+        self.model_runner.unbind_dp_forward()
+
+    def wait_for_shutdown(self, timeout_s: float = 5.0) -> None:
+        if self._dp is not None:
+            self._dp.wait_for_shutdown(timeout_s)
+
+    def run_replica_warmup(
+        self,
+        dummy_request: OmniDiffusionRequest,
+        *,
+        timeout_s: float = 60.0,
+    ) -> None:
+        def _run_warmup_forward() -> None:
+            output = self._execute_model_body(dummy_request)
+            if isinstance(output, DiffusionOutput):
+                if output.error:
+                    raise RuntimeError(f"Replica warmup forward failed: {output.error}")
+                if output.aborted:
+                    raise RuntimeError(f"Replica warmup forward aborted: {output.abort_message or 'aborted'}")
+
+        if self._dp is None:
+            raise RuntimeError("Cross-engine warmup requires initialized DP workers")
+        self._dp.warmup(_run_warmup_forward, timeout_s)
+
     def shutdown(self) -> None:
         """Shutdown the worker and release process-global resources."""
-        clear_process_weight_stack(owner=self)
         if getattr(self, "_shutdown_complete", False):
             return
+        if self._dp is not None:
+            self._stop_dp()
+        clear_process_weight_stack(owner=self)
         self._shutdown_complete = True
 
         # Detach every model-owned reference before releasing the CuMem pools.
@@ -1914,6 +2003,11 @@ class CustomPipelineWorkerExtension:
         worker = cast(DiffusionWorker, self)
         if worker._weight_update_active:
             raise RuntimeError("Cannot replace the pipeline during an active weight update.")
+        if worker._dp is not None:
+            raise RuntimeError(
+                "Cannot re_init_pipeline on a live Coupled DP worker; "
+                "rebuilding the coupled cohort generation is required."
+            )
         # Release the engine's reference to the old pipeline before replacing it.
         if worker.weight_transfer_engine is not None:
             # Upstream shutdown drops the packed consumer without closing it; release
@@ -1948,10 +2042,19 @@ class CustomPipelineWorkerExtension:
         )
         worker._init_weight_transfer_engine()
         worker.init_lora_manager()
+        worker._start_dp()
 
 
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
+
+    bootstrap_spec: BootstrapSpec | None = None
+
+    def _escalate_fatal_worker_failure(self, reason: str) -> None:
+        """Escalate an unrecoverable worker IPC/thread failure so the parent monitor observes death."""
+        logger.error("Worker %s: Fatal Coupled DP worker failure (%s); terminating process.", self.gpu_id, reason)
+        self._running = False
+        os._exit(1)
 
     def __init__(
         self,
@@ -1961,10 +2064,12 @@ class WorkerProc:
         wake_event: Event,
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        bootstrap_spec: BootstrapSpec | None = None,
     ):
         self.od_config = od_config
         self.gpu_id = gpu_id
         self.wake_event = wake_event
+        self.bootstrap_spec = bootstrap_spec
 
         # Inter-process Communication
         self.context = zmq.Context(io_threads=2)
@@ -1982,7 +2087,13 @@ class WorkerProc:
         self.result_mq_handle = self.result_mq.export_handle()
         logger.info(f"Worker {gpu_id} created result MessageQueue")
 
-        assert od_config.master_port is not None
+        self.control_mq: MessageQueue | None = None
+        self._control_mq_lock = threading.Lock()
+        self._fault_published = False
+        if self.bootstrap_spec is not None:
+            self.control_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+
+        assert bootstrap_spec is not None or od_config.master_port is not None
 
         # Create worker using WorkerWrapperBase for extension support
         self.worker = self._create_worker(gpu_id, od_config, worker_extension_cls, custom_pipeline_args)
@@ -2010,6 +2121,15 @@ class WorkerProc:
             )
             self._async_output_thread.start()
 
+        if self.bootstrap_spec is not None:
+            self.worker._dp.set_fault_callback(self._on_dp_fault)
+
+    def _on_dp_fault(self, fault: GenerationFault) -> None:
+        timer = threading.Timer(5.0, self._escalate_fatal_worker_failure, args=(fault.reason,))
+        timer.daemon = True
+        timer.start()
+        self._publish_generation_fault(fault)
+
     @staticmethod
     def _generate_async_output_id() -> str:
         return uuid.uuid4().hex
@@ -2030,6 +2150,7 @@ class WorkerProc:
             worker_extension_cls=worker_extension_cls,
             custom_pipeline_args=custom_pipeline_args,
             base_worker_class=base_worker_class,
+            bootstrap_spec=self.bootstrap_spec,
         )
         return wrapper
 
@@ -2038,6 +2159,18 @@ class WorkerProc:
         with self._result_mq_lock:
             assert self.result_mq is not None, "Result queue not initialized"
             self.result_mq.enqueue(msg)
+
+    def _publish_generation_fault(self, fault: GenerationFault) -> None:
+        """Publish failure independently of bulk output."""
+        with self._control_mq_lock:
+            if self.control_mq is None or self._fault_published:
+                return
+            self._fault_published = True
+            try:
+                self.control_mq.enqueue(fault, timeout=5.0)
+            except Exception as exc:
+                if self._running:
+                    self._escalate_fatal_worker_failure(f"Coupled DP fault channel failed: {exc}")
 
     def _return_result(self, output: Any, rpc_id: str | None = None) -> None:
         """Reply to client, only on rank 0."""
@@ -2052,7 +2185,9 @@ class WorkerProc:
         # first so the result pump delivers them before the RPC future resolves.
         if not self.od_config.step_execution and isinstance(output, (DiffusionOutput, BatchRunnerOutput)):
             async_output_id = WorkerProc._generate_async_output_id()
-            gpu_event = current_omni_platform.record_device_event()
+            gpu_event = None
+            if not isinstance(output, DiffusionOutput) or output._ready_event is None:
+                gpu_event = current_omni_platform.record_device_event()
             with self._async_output_done:
                 self._async_output_pending += 1
             assert self._async_output_queue is not None, "Async output queue not initialized"
@@ -2066,6 +2201,8 @@ class WorkerProc:
             return
 
         # Sync path (original, or async fallback).
+        if isinstance(output, DiffusionOutput):
+            output._wait_device_ready()
         try:
             pack_diffusion_output_shm(output)
         except (TypeError, ValueError):
@@ -2106,10 +2243,10 @@ class WorkerProc:
                 break
             job = _coerce_async_output_job(item)
             try:
-                # Cross-stream ordering: wait for default stream to finish
-                # writing the output tensors before the side stream reads.
                 if job.gpu_event is not None:
                     d2h_stream.wait_event(job.gpu_event)
+                if isinstance(job.output, DiffusionOutput):
+                    job.output._wait_device_ready(d2h_stream)
                 pack_diffusion_output_shm(job.output, d2h_stream=d2h_stream, **transport_options)
                 d2h_stream.synchronize()
                 if (
@@ -2270,13 +2407,24 @@ class WorkerProc:
                     "Worker %d: Async output thread did not stop before shutdown",
                     self.gpu_id,
                 )
+                if self.bootstrap_spec is not None:
+                    return
 
+        failed = self.bootstrap_spec is not None and self._fault_published
         try:
-            self.worker.shutdown()
+            if not failed:
+                self.worker.shutdown()
         finally:
             if self.mq is not None:
                 self.mq.shutdown()
                 self.mq = None
+
+            control_mq = getattr(self, "control_mq", None)
+            if control_mq is not None:
+                with self._control_mq_lock:
+                    self.control_mq = None
+                    control_mq.shutdown()
+                del control_mq
 
             # The worker creates this queue's shared-memory ring buffer.
             # Dropping the final creator reference invokes
@@ -2291,20 +2439,19 @@ class WorkerProc:
                 del result_mq
                 gc.collect()
 
-    def _gather_rpc_rank_statuses(self, status: dict[str, Any]) -> list[dict[str, Any]]:
-        if not torch.distributed.is_initialized():
-            return [status]
+        if failed:
+            self._escalate_fatal_worker_failure("DP generation already failed")
+            return
+        if self.bootstrap_spec is not None and current_omni_platform.is_cuda():
+            empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
+            if empty_host_cache is not None:
+                empty_host_cache()
 
-        world_size = torch.distributed.get_world_size()
-        statuses: list[dict[str, Any] | None] = [None] * world_size
-        torch.distributed.all_gather_object(
-            statuses,
-            status,
-            group=get_world_group().cpu_group,
-        )
+    def _gather_rpc_rank_statuses(self, status: dict[str, Any]) -> list[dict[str, Any]]:
+        statuses = _all_gather_rank_values(status, bootstrap=self.bootstrap_spec)
         missing_ranks = [rank for rank, rank_status in enumerate(statuses) if rank_status is None]
         if missing_ranks:
-            logger.warning("RPC rank status gather returned missing entries for ranks: %s", missing_ranks)
+            logger.warning("RPC rank status gather returned missing entries for replica ranks: %s", missing_ranks)
         return [s for s in statuses if s is not None]
 
     def _execute_rpc(self, rpc_request: dict) -> tuple[object | None, bool]:
@@ -2450,15 +2597,25 @@ class WorkerProc:
                 self._return_result(ack)
             # Route message based on type
             elif isinstance(msg, dict) and msg.get("type") == "rpc":
+                rpc_id = msg.get("rpc_id")
+                shared_call = self.bootstrap_spec is not None and msg.get("method") == "execute_model"
                 try:
-                    rpc_id = msg.get("rpc_id")
                     result, should_reply = self._execute_rpc(msg)
                     if should_reply:
+                        if shared_call and self.worker._dp.fault is not None:
+                            raise self.worker._dp.fault
                         self._return_result(result, rpc_id=rpc_id)
                 except Exception as e:
                     logger.error(f"Error processing RPC: {e}", exc_info=True)
                     error = str(e)
                     _cleanup_after_execution_error(e)
+                    if shared_call:
+                        fault = e if isinstance(e, GenerationFault) else self.worker._dp.fault
+                        if fault is not None:
+                            self._publish_generation_fault(fault)
+                        else:
+                            self._return_result(DiffusionOutput.from_exception(e), rpc_id=rpc_id)
+                        continue
                     # Apply the same reply gate as the success path so
                     # non-output ranks don't enqueue stale error replies
                     # that compete with the expected responder's message.
@@ -2510,6 +2667,11 @@ class WorkerProc:
             elif isinstance(msg, dict) and msg.get("type") == "shutdown":
                 logger.info("Worker %s: Received shutdown message", self.gpu_id)
                 self._running = False
+                if self.bootstrap_spec is not None:
+                    try:
+                        self.worker.wait_for_shutdown()
+                    except Exception:
+                        logger.warning("Worker %s: DP shutdown did not complete", self.gpu_id, exc_info=True)
                 continue
 
             else:
@@ -2546,6 +2708,7 @@ class WorkerProc:
         *,
         sharing_registry: ConsumerWorkerRegistry | None = None,
         parent_pid: int | None = None,
+        bootstrap_spec: BootstrapSpec | None = None,
     ) -> None:
         """Worker initialization and execution loops."""
         if sharing_registry is not None and not sharing_registry.register(rank):
@@ -2557,6 +2720,16 @@ class WorkerProc:
             os.kill(os.getpid(), signal.SIGKILL)
 
         from vllm_omni.plugins import load_omni_general_plugins
+
+        if bootstrap_spec is not None:
+            from tqdm import tqdm
+
+            tqdm.set_lock(threading.RLock())
+            if bootstrap_spec.visible_device is not None:
+                current_omni_platform.set_device_control_env_var(bootstrap_spec.visible_device)
+
+        if bootstrap_spec is not None and current_omni_platform.is_cuda():
+            os.environ.setdefault("CUDA_MODULE_LOADING", "EAGER")
 
         # Spawned workers do not inherit the API server's logging setup.
         # Preserve the vLLM environment's logging switch and custom config;
@@ -2591,14 +2764,16 @@ class WorkerProc:
                 wake_event=wake_event,
                 worker_extension_cls=worker_extension_cls,
                 custom_pipeline_args=custom_pipeline_args,
+                **({"bootstrap_spec": bootstrap_spec} if bootstrap_spec is not None else {}),
             )
             logger.info(f"Worker {rank}: Scheduler loop started.")
-            pipe_writer.send(
-                {
-                    "status": "ready",
-                    "result_handle": worker_proc.result_mq_handle,
-                }
-            )
+            ready_payload: dict[str, Any] = {
+                "status": "ready",
+                "result_handle": worker_proc.result_mq_handle,
+            }
+            if worker_proc.control_mq is not None:
+                ready_payload["control_handle"] = worker_proc.control_mq.export_handle()
+            pipe_writer.send(ready_payload)
             worker_proc._worker_busy_loop()
         except SystemExit:
             logger.info("Worker %d: Shutdown signal received, starting cleanup.", rank)
@@ -2635,6 +2810,7 @@ class WorkerWrapperBase:
         rank: int | None = None,
         distributed_init_method: str | None = None,
         set_proc_title: bool = True,
+        bootstrap_spec: BootstrapSpec | None = None,
     ):
         """
         Initialize WorkerWrapperBase with support for worker extensions.
@@ -2667,9 +2843,15 @@ class WorkerWrapperBase:
         # Create the actual worker instance. Only dynamic custom pipelines skip
         # initial loading; native pipelines may also use custom_pipeline_args
         # for model-specific component paths.
+        if bootstrap_spec is not None:
+            if gpu_id != 0 or rank not in (None, bootstrap_spec.dp_rank):
+                raise ValueError("Independent diffusion DP requires local rank zero and global rank equal to dp_rank")
+            rank = bootstrap_spec.dp_rank
+        elif rank is None:
+            rank = gpu_id
         worker_init_kwargs: dict[str, Any] = {
             "local_rank": gpu_id,
-            "rank": gpu_id if rank is None else rank,
+            "rank": rank,
             "od_config": od_config,
             "skip_load_model": self.uses_custom_pipeline,
         }
@@ -2677,6 +2859,8 @@ class WorkerWrapperBase:
             worker_init_kwargs["distributed_init_method"] = distributed_init_method
         if not set_proc_title:
             worker_init_kwargs["set_proc_title"] = set_proc_title
+        if bootstrap_spec is not None:
+            worker_init_kwargs["bootstrap_spec"] = bootstrap_spec
         worker = worker_class(**worker_init_kwargs)
         try:
             # Re-initialize pipeline with custom pipeline if provided.

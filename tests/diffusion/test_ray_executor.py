@@ -739,6 +739,7 @@ def test_ray_executor_chunk_pump_caches_for_wait_output_ready():
 
     executor = object.__new__(ray_module.RayDiffusionExecutor)
     executor._closed = False
+    executor._is_failed = False
     executor._chunk_ready_handler = None
     executor._futures_lock = threading.RLock()
     executor._output_futures = {}

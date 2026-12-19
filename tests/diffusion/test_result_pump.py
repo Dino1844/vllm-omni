@@ -14,7 +14,9 @@ import pytest
 import torch
 
 import vllm_omni.diffusion.executor.multiproc_executor as executor_module
+from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
+from vllm_omni.diffusion.distributed.cohort_control import GenerationFault
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
@@ -42,12 +44,13 @@ def _make_executor(step_execution=False):
     executor._batch_split_map = {}
     executor._futures_lock = threading.RLock()
     executor._chunk_ready_handler = None
-    executor._pump_running = False
     executor._pump_stop = threading.Event()
     executor._sync_result_buffer = queue.Queue()
     executor._result_mq = MagicMock()
     executor._result_mqs = []
     executor._broadcast_mq = MagicMock()
+    executor._broadcast_mq_lock = threading.Lock()
+    executor._shutdown_lock = threading.Lock()
     executor._closed = False
     executor._is_failed = False
     executor._finalizer = MagicMock()  # no-op in tests
@@ -136,7 +139,7 @@ class TestWaitOutputReady:
     def test_returns_cached_future_when_already_completed(self):
         executor = _make_executor()
         output = DiffusionOutput(output="cached_data")
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(output)
         with executor._futures_lock:
             executor._completed_outputs["abc123"] = fut
@@ -207,7 +210,7 @@ class TestResultPumpDispatch:
     def test_compute_done_routes_to_rpc_future(self):
         executor = _make_executor()
         rpc_id = "42"
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[AsyncDiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
             executor._rpc_futures[rpc_id] = fut
 
@@ -226,7 +229,7 @@ class TestResultPumpDispatch:
         executor = _make_executor()
         async_output_id = "abc123"
         output = DiffusionOutput(output="final")
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures[async_output_id] = fut
 
@@ -243,7 +246,7 @@ class TestResultPumpDispatch:
     def test_output_ready_with_error_routes_to_future_as_exception(self):
         executor = _make_executor()
         async_output_id = "abc123"
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures[async_output_id] = fut
 
@@ -393,25 +396,28 @@ class TestBatchSplitDelivery:
 class TestShutdownCleansUpFutures:
     """Test that shutdown cancels pending futures."""
 
-    def test_shutdown_joins_result_pump_threads(self):
+    @pytest.mark.parametrize("control_started", [False, True])
+    def test_shutdown_joins_started_pumps(self, control_started):
         executor = _make_executor()
-        pump = threading.Thread(
-            target=executor._pump_stop.wait,
-            name="test-result-pump",
-        )
-        executor._result_pump_threads = [pump]
-        pump.start()
+        result = threading.Thread(target=executor._pump_stop.wait)
+        control = threading.Thread(target=executor._pump_stop.wait)
+        executor._result_pump_threads = [result]
+        executor._control_pump_thread = control
+        result.start()
+        if control_started:
+            control.start()
 
         executor.shutdown()
 
-        assert not pump.is_alive()
+        assert not result.is_alive() and not control.is_alive()
         assert executor._result_pump_threads == []
+        assert executor._control_pump_thread is None
 
     def test_shutdown_sets_exception_on_pending_futures(self):
         executor = _make_executor()
 
-        rpc_fut = concurrent.futures.Future()
-        output_fut = concurrent.futures.Future()
+        rpc_fut: concurrent.futures.Future[AsyncDiffusionOutput] = concurrent.futures.Future()
+        output_fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
             executor._rpc_futures["1"] = rpc_fut
             executor._output_futures["abc"] = output_fut
@@ -480,7 +486,7 @@ class TestResultPumpCancelledFutureRace:
     def test_batch_split_racing_cancel_does_not_crash_pump(self):
         executor = _make_executor()
         cancelled_fut = _racy_cancelled_future()
-        healthy_fut = concurrent.futures.Future()
+        healthy_fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures["batch-1/r-aborted"] = cancelled_fut
             executor._output_futures["batch-1/r-healthy"] = healthy_fut
@@ -576,7 +582,7 @@ class TestDropOutput:
 
     def test_drops_already_cached_output(self):
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="leaked"))
         with executor._futures_lock:
             executor._completed_outputs["aid-1"] = fut
@@ -677,7 +683,7 @@ class TestDropOutput:
     def test_drop_after_cached_then_late_wait_fails_fast(self):
         """Result already cached → drop_output → late wait must not hang."""
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
             executor._completed_outputs["aid-cd"] = fut
@@ -939,7 +945,7 @@ class TestShutdownClearsCompletedOutputs:
 
     def test_shutdown_clears_completed_outputs(self):
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
             executor._completed_outputs["aid-4"] = fut
@@ -1090,7 +1096,7 @@ def test_result_pump_routes_chunk_ready_without_completing_rpc():
 
 
 def test_result_pump_closed_chunk_ready_reclaims_shm(mocker):
-    unpack = mocker.patch("vllm_omni.diffusion.executor.multiproc_executor.unpack_diffusion_output_shm")
+    discard = mocker.patch("vllm_omni.diffusion.executor.multiproc_executor.discard_diffusion_output_shm")
     executor = _make_executor()
     executor._closed = True
     seen: list[tuple] = []
@@ -1106,6 +1112,190 @@ def test_result_pump_closed_chunk_ready_reclaims_shm(mocker):
 
     _feed_one_msg_to_pump(executor, msg)
 
-    unpack.assert_called_once_with(output)
+    discard.assert_called_once_with(msg)
     assert seen == []
     assert executor._completed_outputs == {}
+
+
+@pytest.fixture
+def request_endpoint():
+    executor = _make_executor()
+    executor.bootstrap_spec = BOOTSTRAP
+    executor._failure_callbacks = []
+    req = OmniDiffusionRequest(request_id="one", prompt="a test", sampling_params=OmniDiffusionSamplingParams())
+    scheduled = DiffusionSchedulerOutput(
+        step_id=0,
+        scheduled_new_reqs=[NewRequestData("one", req)],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        finished_req_ids=set(),
+        num_running_reqs=1,
+        num_waiting_reqs=0,
+    )
+    yield executor, scheduled
+    executor.shutdown()
+
+
+@pytest.mark.parametrize("method", ["execute_model", "list_loras"])
+@pytest.mark.parametrize("blocked", ["lock", "queue"])
+def test_rpc_deadline_covers_lock_and_queue(request_endpoint, monkeypatch, method, blocked):
+    endpoint, _ = request_endpoint
+    now = 1.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(executor_module, "time", clock)
+    lock = endpoint._broadcast_mq_lock = MagicMock()
+
+    def acquire(timeout):
+        nonlocal now
+        assert 0 < timeout <= 0.025
+        now += 0.03 if blocked == "lock" else 0.01
+        return True
+
+    def enqueue(message, timeout):
+        nonlocal now
+        assert timeout == pytest.approx(0.015)
+        now += 0.02
+        raise TimeoutError
+
+    lock.acquire.side_effect = acquire
+    endpoint._broadcast_mq.enqueue.side_effect = enqueue
+    with pytest.raises(TimeoutError):
+        endpoint.collective_rpc(method, timeout=0.025)
+    assert endpoint._broadcast_mq.enqueue.call_count == int(blocked == "queue")
+    lock.release.assert_called_once_with()
+    assert not endpoint._rpc_futures
+    assert not endpoint.is_dead
+
+
+@pytest.mark.parametrize("size", [16, 2048])
+def test_rpc_expired_during_native_write_is_not_published(request_endpoint, monkeypatch, size):
+    endpoint, _ = request_endpoint
+    writer = executor_module._BroadcastQueue(n_reader=1, n_local_reader=1, max_chunks=1, max_chunk_bytes=1024)
+    reader = executor_module.MessageQueue.create_from_handle(writer.export_handle(), 0)
+    endpoint._broadcast_mq = writer
+    now = 1.0
+    monkeypatch.setattr(executor_module, "time", SimpleNamespace(monotonic=lambda: now))
+    acquire = writer.buffer.get_data
+
+    def late_slot(index):
+        nonlocal now
+        now += 0.06
+        return acquire(index)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(writer.buffer, "get_data", late_slot)
+            with pytest.raises(TimeoutError):
+                endpoint.collective_rpc("execute_model", args=(bytes(size),), timeout=0.025)
+        assert not endpoint.is_dead and not endpoint._rpc_futures
+        assert not reader.readable()
+        endpoint._enqueue_broadcast("next", deadline=now + 1)
+        assert reader.dequeue(timeout=1) == "next"
+    finally:
+        reader.shutdown()
+        writer.shutdown()
+
+
+@pytest.mark.parametrize("copy_first", [False, True])
+def test_cross_engine_reuses_request_rpc_and_raw_output_id(request_endpoint, copy_first):
+    endpoint, scheduled = request_endpoint
+    messages: queue.Queue[dict] = queue.Queue()
+    endpoint._broadcast_mq.enqueue = messages.put
+    output = DiffusionOutput(output="pixels")
+    ready = AsyncDiffusionOutput(AsyncOutputKind.OUTPUT_READY, async_output_id="a", output=output)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(endpoint.execute_batch, scheduled)
+        try:
+            request = messages.get(timeout=3)
+            assert request["args"][0] is scheduled.scheduled_new_reqs[0].req
+            assert request["output_rank"] == 0 and request["exec_all_ranks"]
+            if copy_first:
+                _feed_one_msg_to_pump(endpoint, ready)
+                endpoint._pump_stop.clear()
+                assert not future.done()
+            _feed_one_msg_to_pump(endpoint, AsyncDiffusionOutput(AsyncOutputKind.COMPUTE_DONE, request["rpc_id"], "a"))
+            reply = future.result(timeout=2).get_request_output("one")
+            assert reply.finished and reply.async_output_id == "a"
+            if not copy_first:
+                endpoint._pump_stop.clear()
+                _feed_one_msg_to_pump(endpoint, ready)
+            assert endpoint.wait_output_ready("a").result(timeout=1) is output
+            assert not endpoint._rpc_futures
+        finally:
+            endpoint.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["enqueue", "reply", "late", "shutdown"])
+def test_cross_engine_transport_failure_retires_request(request_endpoint, failure, monkeypatch):
+    endpoint, scheduled = request_endpoint
+    failed = MagicMock()
+    endpoint.register_failure_callback(failed)
+    if failure == "enqueue":
+        endpoint._broadcast_mq.enqueue.side_effect = OSError("partial write")
+    elif failure in ("reply", "late"):
+        monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 1)
+        clock = SimpleNamespace(monotonic=lambda: 0.0)
+        monkeypatch.setattr(executor_module, "time", clock)
+
+        def enqueue(request, timeout):
+            clock.monotonic = lambda: 2.0
+            if failure == "late":
+                rpc_id = request["rpc_id"]
+                msg = AsyncDiffusionOutput(AsyncOutputKind.COMPUTE_DONE, rpc_id=rpc_id, async_output_id="late")
+                endpoint._rpc_futures.pop(rpc_id).set_result(msg)
+
+        endpoint._broadcast_mq.enqueue.side_effect = enqueue
+    else:
+        endpoint._enqueue_broadcast = lambda request, **kwargs: endpoint.shutdown()
+    reply = endpoint.execute_batch(scheduled).get_request_output("one")
+    assert reply.finished and reply.result is not None and reply.result.error
+    assert failed.call_count == int(failure != "shutdown")
+    assert endpoint.is_dead and not endpoint._rpc_futures
+
+
+def test_cross_engine_expired_request_does_not_fail_peers(request_endpoint, monkeypatch):
+    endpoint, scheduled = request_endpoint
+    monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 0)
+    reply = endpoint.execute_batch(scheduled).get_request_output("one")
+    assert reply.finished and reply.result.error
+    endpoint._broadcast_mq.enqueue.assert_not_called()
+    assert not endpoint.is_dead and not endpoint._rpc_futures
+
+
+@pytest.mark.parametrize("generation", [12, 13])
+def test_control_pump_reports_worker_fault_once(request_endpoint, generation):
+    endpoint, _ = request_endpoint
+    failed = MagicMock()
+    endpoint.register_failure_callback(failed)
+    pending = endpoint.wait_output_ready("in-flight")
+    writer = executor_module.MessageQueue(
+        n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunk_bytes=1024, max_chunks=2
+    )
+    reader = executor_module.MessageQueue.create_from_handle(writer.export_handle(), 0)
+    try:
+        writer.enqueue(GenerationFault(generation, "lost device"), timeout=1)
+        endpoint._control_pump(reader)
+    finally:
+        reader.shutdown()
+        writer.shutdown()
+    endpoint._handle_generation_fault(GenerationFault(12, "already failed"))
+    with pytest.raises(GenerationFault, match="lost device" if generation == 12 else "Invalid worker fault") as exc:
+        pending.result(timeout=1)
+    assert exc.value.generation == 12
+    assert endpoint.wait_output_ready("late").exception(timeout=1) is exc.value
+    failed.assert_called_once_with()
+
+
+def test_cross_engine_rejects_multi_request_batch(request_endpoint):
+    endpoint, scheduled = request_endpoint
+    scheduled.scheduled_new_reqs *= 2
+    with pytest.raises(ValueError, match="exactly one"):
+        endpoint.execute_batch(scheduled)
+    endpoint._broadcast_mq.enqueue.assert_not_called()
+
+
+def test_retired_request_discards_early_payload(request_endpoint):
+    endpoint, _ = request_endpoint
+    with endpoint._futures_lock:
+        endpoint._finish_output("a", DiffusionOutput(output="pixels"), None)
+    _feed_one_msg_to_pump(endpoint, AsyncDiffusionOutput(AsyncOutputKind.COMPUTE_DONE, "retired", "a"))
+    assert not endpoint._completed_outputs and not endpoint._output_futures
