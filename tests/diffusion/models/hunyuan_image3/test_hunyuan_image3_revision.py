@@ -123,3 +123,21 @@ def test_projection_autotune_respects_batch_invariance_and_restores_flags(monkey
     with pytest.raises(RuntimeError, match="stop before the CUDA kernel"):
         block(torch.zeros(1, 32, 2, 2), torch.zeros(1, 32))
     assert (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic) == before
+
+
+def test_vae_autotune_respects_batch_invariant_env(monkeypatch):
+    from vllm import envs
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia import autoencoder_blocks
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    block = autoencoder_blocks.ResnetBlock(32, 32)
+    block.cudnn_benchmark = True
+
+    def inspect_flags(*args, **kwargs):
+        assert torch.backends.cudnn.benchmark is False
+        assert torch.backends.cudnn.deterministic
+        raise RuntimeError("stop before the CUDA kernel")
+
+    monkeypatch.setattr(autoencoder_blocks, "fused_group_norm_silu", inspect_flags)
+    with pytest.raises(RuntimeError, match="stop before the CUDA kernel"):
+        block(torch.zeros(1, 32, 2, 2, 2))

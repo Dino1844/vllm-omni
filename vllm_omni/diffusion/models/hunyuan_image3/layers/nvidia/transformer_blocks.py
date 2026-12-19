@@ -99,7 +99,7 @@ class ResBlock(nn.Module):
         # this ResBlock sits inside UNetDown/UNetUp (patch_embed / final_layer),
         # the heaviest conv users in the DiT. A process-wide flag would instead
         # silently change every other model's conv behaviour in the same process.
-        with cudnn_settings(benchmark=self.cudnn_benchmark, deterministic=True):
+        with cudnn_settings(benchmark=self.cudnn_benchmark and not envs.VLLM_BATCH_INVARIANT, deterministic=True):
             # ``in_layers``/``out_layers`` stay nn.Sequential and are indexed into
             # rather than unpacked into named submodules -- that is what keeps the
             # state_dict keys (``in_layers.0/.2``, ``out_layers.0/.3``) identical to
