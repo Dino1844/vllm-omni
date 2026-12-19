@@ -34,6 +34,7 @@ from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -79,6 +80,7 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
     check_scheduler_sigmas,
+    denoise_loop,
     get_forward_context,
     get_paged_kv_computed_tokens,
     is_forward_context_available,
@@ -2232,6 +2234,7 @@ class HunyuanImage3Model(nn.Module):
         lora_config = None
         self.num_redundant_experts = 0
         self.config = config
+        self.vllm_config = get_current_vllm_config()
         self.device = get_local_device()
 
         self.quant_config = quant_config
@@ -2588,9 +2591,6 @@ class HunyuanImage3Model(nn.Module):
         paged_kv_cached_prefix_len: int = 0,
         full_attn_spans: list[list[tuple[int, int]]] | None = None,
     ) -> tuple | BaseModelOutputWithPast:
-        if self.has_native_moe:
-            current_omni_platform.reset_diffusion_fused_moe_forward_context()
-
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -2674,38 +2674,41 @@ class HunyuanImage3Model(nn.Module):
                 k_pad = attention_mask.new_zeros(B, H, Q + pad, pad)
                 attention_mask = torch.cat((attention_mask, k_pad), dim=3)
 
-        for layer_idx, decoder_layer in enumerate(self.layers):
-            if output_hidden_states:
-                all_hidden_states += (hidden_states,)
+        with set_forward_context(None, self.vllm_config) if self.has_native_moe else nullcontext():
+            if self.has_native_moe:
+                current_omni_platform.reset_diffusion_fused_moe_forward_context()
+            for layer_idx, decoder_layer in enumerate(self.layers):
+                if output_hidden_states:
+                    all_hidden_states += (hidden_states,)
 
-            layer_outputs = decoder_layer(
-                positions=None,
-                hidden_states=hidden_states,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_value=past_key_values,
-                output_attentions=output_attentions,
-                use_cache=use_cache,
-                custom_pos_emb=custom_pos_emb,
-                mode=mode,
-                first_step=first_step,
-                query_lens=query_lens,
-                seq_lens=seq_lens,
-                num_image_tokens=num_image_tokens,
-                gen_timestep_scatter_index=gen_timestep_scatter_index,
-                shard_image_size=shard_image_size,
-                shard_padding_size=shard_padding_size,
-                uncond_cfg_prefill=uncond_cfg_prefill,
-                full_attn_spans=full_attn_spans,
-            )
+                layer_outputs = decoder_layer(
+                    positions=None,
+                    hidden_states=hidden_states,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    past_key_value=past_key_values,
+                    output_attentions=output_attentions,
+                    use_cache=use_cache,
+                    custom_pos_emb=custom_pos_emb,
+                    mode=mode,
+                    first_step=first_step,
+                    query_lens=query_lens,
+                    seq_lens=seq_lens,
+                    num_image_tokens=num_image_tokens,
+                    gen_timestep_scatter_index=gen_timestep_scatter_index,
+                    shard_image_size=shard_image_size,
+                    shard_padding_size=shard_padding_size,
+                    uncond_cfg_prefill=uncond_cfg_prefill,
+                    full_attn_spans=full_attn_spans,
+                )
 
-            hidden_states = layer_outputs[0]
+                hidden_states = layer_outputs[0]
 
-            if use_cache:
-                next_decoder_cache = layer_outputs[2 if output_attentions else 1]
+                if use_cache:
+                    next_decoder_cache = layer_outputs[2 if output_attentions else 1]
 
-            if output_attentions:
-                all_self_attns += (layer_outputs[1],)
+                if output_attentions:
+                    all_self_attns += (layer_outputs[1],)
 
         # add hidden states from the last decoder layer
         if output_hidden_states:
@@ -3427,7 +3430,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             tc_prev_pred = None
             tc_cnt = 0
 
-        with self.progress_bar(total=num_inference_steps) as progress_bar, _clear_denoise_progress_on_exit():
+        with (
+            self.progress_bar(total=num_inference_steps) as progress_bar,
+            _clear_denoise_progress_on_exit(),
+            denoise_loop(enabled=callback_on_step_end is None and tea_cache_config is None),
+        ):
             for i, t in enumerate(timesteps):
                 if scheduled_total is None:
                     set_forward_context_denoise_step_idx(i)

@@ -3,10 +3,12 @@
 """Unit tests for the diffusion FusedMoE adapter."""
 
 import sys
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -66,14 +68,15 @@ class TestSetForwardContextDPMetadata:
         fake_group.world_size = 2
         fake_group.cpu_group = object()
 
-        def _all_gather_object(output, obj, group):
+        def _all_gather_single(output, local, group):
             assert group is fake_group.cpu_group
-            output[:] = [obj, obj + 1]
+            assert local.device.type == output.device.type == "cpu"
+            output[0], output[1] = local[0], local[0] + 1
 
         mocker.patch.object(fused_moe._vllm_fc, "is_forward_context_available", return_value=True)
         mocker.patch.object(fused_moe._vllm_fc, "get_forward_context", return_value=mock_ctx)
         mocker.patch.object(fused_moe._vllm_ps, "_DP", fake_group, create=True)
-        mocker.patch.object(fused_moe.torch.distributed, "all_gather_object", side_effect=_all_gather_object)
+        mocker.patch.object(fused_moe.torch.distributed, "all_gather_single", side_effect=_all_gather_single)
 
         fused_moe._set_forward_context_dp_metadata(1024)
 
@@ -88,7 +91,7 @@ class TestSetForwardContextDPMetadata:
         mock_ctx.dp_metadata = existing_metadata
         mocker.patch.object(fused_moe._vllm_fc, "is_forward_context_available", return_value=True)
         mocker.patch.object(fused_moe._vllm_fc, "get_forward_context", return_value=mock_ctx)
-        mock_all_gather = mocker.patch.object(fused_moe.torch.distributed, "all_gather_object")
+        mock_all_gather = mocker.patch.object(fused_moe.torch.distributed, "all_gather_single")
 
         fused_moe._set_forward_context_dp_metadata(1024)
 
@@ -225,3 +228,145 @@ class TestFusedMoEFactory:
             num_experts=4,
             num_redundant_experts=0,
         )
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_decoder_scopes_native_moe_context_inside_root_hooks(monkeypatch, native):
+    import vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer as hy3_transformer_module
+
+    events = []
+    decoder = object.__new__(hy3_transformer_module.HunyuanImage3Model)
+    torch.nn.Module.__init__(decoder)
+    decoder.vllm_config = object()
+    decoder.has_native_moe = native
+
+    @contextmanager
+    def native_context(metadata, config):
+        assert metadata is None and config is decoder.vllm_config
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def layer(hidden_states, **kwargs):
+        events.append("layer")
+        return (hidden_states,)
+
+    decoder.layers = [layer, layer]
+    decoder.register_forward_pre_hook(lambda *_: events.append("grant"))
+    decoder.register_forward_hook(lambda *_: events.append("release"))
+    monkeypatch.setattr(hy3_transformer_module, "get_sequence_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(hy3_transformer_module, "set_forward_context", native_context)
+    monkeypatch.setattr(
+        hy3_transformer_module.current_omni_platform,
+        "reset_diffusion_fused_moe_forward_context",
+        lambda: events.append("reset"),
+    )
+    decoder(
+        inputs_embeds=torch.zeros(1, 2, 4),
+        query_lens=[2],
+        output_attentions=False,
+        output_hidden_states=False,
+        use_cache=False,
+        return_dict=False,
+    )
+    if native:
+        assert events == ["grant", "enter", "reset", "layer", "layer", "exit", "release"]
+    else:
+        assert events == ["grant", "layer", "layer", "release"]
+
+
+def test_independent_ep_preserves_gate_dtype_and_rejects_changed_collectives(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    import vllm_omni.diffusion.layers.fused_moe as moe
+    from vllm_omni.diffusion.hooks.component import ForwardOrder
+
+    group = SimpleNamespace(ranks=[0, 1], world_size=2, rank_in_group=1, cpu_group=object())
+    monkeypatch.setattr(moe._vllm_ps, "get_dp_group", lambda: group)
+    monkeypatch.setattr(moe._vllm_ps, "get_ep_group", lambda: group)
+    omni = SimpleNamespace(cpu_group=object(), ranks=[0, 1])
+    monkeypatch.setattr(moe._vllm_fc, "set_forward_context", lambda *args: nullcontext())
+    calls = []
+
+    class Runner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            self.moe_config = FusedMoEConfig(
+                activation=MoEActivation.SILU,
+                device="cpu",
+                routing_method=RoutingMethodType.TopK,
+                intermediate_size=16,
+                num_logical_experts=4,
+                moe_parallel_config=FusedMoEParallelConfig(
+                    tp_size=1,
+                    tp_rank=0,
+                    pcp_size=1,
+                    pcp_rank=0,
+                    sp_size=1,
+                    use_ep=True,
+                    enable_eplb=False,
+                    all2all_backend="allgather_reducescatter",
+                    dp_size=2,
+                    ep_size=2,
+                    dp_rank=1,
+                    ep_rank=1,
+                ),
+                in_dtype=torch.bfloat16,
+                hidden_dim=16,
+                hidden_dim_unpadded=8,
+                num_experts=4,
+                num_local_experts=2,
+                experts_per_token=1,
+            )
+            self.routed_experts = SimpleNamespace(
+                expert_placement_strategy="linear", expert_map=torch.tensor([-1, -1, 0, 1])
+            )
+
+        def forward(self, hidden_states, router_logits):
+            calls.append((hidden_states.shape, hidden_states.dtype, router_logits.shape, router_logits.dtype))
+
+    class Pipeline(nn.Module):
+        _dit_modules = ["decoder"]
+
+        def get_expert_layers(self):
+            return [(runner, torch.float32) for runner in self.decoder]
+
+    monkeypatch.setattr(moe_runner, "MoERunner", Runner)
+    pipe = Pipeline()
+    pipe.decoder = nn.ModuleList([Runner(), Runner()])
+    first, last = pipe.decoder
+    empty, layout = moe.prepare_expert_inputs(pipe, pipe.decoder, omni)
+    assert [layer[0] for layer in layout] == ["0", "1"]
+    order = ForwardOrder(list(empty))
+    inputs = {"hidden_states": torch.zeros(2, 8, dtype=torch.bfloat16), "router_logits": torch.zeros(2, 4)}
+    with ExitStack() as guards:
+        order.install(guards)
+        moe.run_empty_experts(order, empty, object())
+        assert calls == [((0, 8), torch.bfloat16, (0, 4), torch.float32)] * 2
+        with pytest.raises(RuntimeError, match="Unregistered entry"):
+            first(**inputs)
+        with pytest.raises(RuntimeError, match="position 0"), moe.check_expert_forward(order, empty):
+            last(**inputs)
+        with pytest.raises(RuntimeError, match="layout changed"), moe.check_expert_forward(order, empty):
+            first(**inputs)
+            last(**{key: value[:1] for key, value in inputs.items()})
+        with moe.check_expert_forward(order, empty):
+            first(inputs["hidden_states"], inputs["router_logits"])
+            last(inputs["hidden_states"], router_logits=inputs["router_logits"])
+        assert len(calls) == 5
+    pipe.other = Runner()
+    with pytest.raises(ValueError, match="each native MoE runner once"):
+        moe.prepare_expert_inputs(pipe, pipe.decoder, omni)
+    del pipe.other
+    with pytest.raises(ValueError, match="rank order"):
+        moe.prepare_expert_inputs(pipe, pipe.decoder, SimpleNamespace(cpu_group=object(), ranks=[1, 0]))
+    first.routed_experts.expert_map[2] = -1
+    with pytest.raises(ValueError, match="expert placement"):
+        moe.prepare_expert_inputs(pipe, pipe.decoder, omni)
+    with pytest.raises(ValueError, match="distinct CPU groups"):
+        moe.prepare_expert_inputs(pipe, pipe.decoder, group)
