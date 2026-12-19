@@ -17,7 +17,6 @@ from PIL import Image as PILImage
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.generation.utils import ALL_CACHE_NAMES, GenerationMixin
 from transformers.utils.generic import ModelOutput
-from vllm.config.vllm import get_current_vllm_config
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.transformers_utils.config import get_config
 
@@ -387,6 +386,7 @@ class HunyuanImage3Pipeline(
     DiffusionPipelineProfilerMixin,
     DenoiseProgressMixin,
 ):
+    independent_dp_backends: ClassVar = frozenset({"ep"})
     supports_step_execution: ClassVar[bool] = True
     supports_weight_reload: ClassVar[bool] = True
     supports_request_batch = False
@@ -513,7 +513,6 @@ class HunyuanImage3Pipeline(
         if _config_flag(self.hf_config, "use_meanflow"):
             self.timestep_r_emb = TimestepEmbedder(hidden_size=self.hf_config.hidden_size)
         self.lm_head = nn.Linear(self.hf_config.hidden_size, self.hf_config.vocab_size, bias=False)
-        self.vllm_config = get_current_vllm_config()
         self.post_init()
         self._prepare_auxiliary_weight_modules()
         self.setup_diffusion_pipeline_profiler(
@@ -1997,32 +1996,28 @@ class HunyuanImage3Pipeline(
                 seq_len,
             )
 
-        # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
-        from vllm.forward_context import set_forward_context
-
-        with set_forward_context(None, self.vllm_config):
-            outputs = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                inputs_embeds=inputs_embeds,
-                use_cache=use_cache,
-                output_attentions=output_attentions,
-                output_hidden_states=output_hidden_states,
-                return_dict=return_dict,
-                custom_pos_emb=custom_pos_emb,
-                mode=mode,
-                first_step=first_step,
-                query_lens=query_lens,
-                seq_lens=seq_lens,
-                num_image_tokens=num_image_tokens,
-                gen_timestep_scatter_index=gen_timestep_scatter_index,
-                uncond_cfg_prefill=uncond_cfg_prefill,
-                ar_kv_reuse_len=ar_kv_reuse_len,
-                paged_kv_cached_prefix_len=paged_kv_cached_prefix_len,
-                full_attn_spans=full_attn_spans,
-            )
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=return_dict,
+            custom_pos_emb=custom_pos_emb,
+            mode=mode,
+            first_step=first_step,
+            query_lens=query_lens,
+            seq_lens=seq_lens,
+            num_image_tokens=num_image_tokens,
+            gen_timestep_scatter_index=gen_timestep_scatter_index,
+            uncond_cfg_prefill=uncond_cfg_prefill,
+            ar_kv_reuse_len=ar_kv_reuse_len,
+            paged_kv_cached_prefix_len=paged_kv_cached_prefix_len,
+            full_attn_spans=full_attn_spans,
+        )
         hidden_states = outputs[0]
 
         if mode == "gen_text":

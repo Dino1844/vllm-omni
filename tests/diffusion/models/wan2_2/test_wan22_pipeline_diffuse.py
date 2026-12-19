@@ -674,6 +674,7 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
 
     def _fake_predict_noise_maybe_with_cfg(**kwargs):
         context = get_forward_context()
+        assert context.denoise_scope is not None
         seen.append((context.denoise_step_idx, context.denoise_timestep, context.total_denoise_steps))
         sigmas_seen.append(context.denoise_sigma)
         if fail and context.denoise_step_idx == 1:
@@ -703,6 +704,7 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
                 attention_kwargs={},
             )
         context = get_forward_context()
+        assert context.denoise_scope is None
         after = (
             context.denoise_step_idx,
             context.denoise_timestep,
@@ -714,7 +716,7 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
     published = [(0, pytest.approx(0.007), 3), (1, pytest.approx(0.003), 3), (2, pytest.approx(0.001), 3)]
     assert seen == (published[:2] if fail else published)
     # Sigma windows publish the scheduler noise at each step; step ranges never compute it.
-    expected_sigmas = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
+    expected_sigmas: list[float | None] = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
     assert sigmas_seen == expected_sigmas[: len(seen)]
     assert after == (None, None, None, None)
 
@@ -1383,3 +1385,36 @@ def test_denoise_graph_runner_gets_the_expert_by_name(graph_platform):
     torch.testing.assert_close(high, x * 2)
     torch.testing.assert_close(low, x * 3)
     assert [call["component"] for call in pipeline._denoise_graph_runner.calls] == ["transformer", "transformer_2"]
+
+
+def test_step_cache_stays_outside_forward_and_resets_between_roots_and_requests():
+    from vllm_omni.diffusion.cache.stepcache.backend import enable_wan_stepcache
+
+    pipeline = _make_pipeline()
+    pipeline.transformer_2 = _StubTransformer()
+    enable_wan_stepcache(pipeline, DiffusionCacheConfig(velocity_sim_thresholds=[0.95], velocity_skip_countdowns=[4]))
+    latents = torch.zeros(1, 1, 1, 2, 2)
+    calls = []
+
+    def predict(**kwargs):
+        model = kwargs["positive_kwargs"]["current_model"]
+        calls.append(model)
+        return torch.ones_like(latents) * (1 if model is pipeline.transformer else 2)
+
+    pipeline.predict_noise_maybe_with_cfg = predict
+    pipeline.scheduler_step_maybe_with_cfg = lambda noise, t, current, cfg: current + noise
+    for _ in range(2):
+        calls.clear()
+        out = pipeline.diffuse(
+            latents=latents,
+            timesteps=torch.tensor([9, 8, 7, 4, 3, 2]),
+            prompt_embeds=torch.zeros(1, 8),
+            negative_prompt_embeds=None,
+            guidance_low=1.0,
+            guidance_high=2.0,
+            boundary_timestep=5,
+            dtype=torch.float32,
+            attention_kwargs={},
+        )
+        assert calls == [pipeline.transformer] * 2 + [pipeline.transformer_2] * 2
+        torch.testing.assert_close(out, torch.full_like(latents, 9.0))

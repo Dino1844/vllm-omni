@@ -3722,7 +3722,10 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="rank-local transport"):
             backend.enable(pipeline)
 
-    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
+    @pytest.mark.parametrize("independent_requests", [False, True])
+    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(
+        self, tmp_path, patched_offload_runtime, independent_requests
+    ):
         """A plan-backed encoder keeps streaming after the plan mappings are released.
 
         With a multi-rank AllGather DiT the backend releases the checkpoint
@@ -3750,6 +3753,7 @@ class TestDistributedComponentSelection:
                 strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
                 pin_cpu_memory=False,
                 dp_size=2,
+                independent_requests=independent_requests,
                 components=frozenset({"dit", "text_encoder"}),
                 dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
             ),
@@ -3770,6 +3774,10 @@ class TestDistributedComponentSelection:
         encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
         assert len(encoder_groups) == 1
         encoder_hooks = encoder_groups[0]
+        assert encoder_hooks[0].cpu_staging_buffers is not None
+        if independent_requests:
+            dit = next(group[0] for group in backend._all_hook_groups if group[0].dp_size > 1)
+            assert encoder_hooks[0].gpu_buffers is not dit.gpu_buffers
         for slot, hook in enumerate(encoder_hooks):
             hook.prefetch_layer(slot=slot, non_blocking=False)
         for index in range(2):
@@ -4168,10 +4176,14 @@ class TestDistributedComponentSelection:
         rank_local_hook = Mock(dp_size=1, next_block=nn.Linear(1, 1))
         backend._all_hook_groups = [[allgather_hook], [rank_local_hook]]
 
-        backend._disable(restore_allgather_weights=False)
+        rank_local_hook.restore_next_block_to_cpu.side_effect = RuntimeError("local cleanup failed")
+        with pytest.raises(RuntimeError, match="local cleanup failed"):
+            backend._disable(restore_allgather_weights=False)
+        backend.disable()
 
         allgather_hook.restore_next_block_to_cpu.assert_not_called()
         rank_local_hook.restore_next_block_to_cpu.assert_called_once_with()
+        assert not backend._all_hook_groups
 
         with pytest.raises(RuntimeError, match="recreate the backend and reload the pipeline"):
             backend.enable(nn.Module())

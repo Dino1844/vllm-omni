@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """``ResBlock`` for HunyuanImage3 -- NVIDIA CUDA + Triton implementation.
 
@@ -14,6 +14,7 @@ Two fusions over the default block:
 
 import torch
 from torch import nn
+from vllm import envs
 
 from vllm_omni.diffusion.models.hunyuan_image3.layers.common import conv_nd, normalization, zero_module
 from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia._cudnn import cudnn_settings
@@ -65,6 +66,9 @@ class ResBlock(nn.Module):
         self.dropout = dropout
         self.out_channels = out_channels or self.in_channels
         self.use_conv = use_conv
+        # Independent processes can otherwise autotune different convolution
+        # algorithms for the same shape, even with deterministic=True.
+        self.cudnn_benchmark = not envs.VLLM_BATCH_INVARIANT
 
         self.in_layers = nn.Sequential(
             normalization(self.in_channels, **factory_kwargs),
@@ -97,7 +101,7 @@ class ResBlock(nn.Module):
         # this ResBlock sits inside UNetDown/UNetUp (patch_embed / final_layer),
         # the heaviest conv users in the DiT. A process-wide flag would instead
         # silently change every other model's conv behaviour in the same process.
-        with cudnn_settings(benchmark=True, deterministic=True):
+        with cudnn_settings(benchmark=self.cudnn_benchmark, deterministic=True):
             # ``in_layers``/``out_layers`` stay nn.Sequential and are indexed into
             # rather than unpacked into named submodules -- that is what keeps the
             # state_dict keys (``in_layers.0/.2``, ``out_layers.0/.3``) identical to

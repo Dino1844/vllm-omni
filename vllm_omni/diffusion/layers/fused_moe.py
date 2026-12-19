@@ -1,13 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import torch
 import vllm.distributed.parallel_state as _vllm_ps
 import vllm.forward_context as _vllm_fc
+from torch import nn
+from vllm.config import VllmConfig
 
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.distributed.group_coordinator import DataParallelGroupCoordinator
+    from vllm_omni.diffusion.hooks.component import ForwardOrder
 
 
 def _set_forward_context_num_tokens(num_tokens: int) -> None:
@@ -37,16 +45,11 @@ def _set_forward_context_dp_metadata(num_tokens: int) -> None:
     if dp_group is None or getattr(dp_group, "world_size", 1) <= 1:
         return
 
-    gathered_num_tokens: list[int | None] = [None] * dp_group.world_size
-    torch.distributed.all_gather_object(
-        gathered_num_tokens,
-        int(num_tokens),
-        group=dp_group.cpu_group,
-    )
-    if any(count is None for count in gathered_num_tokens):
-        raise RuntimeError(f"Failed to gather MoE DP token counts: {gathered_num_tokens}")
-
-    forward_context.dp_metadata = _vllm_fc.DPMetadata(torch.tensor(gathered_num_tokens, dtype=torch.int64))
+    with torch.inference_mode(False):
+        local = torch.tensor([num_tokens], dtype=torch.int64, device="cpu")
+        counts = torch.empty(dp_group.world_size, dtype=torch.int64, device="cpu")
+        torch.distributed.all_gather_single(counts, local, group=dp_group.cpu_group)
+    forward_context.dp_metadata = _vllm_fc.DPMetadata(counts)
 
 
 class FusedMoE:
@@ -115,3 +118,122 @@ class FusedMoE:
             num_experts=num_experts,
             num_redundant_experts=num_redundant_experts,
         )
+
+
+def prepare_expert_inputs(
+    pipeline: nn.Module, decoder: nn.Module, group: "DataParallelGroupCoordinator"
+) -> tuple[dict[nn.Module, tuple[torch.Tensor, torch.Tensor]], object]:
+    """Validate the native EP layout and allocate zero-row inputs in decoder order."""
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import determine_expert_map
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    if getattr(decoder, "quant_config", None) is not None:
+        raise ValueError("Independent EP currently requires an unquantized decoder")
+    dp = _vllm_ps.get_dp_group()
+    ep = _vllm_ps.get_ep_group()
+    if dp.cpu_group is group.cpu_group:
+        raise ValueError("MoE token counts and DP participation require distinct CPU groups")
+    if list(dp.ranks) != list(ep.ranks) or list(dp.ranks) != list(group.ranks):
+        raise ValueError("Independent EP requires identical Omni DP, vLLM DP and EP rank order")
+    inputs: dict[nn.Module, tuple[torch.Tensor, torch.Tensor]] = {}
+    if "get_expert_layers" in vars(type(pipeline)):
+        layers = pipeline.get_expert_layers()
+    else:
+        # A native gated MoE registers its gate and experts on the same block.
+        # Do not infer the router dtype from the (possibly lower precision) hidden states.
+        layers = [
+            (block.experts, block.gate.weight.dtype)
+            for block in decoder.modules()
+            if isinstance(getattr(block, "experts", None), MoERunner)
+            and isinstance(getattr(getattr(block, "gate", None), "weight", None), torch.Tensor)
+        ]
+    paths = {module: name for name, module in decoder.named_modules()}
+    installed = {m for m in pipeline.modules() if isinstance(m, MoERunner)}
+    if (
+        not installed
+        or len(installed) != len(layers)
+        or installed != {runner for runner, _ in layers}
+        or not installed.issubset(paths)
+    ):
+        raise ValueError(
+            f"Independent EP must cover each native MoE runner once inside the decoder "
+            f"({len(layers)} declared, {len(installed)} installed)"
+        )
+    for runner, gate_dtype in layers:
+        moe = runner.moe_config
+        parallel = moe.moe_parallel_config
+        if (
+            not parallel.use_ep
+            or parallel.is_sequence_parallel
+            or parallel.enable_eplb
+            or parallel.all2all_backend != "allgather_reducescatter"
+            or parallel.dp_size != dp.world_size
+            or parallel.ep_size != ep.world_size
+            or parallel.dp_rank != dp.rank_in_group
+            or parallel.ep_rank != ep.rank_in_group
+            or moe.num_local_experts * ep.world_size != moe.num_experts
+        ):
+            raise ValueError("Independent EP requires static, even expert shards over the full AG/RS group")
+        experts = runner.routed_experts
+        _, expected_map, _ = determine_expert_map(
+            ep.world_size, ep.rank_in_group, moe.num_experts, experts.expert_placement_strategy
+        )
+        installed_map = experts.expert_map
+        if installed_map is None or expected_map is None or not torch.equal(installed_map.cpu(), expected_map.cpu()):
+            raise ValueError("Installed expert placement differs from the vLLM EP group")
+        hidden_size = moe.hidden_dim_unpadded or moe.hidden_dim
+        device = next(runner.parameters()).device
+        inputs[runner] = (
+            torch.empty((0, hidden_size), device=device, dtype=moe.in_dtype),
+            torch.empty((0, moe.num_experts), device=device, dtype=gate_dtype),
+        )
+
+    layout = [
+        (
+            paths[runner],
+            hidden.shape[1],
+            str(hidden.dtype),
+            logits.shape[1],
+            str(logits.dtype),
+            runner.moe_config.experts_per_token,
+            runner.moe_config.num_local_experts,
+            runner.routed_experts.expert_placement_strategy,
+        )
+        for runner, (hidden, logits) in inputs.items()
+    ]
+
+    return inputs, layout
+
+
+@contextmanager
+def check_expert_forward(
+    order: "ForwardOrder", inputs: dict[nn.Module, tuple[torch.Tensor, torch.Tensor]]
+) -> Iterator[None]:
+    rows = None
+
+    def check_input(index: int, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        nonlocal rows
+        hidden = args[0] if args else kwargs["hidden_states"]
+        logits = args[1] if len(args) > 1 else kwargs["router_logits"]
+        if rows is None:
+            rows = hidden.shape[0]
+        for tensor, spec in zip((hidden, logits), inputs[order.modules[index]], strict=True):
+            if (
+                not rows
+                or tensor.shape != (rows, spec.shape[1])
+                or tensor.dtype != spec.dtype
+                or tensor.device != spec.device
+            ):
+                raise RuntimeError(f"MoE input layout changed at layer {index}")
+
+    with order.traverse(check_input):
+        yield
+
+
+def run_empty_experts(
+    order: "ForwardOrder", inputs: dict[nn.Module, tuple[torch.Tensor, torch.Tensor]], config: VllmConfig
+) -> None:
+    """Dispatch peer tokens to local experts and combine results through vLLM."""
+    with order.traverse(), _vllm_fc.set_forward_context(None, config):
+        for runner, (hidden, logits) in inputs.items():
+            runner(hidden_states=hidden, router_logits=logits)

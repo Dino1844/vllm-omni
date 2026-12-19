@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,10 +11,12 @@ import torch.distributed
 from torch import nn
 from torch.distributed import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import (
+    FSDPModule,
     MixedPrecisionPolicy,
     fully_shard,
     register_fsdp_forward_method,
 )
+from torch.distributed.tensor import DTensor
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
@@ -377,3 +380,69 @@ def shard_model(
         num_sharded,
         len(context.ignored_params) if context.ignored_params else 0,
     )
+
+
+def register_hsdp_assist(
+    pipeline: nn.Module, root: nn.Module, ranks: list[int], guards: ExitStack
+) -> tuple[Callable[[], AbstractContextManager[None]], object]:
+    """Register FSDP2 forwards that gather and reshard without DiT computation."""
+    from vllm_omni.diffusion.hooks.component import ForwardOrder
+
+    # FSDP wraps children in reverse. Use the actual ordered container, then
+    # check the complete traversal at warmup and on every real forward.
+    candidates = [
+        m
+        for m in root.modules()
+        if isinstance(m, nn.ModuleList) and len(m) and all(isinstance(block, FSDPModule) for block in m)
+    ]
+    if len(candidates) != 1:
+        raise ValueError("Independent HSDP requires one non-empty ordered list of sharded blocks")
+    blocks = candidates[0]
+    order = ForwardOrder(list(blocks))
+    expected = (root, *order.modules)
+    sharded = {m for m in pipeline.modules() if isinstance(m, FSDPModule)}
+    if len(expected) != len(sharded) or set(expected) != sharded:
+        raise ValueError("Independent HSDP requires exactly one FSDP2 root and the declared sharded blocks")
+
+    mesh = None
+    for param in root.parameters():
+        if isinstance(param, DTensor):
+            if mesh is None:
+                mesh = param.device_mesh
+            elif mesh != param.device_mesh:
+                raise ValueError("Independent HSDP requires a single DeviceMesh")
+    if mesh is None or mesh.mesh_dim_names != ("replicate", "shard") or mesh.size(0) != 1:
+        raise ValueError("Independent HSDP requires one complete shard group")
+    if torch.distributed.get_process_group_ranks(mesh.get_group("shard")) != ranks:
+        raise ValueError("HSDP shard ranks differ from DP ranks")
+
+    def check_forward() -> AbstractContextManager[None]:
+        if torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+            raise RuntimeError("Independent HSDP requires no_grad outside inference mode")
+        return order.traverse()
+
+    def gather_blocks() -> None:
+        for block in order.modules:
+            block._hsdp_assist()
+
+    def empty_block() -> None:
+        pass
+
+    order.install(guards)
+    for module in expected:
+        if getattr(module, "_hsdp_forward_methods", ()) or hasattr(module, "_hsdp_assist"):
+            raise ValueError("Independent HSDP requires a single, unmodified sharded entry point")
+        module._hsdp_assist = gather_blocks if module is root else empty_block
+        guards.callback(delattr, module, "_hsdp_assist")
+        register_fsdp_forward_method(module, "_hsdp_assist")
+
+    paths = {module: name for name, module in root.named_modules()}
+    layout = (
+        [paths[block] for block in order.modules],
+        [
+            (name, list(p.shape), str(p.dtype), str(p.placements) if isinstance(p, DTensor) else None)
+            for name, p in root.named_parameters()
+        ],
+    )
+    logger.info("Independent HSDP uses one shard group and %d top-level blocks", len(blocks))
+    return check_forward, layout

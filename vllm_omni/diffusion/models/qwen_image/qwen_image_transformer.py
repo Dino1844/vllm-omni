@@ -42,7 +42,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.base import CachedTransformer
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_independent_dp
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
 from vllm_omni.diffusion.distributed.sp_plan import (
@@ -276,6 +276,54 @@ def _resolve_qwen_image_lookup_name(
             continue
         return lookup_name.replace(weight_name, param_name), shard_id
     return lookup_name, None
+
+
+def _load_qwen_image_weights(
+    module: nn.Module,
+    weights: Iterable[tuple[str, torch.Tensor]],
+    stacked_params_mapping: list[tuple[str, str, str]],
+    *,
+    complete_block: bool = False,
+) -> set[str]:
+    """Load either the whole transformer or one block using the same QKV mapping."""
+    params_dict = dict(module.named_parameters())
+
+    for name, buffer in module.named_buffers():
+        if name.endswith(".beta") or name.endswith(".eps"):
+            params_dict[name] = buffer
+
+    loaded_params: set[str] = set()
+    packed: dict[str, set[str]] = {}
+    for name, loaded_weight in weights:
+        original_name = name.removeprefix("transformer.")
+        lookup_name, shard_id = _resolve_qwen_image_lookup_name(
+            original_name,
+            stacked_params_mapping,
+        )
+
+        if lookup_name.endswith(".bias") and lookup_name not in params_dict:
+            continue
+
+        param = params_dict.get(lookup_name)
+        if param is None:
+            logger.debug("Skipping unexpected Qwen-Image transformer weight %s", original_name)
+            continue
+
+        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+        if shard_id is None:
+            weight_loader(param, loaded_weight)
+        else:
+            weight_loader(param, loaded_weight, shard_id)
+            if complete_block:
+                packed.setdefault(lookup_name, set()).add(shard_id)
+
+        loaded_params.add(original_name)
+        loaded_params.add(lookup_name)
+    for name, shards in packed.items():
+        missing = {"q", "k", "v"} - shards
+        if missing:
+            raise ValueError(f"Incomplete QKV weight {name}, missing {sorted(missing)}")
+    return loaded_params
 
 
 _ROPE_FREQS_CACHE_SIZE = 16
@@ -1127,6 +1175,11 @@ def _modulation_linear(dim: int, quant_config: QuantizationConfig | None, prefix
 class QwenImageTransformerBlock(nn.Module):
     reference_precision = False
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return _load_qwen_image_weights(
+            self, weights, QwenImageTransformer2DModel.stacked_params_mapping, complete_block=True
+        )
+
     def __init__(
         self,
         dim: int,
@@ -1476,6 +1529,12 @@ class QwenImageTransformer2DModel(CachedTransformer):
     ):
         super().__init__()
         self.parallel_config = od_config.parallel_config
+        if uses_independent_dp(od_config) and self.parallel_config.hsdp_data_parallel:
+            self._hsdp_pre_sharded_block_load = quant_config is None
+            self._hsdp_shard_conditions = [
+                lambda name, module: name.rpartition(".")[0] == "transformer_blocks"
+                and isinstance(module, QwenImageTransformerBlock)
+            ]
         self.in_channels = in_channels
         self.out_channels = out_channels or in_channels
         self.inner_dim = num_attention_heads * attention_head_dim
@@ -1734,35 +1793,4 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # Expose packed shard mappings for LoRA handling of fused projections.
         self.stacked_params_mapping = stacked_params_mapping
 
-        params_dict = dict(self.named_parameters())
-
-        # we need to load the buffers for beta and eps (XIELU)
-        for name, buffer in self.named_buffers():
-            if name.endswith(".beta") or name.endswith(".eps"):
-                params_dict[name] = buffer
-
-        loaded_params: set[str] = set()
-        for name, loaded_weight in weights:
-            original_name = name.removeprefix("transformer.")
-            lookup_name, shard_id = _resolve_qwen_image_lookup_name(
-                original_name,
-                stacked_params_mapping,
-            )
-
-            if lookup_name.endswith(".bias") and lookup_name not in params_dict:
-                continue
-
-            param = params_dict.get(lookup_name)
-            if param is None:
-                logger.debug("Skipping unexpected Qwen-Image transformer weight %s", original_name)
-                continue
-
-            weight_loader = getattr(param, "weight_loader", default_weight_loader)
-            if shard_id is None:
-                weight_loader(param, loaded_weight)
-            else:
-                weight_loader(param, loaded_weight, shard_id)
-
-            loaded_params.add(original_name)
-            loaded_params.add(lookup_name)
-        return loaded_params
+        return _load_qwen_image_weights(self, weights, stacked_params_mapping)
