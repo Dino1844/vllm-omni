@@ -48,6 +48,7 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
+    requires_hunyuan_batch_invariance,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -2550,6 +2551,18 @@ class WorkerProc:
         """Worker initialization and execution loops."""
         if sharing_registry is not None and not sharing_registry.register(rank):
             return  # Parent sealed the sharing group before this worker started.
+
+        # Hunyuan's cross-engine workers must use the complete vLLM invariant
+        # policy. It affects attention, collectives and MoE kernels in addition
+        # to the model-local cuDNN blocks. Workers are dedicated to one stage,
+        # so applying it before worker construction cannot leak into another
+        # model or wave-mode stage in the parent process.
+        if requires_hunyuan_batch_invariance(od_config):
+            from vllm import envs
+
+            os.environ["VLLM_BATCH_INVARIANT"] = "1"
+            envs.VLLM_BATCH_INVARIANT = True
+            logger.info("Enabled full batch-invariant kernels for Hunyuan cross-engine worker %d", rank)
 
         # Register first, then catch a parent that exited before registration.
         set_death_signal(signal.SIGKILL)

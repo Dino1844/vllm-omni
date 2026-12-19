@@ -86,6 +86,12 @@ def uses_independent_dp(od_config: object) -> bool:
     return getattr(parallel, "diffusion_dp_mode", "wave") == "cross_engine"
 
 
+def requires_hunyuan_batch_invariance(od_config: object) -> bool:
+    """Whether a Hunyuan cross-engine worker needs vLLM's full invariant mode."""
+    model_class_name = str(getattr(od_config, "model_class_name", ""))
+    return uses_independent_dp(od_config) and model_class_name.startswith("HunyuanImage3")
+
+
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
     from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
