@@ -124,6 +124,7 @@ class TestSetForwardContextDPMetadata:
 
         fused_moe._set_forward_context_dp_metadata(1024)
 
+        assert mock_ctx.dp_metadata is not None
         assert mock_ctx.dp_metadata.num_tokens_across_dp_cpu.tolist() == [1024, 1025]
 
 
