@@ -458,3 +458,28 @@ def test_explicit_strategy_warmup_restores_serving_policy(failure):
     else:
         assert engine.warmup_attention_strategy([object()]) == status
     assert events == [True, False]
+
+
+@pytest.mark.parametrize("frames,image", [(5, True), (0, True), (3, False)])
+def test_cross_engine_warmup_respects_model_input_policy(frames, image, monkeypatch):
+    from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
+    from vllm_omni.diffusion import diffusion_engine as module
+
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(model_class_name="test", additional_config={})
+    engine.bootstrap_spec = BOOTSTRAP
+    engine.executor = Mock()
+    engine._prepare_request_for_admission = lambda req: req
+    engine.close = Mock()
+    monkeypatch.setattr(module, "supports_multimodal_input", lambda _: (image, False))
+    monkeypatch.setattr(module, "image_color_format", lambda _: "RGB")
+    monkeypatch.setattr(module, "get_dummy_run_num_frames", lambda *_: frames)
+    monkeypatch.setattr(module, "requires_helios_vae_warmup", lambda _: False)
+
+    engine.run_startup_warmup()
+    call = engine.executor.collective_rpc.call_args
+    assert call.args == ("run_replica_warmup",)
+    assert call.kwargs["timeout"] == BOOTSTRAP.startup_timeout_s
+    (req,) = call.kwargs["args"]
+    assert req.sampling_params.num_frames == max(1, frames)
+    assert ("image" in req.prompt.get("multi_modal_data", {})) == (image and frames > 0)

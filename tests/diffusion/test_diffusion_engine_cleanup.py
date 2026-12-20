@@ -155,6 +155,7 @@ def _make_output_executor() -> MultiprocDiffusionExecutor:
     executor._output_futures = {}
     executor._completed_outputs = {}
     executor._dropped_output_ids = OrderedDict()
+    executor._is_failed = False
     executor._closed = False
     return executor
 
@@ -162,6 +163,8 @@ def _make_output_executor() -> MultiprocDiffusionExecutor:
 def _make_shutdown_output_executor() -> MultiprocDiffusionExecutor:
     executor = _make_output_executor()
     # Stub process infrastructure, but exercise the real shutdown/cache cleanup.
+    executor._shutdown_lock = threading.Lock()
+    executor._sync_result_buffer = queue.Queue()
     executor._pump_stop = threading.Event()
     executor._shutdown_cleaner = None
     executor._finalizer = SimpleNamespace(alive=False)

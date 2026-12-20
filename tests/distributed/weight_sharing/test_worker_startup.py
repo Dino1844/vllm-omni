@@ -5,7 +5,6 @@ import importlib
 import multiprocessing
 import os
 from dataclasses import dataclass
-from typing import cast
 
 import pytest
 
@@ -49,11 +48,11 @@ def test_startup_registry_stays_out_of_request_rpc(mocker, sharing):
     executor_cls = load_class_methods(
         "vllm_omni/diffusion/executor/multiproc_executor.py",
         "MultiprocDiffusionExecutor",
-        ["_launch_workers"],
+        ["_launch_workers", "local_world_size"],
         dict(
             mp=ctx,
             os=os,
-            cast=cast,
+            multiprocessing=multiprocessing,
             logger=mocker.Mock(),
             set_multiprocessing_worker_envs=mocker.Mock(),
             WorkerProc=mocker.Mock(worker_main=_startup_worker),
@@ -63,8 +62,9 @@ def test_startup_registry_stays_out_of_request_rpc(mocker, sharing):
     mocker.patch.object(ctx, "set_start_method")
     executor = executor_cls()
     executor.od_config = config
+    executor.bootstrap_spec = None
     wake_events = [ctx.Event(), ctx.Event()]
-    processes, handles = executor._launch_workers(None, wake_events)
+    processes, handles, control_handle = executor._launch_workers(None, wake_events)
     rpc_reader, rpc_writer = ctx.Pipe(duplex=False)
     try:
         # Pipe.send uses ordinary multiprocessing serialization outside spawn,
@@ -77,6 +77,7 @@ def test_startup_registry_stays_out_of_request_rpc(mocker, sharing):
             message = rpc_reader.recv()
             assert message["args"][1].num_gpus == 2
         assert handles == [sharing, sharing]
+        assert control_handle is None
         assert not hasattr(config, "_sharing_worker_registry")
         if sharing:
             assert list(registry._data[1::2]) == [process.pid for process in processes]

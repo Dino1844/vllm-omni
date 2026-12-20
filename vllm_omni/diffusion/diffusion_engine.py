@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from types import AsyncGeneratorType
@@ -27,6 +27,7 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_omni.diffusion.admission import validate_cohort_request
 from vllm_omni.diffusion.cancellation import RequestCancellationRegistry
 from vllm_omni.diffusion.data import (
     DIFFUSION_REQUEST_LIFECYCLE_KEY,
@@ -34,11 +35,15 @@ from vllm_omni.diffusion.data import (
     DiffusionOutput,
     DiffusionRequestAbortedError,
     OmniDiffusionConfig,
+    requires_helios_vae_warmup,
     uses_diffusers_adapter,
+    uses_independent_dp,
     uses_rank_local_dp_concurrency,
+    validate_cohort_capabilities,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
 from vllm_omni.diffusion.diffusion_kv.initialization import initialize_diffusion_kv_control_plane
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.interaction.types import MAX_PENDING_INTERACTION_EVENTS, InteractionBoundaryContext
 from vllm_omni.diffusion.io_support import (
@@ -72,6 +77,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
+from vllm_omni.diffusion.stage_control import ensure_cohort_control_supported
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -290,10 +296,14 @@ class DiffusionEngine:
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
 
+    bootstrap_spec: BootstrapSpec | None = None
+
     def __init__(
         self,
         od_config: OmniDiffusionConfig,
         scheduler: BaseScheduler | None = None,
+        *,
+        bootstrap_spec: BootstrapSpec | None = None,
     ):
         """Initialize the diffusion engine.
 
@@ -304,6 +314,9 @@ class DiffusionEngine:
                 from the resolved execution mode.
         """
         self.od_config = od_config
+        self.bootstrap_spec = bootstrap_spec
+        if bootstrap_spec is not None or uses_independent_dp(od_config):
+            validate_cohort_capabilities(od_config, bootstrap_spec)
         graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
         if graph_profiles is not None:
             # Reject an unusable profile before the workers load weights.
@@ -435,7 +448,14 @@ class DiffusionEngine:
 
     def _init_executor(self, od_config: OmniDiffusionConfig) -> None:
         executor_class = DiffusionExecutor.get_class(od_config)
-        self.executor = executor_class(od_config)
+        if self.bootstrap_spec is None:
+            self.executor = executor_class(od_config)
+        else:
+            from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+
+            if not issubclass(executor_class, MultiprocDiffusionExecutor):
+                raise ValueError("Cross-engine diffusion requires the local mp executor")
+            self.executor = executor_class(od_config, bootstrap_spec=self.bootstrap_spec)
         if od_config.streaming_output and not self.step_execution:
             self.executor.register_chunk_ready_handler(self._on_request_chunk_ready)
 
@@ -471,6 +491,8 @@ class DiffusionEngine:
         # requests so each worker processes a different request while all
         # ranks follow the same sharded-weight collective schedule.
         dp_size = getattr(getattr(self.od_config, "parallel_config", None), "data_parallel_size", 1)
+        if self.bootstrap_spec is not None and not isinstance(self.scheduler, RequestScheduler):
+            raise ValueError("cross_engine requires RequestScheduler")
         if uses_rank_local_dp_concurrency(self.od_config):
             self.scheduler.max_num_running_reqs = dp_size
             self.dp_concurrent = True
@@ -509,7 +531,7 @@ class DiffusionEngine:
         self._shutdown_complete = False
         self.abort_queue: queue.Queue[str] = queue.Queue()
         self._request_cancellations = None
-        if supports_request_cancellation(self.od_config):
+        if self.bootstrap_spec is not None or supports_request_cancellation(self.od_config):
             create_registry = getattr(self.executor, "create_cancellation_registry", None)
             if callable(create_registry):
                 # Ray (and any multi-host executor) must not use POSIX SHM names.
@@ -858,11 +880,11 @@ class DiffusionEngine:
                     ]
                 )
 
-            self._process_aborts_queue()
             try:
                 # The runner may already have retired terminal state. Publish
                 # that transition before delivering controls queued during execution.
                 with self._cv:
+                    self._drain_abort_queue()
                     finished_req_ids = self.scheduler.update_from_output(sched_output, runner_output)
                 self._process_rpc_queue()
                 self._emit_outputs(
@@ -1613,6 +1635,8 @@ class DiffusionEngine:
     def make_engine(
         config: OmniDiffusionConfig,
         scheduler: BaseScheduler | None = None,
+        *,
+        bootstrap_spec: BootstrapSpec | None = None,
     ) -> DiffusionEngine:
         """Factory method to create the engine selected by ``config.engine_backend``.
 
@@ -1620,13 +1644,16 @@ class DiffusionEngine:
             config: The configuration for the diffusion engine.
             scheduler: Optional scheduler override. When omitted, the selected
                 engine chooses the scheduler from its execution mode.
+            bootstrap_spec: Optional assignment in an external worker world.
 
         Returns:
             An instance of the resolved ``DiffusionEngine`` (sub)class.
         """
         engine_class = DiffusionEngine.resolve_engine_class(config)
-        engine = engine_class(config, scheduler=scheduler)
-        engine.run_startup_warmup()
+        bootstrap = {"bootstrap_spec": bootstrap_spec} if bootstrap_spec is not None else {}
+        engine = engine_class(config, scheduler=scheduler, **bootstrap)
+        if bootstrap_spec is None:
+            engine.run_startup_warmup()
         return engine
 
     def _prefix_cache_enabled(self) -> bool:
@@ -1638,6 +1665,8 @@ class DiffusionEngine:
     def _prepare_request_for_admission(self, request: OmniDiffusionRequest) -> OmniDiffusionRequest:
         """Run model-owned preprocessing once, before entering Engine locks."""
 
+        if self.bootstrap_spec is not None:
+            validate_cohort_request(request)
         self._validate_pre_tokenized_prompt(request)
         pre_process_func = getattr(self, "pre_process_func", None)
         if pre_process_func is not None:
@@ -1980,12 +2009,35 @@ class DiffusionEngine:
                 raise RuntimeError(f"Could not {action} profiler: {e}") from e
 
     def run_startup_warmup(self) -> None:
-        try:
-            self._dummy_run()
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
-            self.close()
-            raise
+        if self.bootstrap_spec is not None:
+            try:
+                dummy_req = self._make_dummy_request(
+                    height=512,
+                    width=512,
+                    guidance_scale=1.0,
+                    num_inference_steps=2,
+                )
+                if dummy_req is None:
+                    raise RuntimeError("Cross-engine warmup requires a real forward on each replica")
+                dummy_req = self._prepare_request_for_admission(dummy_req)
+                warmup_timeout = float(self.bootstrap_spec.startup_timeout_s)
+                self.executor.collective_rpc(
+                    "run_replica_warmup",
+                    args=(dummy_req,),
+                    kwargs={"timeout_s": warmup_timeout},
+                    timeout=warmup_timeout,
+                )
+            except Exception:
+                logger.exception("Independent diffusion DP startup warmup failed")
+                self.close()
+                raise
+        else:
+            try:
+                self._dummy_run()
+            except Exception as e:
+                logger.error(f"Dummy run failed: {e}")
+                self.close()
+                raise
 
         additional_config = getattr(self.od_config, "additional_config", None) or {}
         graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
@@ -1995,10 +2047,7 @@ class DiffusionEngine:
             except Exception:
                 self.close()
                 raise
-        profiles = additional_config.get("helios_vae_warmup_profiles")
-        if profiles is None or (
-            isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
-        ):
+        if not requires_helios_vae_warmup(self.od_config):
             return
 
         try:
@@ -2078,7 +2127,13 @@ class DiffusionEngine:
         if model_class_name is None:
             raise RuntimeError("Dummy request requires a resolved model_class_name")
         supports_image_input, supports_audio_input = supports_multimodal_input(self.od_config)
-        if supports_image_input:
+        if num_frames is None:
+            num_frames = get_dummy_run_num_frames(model_class_name, supports_audio_input)
+            if num_frames <= 0 and self.bootstrap_spec is not None:
+                num_frames, num_image_inputs = 1, 0
+        if num_frames <= 0:
+            return None
+        if supports_image_input and num_image_inputs > 0:
             color_format = image_color_format(model_class_name)
             images = [PIL.Image.new(color_format, (width, height)) for _ in range(num_image_inputs)]
             prompt.setdefault("multi_modal_data", {})["image"] = images[0] if len(images) == 1 else images
@@ -2087,10 +2142,6 @@ class DiffusionEngine:
             audio_sr = 16000
             prompt.setdefault("multi_modal_data", {})["audio"] = np.random.randn(audio_sr * 2).astype(np.float32)
 
-        if num_frames is None:
-            num_frames = get_dummy_run_num_frames(model_class_name, supports_audio_input)
-        if num_frames <= 0:
-            return None
         return OmniDiffusionRequest(
             prompt=prompt,
             request_id=DUMMY_DIFFUSION_REQUEST_ID,
@@ -2236,6 +2287,12 @@ class DiffusionEngine:
             unique_reply_rank=unique_reply_rank,
         )
         with self._cv:
+            if self._closed:
+                task.future.set_exception(RuntimeError("DiffusionEngine is closed."))
+                return task
+            if self.bootstrap_spec is not None and method == "check_health":
+                self._run_rpc_task(task)
+                return task
             if method == "submit_interaction":
                 request_id = args[0] if args else (kwargs or {})["request_id"]
                 task.interaction_state = self.scheduler.get_request_state(request_id)
@@ -2272,9 +2329,9 @@ class DiffusionEngine:
     ) -> Any:
         """Call a method on worker processes and get results immediately.
 
-        The call is enqueued and executed by the engine's busy loop between
-        scheduler steps, so it is naturally serialized against per-request
-        execute_fn() invocations without any explicit mutual-exclusion lock.
+        The busy loop serializes worker calls between scheduler steps.
+        Cross-engine controls run locally, so a health check need not wait
+        for the current generation to finish.
 
         Args:
             method: The method name (str) to execute on workers
@@ -2288,18 +2345,16 @@ class DiffusionEngine:
         """
         assert isinstance(method, str), "Only string method names are supported for now"
 
-        # If the busy loop hasn't started yet (e.g. during _dummy_run in
-        # __init__, or before the first async request after construction),
-        # there is no busy-loop thread to drain the RPC queue. Fall back to
-        # calling the executor directly, but serialize concurrent callers
-        # via self._cv's underlying lock so multiple threads in this window
-        # cannot race on the shared broadcast_mq / result_mq transport.
-        if not self._loop_started:
+        if self.bootstrap_spec is not None:
+            ensure_cohort_control_supported(method)
+        elif not self._loop_started:
             with self._cv:
                 # Re-check under the lock: the busy loop may have started
                 # between the outer check and acquiring the lock, in which
                 # case we should use the queued path for proper ordering.
                 if not self._loop_started:
+                    if self._closed:
+                        raise RuntimeError("DiffusionEngine is closed.")
                     if method in ("pause_scheduler", "resume_scheduler"):
                         return self._run_engine_control(method, timeout, kwargs)
                     if method == "update_streaming_playback":
@@ -2336,7 +2391,10 @@ class DiffusionEngine:
         Enqueue a task keyed by a future and ``await`` the result without
         blocking the loop.
         """
-        await self._check_and_start_background_loop()
+        if self.bootstrap_spec is not None:
+            ensure_cohort_control_supported(method)
+        else:
+            await self._check_and_start_background_loop()
         task = self._submit_rpc(method, timeout, args, kwargs, unique_reply_rank)
         aio_fut = asyncio.wrap_future(task.future)
         try:
@@ -2416,8 +2474,7 @@ class DiffusionEngine:
         for stream in pending_streams:
             self._put_queue_output(stream, closed_output)
 
-        # Interrupt remote inference before waiting for the thread blocked on Ray.
-        if self.od_config.distributed_executor_backend == "ray":
+        if self.od_config.distributed_executor_backend == "ray" or self.bootstrap_spec is not None:
             self.executor.shutdown()
 
         worker_thread = self.worker_thread
@@ -2461,6 +2518,10 @@ class DiffusionEngine:
                 # Scheduler state is still mutated only by the busy loop.
                 self._request_cancellations.cancel(request_ids)
             for req_id in request_ids:
+                if self.bootstrap_spec is not None:
+                    state = self.scheduler.get_request_state(req_id)
+                    if state is None or state.is_finished():
+                        continue
                 self.abort_queue.put(req_id)
             self._cv.notify_all()
 
