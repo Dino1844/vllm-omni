@@ -884,6 +884,7 @@ class OrchestratorArgs:
     allgather_degree: int | None = None
     diffusion_quantization_config: str | None = None
     use_hsdp: bool = False
+    diffusion_dp_mode: Literal["wave", "cross_engine"] = field(default="wave", kw_only=True)
     hsdp_data_parallel: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = 1
@@ -1032,6 +1033,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "enable_diffusion_pipeline_profiler",
         # Diffusion parallel knobs: the orchestrator sizes the deployment from
         # them, the engine forwards them to DiffusionParallelConfig.
+        "diffusion_dp_mode",
         "ulysses_degree",
         "ulysses_mode",
         "ulysses_overlap_chunks",

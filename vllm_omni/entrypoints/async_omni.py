@@ -42,6 +42,7 @@ from vllm_omni.engine.messages import (
     raise_for_collective_rpc_failure,
 )
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
+from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
@@ -174,6 +175,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
 
     def enable_idle_sleep(self, timeout_s: float) -> None:
+        self._validate_cohort_control("sleep")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("--idle-sleep-timeout must be finite and positive")
         _idle_control_timeout_s()
@@ -285,7 +287,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
         started = time.monotonic()
         try:
-            async with asyncio.timeout(_idle_control_timeout_s()):
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
                 self._check_idle_available()
                 if wake:
                     await self.wake_up()
@@ -1036,6 +1038,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     # ==================== Control Methods ====================
 
+    def _validate_cohort_control(self, method: str, stage_ids: list[int] | None = None) -> None:
+        StagePool.validate_cohort_control(method, getattr(self.engine, "stage_pools", ()), stage_ids)
+
     async def collective_rpc(
         self,
         method: str,
@@ -1103,10 +1108,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Reduce a stage RPC result to a boolean.
 
         Some stage RPCs may return worker-level lists like ``[True]``;
-        diffusion wrappers usually return a plain bool.
+        diffusion wrappers usually return a plain bool. Error envelopes
+        (non-empty dicts carrying ``error`` / ``todo`` / ``supported=False``
+        or ``status='ERROR'``) must evaluate to ``False``.
         """
-        if isinstance(result, list):
-            return all(bool(item) for item in result)
+        if isinstance(result, (list, tuple)):
+            return all(AsyncOmni._coerce_stage_bool(item) for item in result)
+        if isinstance(result, dict):
+            if (
+                result.get("error")
+                or result.get("todo")
+                or result.get("supported") is False
+                or result.get("status") == "ERROR"
+            ):
+                return False
         return bool(result)
 
     async def abort(self, request_id: str | Iterable[str], *, timeout: float | None = None) -> None:
@@ -1362,6 +1377,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._check_idle_lifecycle()
         if wait_for_inflight_requests:
             mode = "wait"
+        ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+        if mode == "keep":
+            self._validate_cohort_control("pause_scheduler", diffusion_stage_ids)
+        else:
+            diffusion_stage_ids = []
 
         async with self._pause_cond:
             # Keep running EngineCore pause + cache clear even when frontend
@@ -1374,9 +1394,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             if mode == "abort":
                 self._cancel_pending_submits()
 
-        ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
-        if mode != "keep":
-            diffusion_stage_ids = []
         # Recorded before the RPCs so a failed or cancelled pause can still
         # be undone with an explicit resume_generation.
         self._paused_stage_ids.update(ar_stage_ids, diffusion_stage_ids)
@@ -1415,11 +1432,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Resume generation after :meth:`pause_generation`."""
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+        diffusion_stage_ids = [sid for sid in diffusion_stage_ids if sid in self._paused_stage_ids]
+        self._validate_cohort_control("resume_scheduler", diffusion_stage_ids)
         if ar_stage_ids:
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
             await self._engine_core_rpc("resume_scheduler", stage_ids=ar_stage_ids)
             self._paused_stage_ids.difference_update(ar_stage_ids)
-        diffusion_stage_ids = [sid for sid in diffusion_stage_ids if sid in self._paused_stage_ids]
         if diffusion_stage_ids:
             logger.info("[%s] Resuming diffusion stage(s) %s via DiffusionEngine", self._name, diffusion_stage_ids)
             await self._engine_core_rpc("resume_scheduler", stage_ids=diffusion_stage_ids)
@@ -1622,6 +1640,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # block that clears ``_paused``.
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+        self._validate_cohort_control("sleep", diffusion_stage_ids)
         for stage_id in diffusion_stage_ids:
             validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id])
 
@@ -1751,6 +1770,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         guard; this method restores admission after a successful wake.
         """
         self._check_idle_lifecycle()
+        ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+        self._validate_cohort_control("wake_up", diffusion_stage_ids)
         self._final_output_handler()
 
         if getattr(self, "_level2_sleeping", False):
@@ -1762,7 +1783,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 "weight after wake (RL weight sync) can set "
                 "VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS=1."
             )
-        ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         target_stage_ids = ar_stage_ids + diffusion_stage_ids
         _current_tags = self._sleeping_tags_for_stages(target_stage_ids)
         per_stage = getattr(self, "_stage_sleeping_tags", None) or {}

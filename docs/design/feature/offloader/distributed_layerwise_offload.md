@@ -167,9 +167,46 @@ approximately one runtime model copy.
 An effective DLO group size of one performs no collective; it follows the
 rank-local transfer path described below.
 
-When DP is greater than one, the engine can process one request per DP rank in
+By default, when DP is greater than one, the engine can process one request per DP rank in
 the same denoising wave. Because AllGather is a collective, all participating
 requests must take the same execution path at every denoising step.
+
+### Independent requests on local DLO engines
+
+Set `parallel_config.diffusion_dp_mode: cross_engine` for one engine per
+GPU. Each group shares one prefetch ring per DiT. They can run different
+numbers of denoising steps and CFG branches. Each call still requires
+all ranks to transfer the same shards in order.
+
+The launcher starts every worker with its own `BootstrapSpec` and keeps
+the TCPStore alive for the group. At startup the offloader requires one
+streamed stack per DiT. The worker checks each final ring
+against its DiT, including shard ranks, block paths, transfer layouts
+and the link from the last hook back to the first. See
+[independent requests](../../module/diffusion/parallelism.md#independent-requests)
+for the group check, warmup and idle wakeup.
+
+Each round selects one requested DiT in round-robin order. Each group
+member runs that DiT or calls `prefetch_dit(index)` on the same ring.
+An engine waiting on another DiT keeps its request for the next vote. Both paths use the same block pre- and
+post-hooks and advance the two slots in the same order. The last block
+prefetches the first block for the next call. Guards reject skipped,
+repeated or nested block calls before an incompatible transfer.
+A rank without local inputs does no DiT compute or sampling.
+
+A private text encoder can overlap those transfers. Its blocks and any
+rank-local nested offload stack use separate buffers and a separate copy
+stream. A cached text embedding can skip its nested stack on a later step
+without changing the DiT transfer order. Before releasing its buffers,
+the offloader waits for both the copy and compute streams. Configurations
+that shard a text encoder, alias rings or stream no DiT blocks are
+rejected at startup. The default `wave` mode
+retains its existing component selection rules.
+
+`test_dlo_ring.py` checks hook binding and traversal order.
+`test_dlo_forward.py` exercises real and assisting forwards on Gloo and
+NCCL. `test_replica_communication.py` and `test_independent_diffusion_dp.py`
+cover participation races, shutdown and request admission.
 
 ### Rank-local path without DLO AllGather
 
@@ -521,19 +558,21 @@ failure.
 - **HSDP + SP:** the general parallel configuration permits HSDP over SP, but
   each selected component must use `weight_transfer="rank-local"`. HSDP remains
   responsible for weight materialization and synchronization.
-- **HSDP + DP or TP:** rejected independently by the diffusion parallel
-  configuration.
+- **HSDP + DP:** ordinary DP is incompatible with HSDP.
+  With `hsdp_data_parallel=True`, the HSDP ranks themselves process
+  different requests. HSDP owns the DiT weights in this configuration.
+- **HSDP + TP:** the diffusion parallel configuration rejects this combination.
 
 ## Request and loading constraints
 
-AllGather DP multi-concurrency requires:
+The default AllGather DP wave requires the following conditions.
 
 - explicit `num_inference_steps`;
 - the same `num_inference_steps` for all requests in a wave; and
 - identical request arguments that affect the collective execution path.
 
-The no-AllGather path does not impose these DLO-specific synchronized-wave
-requirements.
+Independent requests and rank-local transfers do not require synchronized
+request waves.
 
 Direct checkpoint mmap can back either transfer path. It is currently limited
 to proven TP1, non-HSDP, non-online-quantized layouts. Other layouts use the

@@ -264,7 +264,9 @@ async def test_first_audio_flush_uses_set_with_real_raw_terminal_handlers(termin
     await obj._route_upstream_first_audio(0, 0, _raw(first=True, samples=(10, 11)))
 
     obj._finish_raw_terminal_requests.assert_awaited_once()
-    stage, replica, terminals = obj._finish_raw_terminal_requests.await_args.args
+    awaited = obj._finish_raw_terminal_requests.await_args
+    assert awaited is not None
+    stage, replica, terminals = awaited.args
     assert (stage, replica) == (1, 2)
     assert isinstance(terminals, set)
     assert terminals == ({"r"} if terminal else set())
@@ -432,7 +434,7 @@ async def test_invalid_first_audio_reports_error_and_releases_request(audio, cod
     assert isinstance(error, ErrorMessage)
     assert error.request_id == "r" and "first-audio" in error.error
     assert not first.outputs and set(obj.request_states) == {"healthy"}
-    obj._abort_request_ids.assert_awaited_once_with(["r"])
+    obj._abort_request_ids.assert_awaited_once_with(["r"], ignore_dead_replicas=False)
     obj._release_request_bindings.assert_called_once_with(["r"])
     await obj._route_upstream_first_audio(0, 0, _raw(first=True))
     assert obj.output_async_queue.empty()

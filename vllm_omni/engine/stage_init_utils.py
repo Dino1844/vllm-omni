@@ -24,6 +24,7 @@ from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import regex as re
@@ -54,7 +55,14 @@ from vllm_omni.config.omni_config import (
 )
 from vllm_omni.config.stage_config import StageType
 from vllm_omni.config.watermarking import WatermarkConfig
-from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_diffusion_sleep
+from vllm_omni.diffusion.data import (
+    DiffusionParallelConfig,
+    OmniDiffusionConfig,
+    normalize_omni_diffusion_kwargs,
+    validate_diffusion_sleep,
+    validate_independent_requests,
+)
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.distributed.omni_connectors.utils.config import (
     TRANSFER_ENGINE_CONNECTOR_NAMES,
 )
@@ -86,6 +94,7 @@ class ReplicaInitPlan:
     stage_vllm_config: Any | None = None
     executor_class: type | None = None
     engine_args_dict: dict[str, Any] | None = None
+    bootstrap_spec: BootstrapSpec | None = None
 
 
 @dataclass
@@ -989,6 +998,73 @@ def get_stage_devices_per_replica(stage_cfg: Any, engine_args: Any | None = None
     return tp_size * max(1, local_dp_size) * pp_size
 
 
+def independent_diffusion_dp_size(stage_cfg: Any, stage_id: int, num_replicas: int) -> int | None:
+    """Return the number of one-worker engines for independent diffusion DP."""
+    if num_replicas == 0:
+        return None
+    args = getattr(stage_cfg, "engine_args", {})
+    config = getattr(stage_cfg, "parallel_config", None) or _get_attr_or_item(args, "parallel_config", None)
+    mode = _get_attr_or_item(config, "diffusion_dp_mode")
+    if mode is None:
+        mode = _get_attr_or_item(args, "diffusion_dp_mode")
+    if mode in (None, "wave"):
+        return None
+    if mode != "cross_engine":
+        raise ValueError(f"Unknown diffusion_dp_mode={mode!r}. Use 'wave' or 'cross_engine'.")
+
+    if isinstance(stage_cfg, VllmOmniDiffusionStageConfig):
+        if stage_cfg.stage_pipeline_config.inline_diffusion:
+            raise ValueError("cross_engine requires inline_diffusion=False")
+        options = _project_omni_stage_engine_args(stage_cfg)
+    else:
+        options = normalize_omni_diffusion_kwargs(_to_dict(args), apply_defaults=False)
+        if options.get("inline_diffusion"):
+            raise ValueError("cross_engine requires inline_diffusion=False")
+    parallel = DiffusionParallelConfig.from_stage_overrides(options)
+    if options.get("num_gpus") is not None:
+        parallel = copy.copy(parallel)
+        parallel.resolve_data_parallel_size(options["num_gpus"])
+    dp_size = parallel.data_parallel_size or 1
+    if dp_size <= 1:
+        raise ValueError("cross_engine requires data_parallel_size > 1")
+    if parallel.world_size != dp_size:
+        raise ValueError(f"Diffusion stage {stage_id}: independent requests require one device per replica")
+    options["parallel_config"] = parallel
+    validate_independent_requests(SimpleNamespace(**options))
+    return dp_size
+
+
+def split_diffusion_dp_devices(
+    devices: str | int | None,
+    dp_size: int,
+    stage_id: int,
+    *,
+    visible_baseline: str | None,
+) -> list[str | None]:
+    """Validate all logical ranks against the launcher's allocation before any group starts."""
+    if devices == "cpu":
+        return ["cpu"] * dp_size
+    if devices is None:
+        devices = ",".join(str(index) for index in range(dp_size))
+    slices = split_devices_for_replicas(str(devices), dp_size, 1, stage_id)
+    pool = (
+        [part.strip() for part in visible_baseline.split(",") if part.strip()] if visible_baseline is not None else None
+    )
+    assigned: set[str] = set()
+    for logical in slices:
+        if logical is None or not logical.isdecimal():
+            raise ValueError(f"Diffusion stage {stage_id} requires non-negative logical device IDs")
+        index = int(logical)
+        if pool is not None and index >= len(pool):
+            raise ValueError(f"Diffusion stage {stage_id}: logical device {index} is outside the visible device pool")
+        physical = pool[index] if pool is not None else logical
+        canonical = str(int(physical)) if physical.isdecimal() else physical
+        if canonical in assigned:
+            raise ValueError(f"Diffusion stage {stage_id} needs one distinct physical device per DP rank")
+        assigned.add(canonical)
+    return slices
+
+
 def compute_replica_layout(
     stage_configs: Sequence[Any],
     *,
@@ -1031,6 +1107,11 @@ def compute_replica_layout(
             raise ValueError(f"Stage {stage_id}: local replica count {local_replicas} must be in [0, {num_replicas}]")
         if num_replicas <= 1:
             continue
+        coupled_width = (
+            independent_diffusion_dp_size(stage_cfg, stage_id, num_replicas)
+            if getattr(stage_cfg, "stage_type", None) == "diffusion"
+            else None
+        )
         if local_replicas == 0:
             replica_devices_map[stage_id] = [None] * num_replicas
             continue
@@ -1038,7 +1119,7 @@ def compute_replica_layout(
         devices_str = (
             runtime_cfg.get("devices") if hasattr(runtime_cfg, "get") else getattr(runtime_cfg, "devices", None)
         )
-        devices_per_replica = get_stage_devices_per_replica(stage_cfg)
+        devices_per_replica = coupled_width or get_stage_devices_per_replica(stage_cfg)
         replica_devices_map[stage_id] = split_devices_for_replicas(
             devices_str,
             local_replicas,
@@ -2170,6 +2251,8 @@ def build_diffusion_config(
     model: str,
     stage_cfg: Any,
     metadata: StageMetadata,
+    *,
+    bootstrap_spec: BootstrapSpec | None = None,
 ) -> Any:
     """Build diffusion config for a stage."""
     from vllm_omni.config.omni_config import extract_diffusion_stage_config_kwargs
@@ -2196,7 +2279,7 @@ def build_diffusion_config(
         runtime_env = _to_dict(_get_attr_or_item(metadata.runtime_cfg, "env", {}) or {})
         od_config.ray_worker_env = {str(key): str(value) for key, value in runtime_env.items()}
 
-    num_devices_per_stage = od_config.parallel_config.world_size
+    num_devices_per_stage = 1 if bootstrap_spec is not None else od_config.parallel_config.world_size
     device_control_env = current_omni_platform.device_control_env_var
     visible_devices_str = os.environ.get(device_control_env) if device_control_env else None
     physical_devices: list[str | int]
@@ -2214,7 +2297,8 @@ def build_diffusion_config(
             f"but {len(physical_devices)} device(s) are available: {physical_devices}"
         )
 
-    od_config.num_gpus = num_devices_per_stage
+    if bootstrap_spec is None:
+        od_config.num_gpus = num_devices_per_stage
     if metadata.cfg_kv_collect_func is not None:
         od_config.cfg_kv_collect_func = metadata.cfg_kv_collect_func
     return od_config

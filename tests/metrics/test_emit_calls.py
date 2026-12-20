@@ -355,6 +355,7 @@ class TestStageGenExcludesQueueWait:
             pool._hub = None
             pools.append(pool)
         orchestrator = object.__new__(Orchestrator)
+        orchestrator._failing_coupled_requests = set()
         orchestrator.collect_stage_metrics = True
         orchestrator.stage_pools = pools
         req_state = OrchestratorRequestState(

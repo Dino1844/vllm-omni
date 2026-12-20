@@ -251,6 +251,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         *,
         failed_request_id: str | None = None,
     ) -> None:
+        pool = self.stage_pools[stage_id]
+        if pool.is_coupled_cohort:
+            replicas = pool.failure_members(replica_id)
+            await super()._handle_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
+            for member in replicas:
+                await self._retire_replica(stage_id, member, f"Coupled stage-{stage_id} is unavailable: {error}")
+            return
         await self._retire_replica(
             stage_id,
             replica_id,
@@ -566,6 +573,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         abort: bool = False,
         release_owners: bool = False,
         trace_error: str | None = None,
+        ignore_dead_replicas: bool = False,
     ) -> list[OutputMessage]:
         if not request_ids:
             return []
@@ -588,7 +596,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             cleanup_ids = list(dict.fromkeys(cleanup_ids))
         try:
             outputs = await super()._cleanup_request_ids(
-                cleanup_ids, abort=abort, release_owners=release_owners, trace_error=trace_error
+                cleanup_ids,
+                abort=abort,
+                release_owners=release_owners,
+                trace_error=trace_error,
+                ignore_dead_replicas=ignore_dead_replicas,
             )
             if closing_session_ids:
                 await self.session_manager.finalize_closed_sessions(closing_session_ids)

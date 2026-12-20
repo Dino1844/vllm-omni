@@ -32,6 +32,7 @@ validation_paths:
   - tests/diffusion/test_diffusion_engine_dummy_run.py
   - tests/diffusion/test_diffusion_engine_rpc_routing.py
   - tests/diffusion/test_diffusion_scheduler.py
+  - tests/diffusion/test_independent_diffusion_dp.py
   - tests/diffusion/test_diffusion_model_runner.py
   - tests/diffusion/test_diffusion_worker.py
   - tests/diffusion/test_multiproc_engine_concurrency.py
@@ -154,15 +155,15 @@ flowchart TB
 | --- | --- | --- |
 | `DiffusionEngine` | Admission, the busy loop, scheduler/executor coordination, RPC ordering, output streams, warmup, abort routing | Batch policy details, device setup, model computation |
 | `BaseScheduler` | Request states, waiting/running sets, capacity, compatibility, terminal transitions | IPC, worker calls, output formatting |
-| `RequestScheduler` | Complete-request waves and optional admission delay for request-level batching | Denoising-step progress |
+| `RequestScheduler` | Complete-request waves and batch admission delay | Denoising-step progress |
 | `StepScheduler` | Per-request denoising progress and step-wise completion | Pipeline tensors and model state |
 | `DiffusionExecutor` | Execution backend contract, worker RPC, health, shutdown | Admission and request-state transitions |
 | `UniProcDiffusionExecutor` | Single in-process worker for `num_gpus == 1`; no IPC or async output pump | Multi-GPU execution |
-| `MultiprocDiffusionExecutor` | Worker processes, shared-memory message queues, result dispatch, worker monitoring | In-process single-GPU path |
+| `MultiprocDiffusionExecutor` | Worker processes, per-request submission, shared-memory queues, result dispatch and worker monitoring | In-process single-GPU path |
 | `RayDiffusionExecutor` | GPU actors, placement groups, remote RPC, actor monitoring | Local worker subprocesses and shared-memory IPC |
 | `WorkerProc` | One `mp` worker process's IPC loop and reply rules | Scheduling policy; unused by `uni` |
 | `DiffusionWorker` | Device/distributed setup, LoRA activation, profiling, sleep/wake, runner delegation | Request admission |
-| `DiffusionModelRunner` | Pipeline loading, request-local model state, cache/compile setup, request or step execution | Queueing and cross-stage routing |
+| `DiffusionModelRunner` | Pipeline loading, binding shared modules, request-local model state, cache/compile setup and model execution | Queueing and cross-stage routing |
 
 The boundary between policy and execution is
 `DiffusionSchedulerOutput`. It contains newly admitted request payloads,
@@ -234,8 +235,27 @@ single-request wave is the conservative path. A multi-request wave usually
 uses fused `execute_model_batch()` and requires the pipeline to declare
 request-batch support.
 
+**Independent requests** use request mode. With
+`parallel_config.diffusion_dp_mode: cross_engine`, the stage pool routes
+each request to a separate engine. Each engine runs one request at a time
+through `RequestScheduler`, `execute_batch()` and `execute_request()`.
+The MP result pump resolves the request RPC on `COMPUTE_DONE`. The engine
+can then admit the next request while the worker prepares `OUTPUT_READY`.
+The orchestrator isolates independent async requests by sharing group.
+The synchronous `Omni.generate` caller still cancels its own outstanding
+batch on an exception, even when some members use a healthy group.
+
+After loading, the worker binds each shared root to its request hooks
+and assistance function. DLO can use a separate ring per DiT. HSDP and
+EP each require one root. Encoder and VAE calls stay local. A published root call finishes before a cancellation can
+skip the next one. The engine settles pending aborts before publishing
+the scheduler update for a completed forward. The orchestrator keeps
+reading cancellation and playback messages while a diagnostic RPC waits.
+See [independent requests](parallelism.md#independent-requests) for the
+worker handoff and process groups.
+
 **Distributed layerwise offload with AllGather (DLO DP concurrency)** is a
-separate dispatch path supported by `mp` and `ray`. It activates when
+separate dispatch path supported by `mp` and `ray`. It activates in the default `wave` mode when
 `data_parallel_size > 1`, `enable_distributed_layerwise_offload` is set, and
 `dlo_use_allgather` is true. The engine then sets `dp_concurrent = True` and
 raises `scheduler.max_num_running_reqs` to `dp_size`, overriding the
@@ -379,6 +399,23 @@ but either message may reach the executor first. The result pump and
 `execute_batch()` must handle both orderings. Step mode keeps the synchronous
 result path and does not start those pumps.
 
+The RPC deadline covers the writer lock, queue space and the reply.
+A cross-engine request that times out before publication can fail on
+its own. After publication, a missing execution reply leaves collective
+participation uncertain. The executor fails the group and releases
+pending waiters. A separate queue carries worker failures even when a
+large result occupies the output queue.
+
+The stage pool detaches all affected routes before yielding control.
+It starts one shutdown task per failed group and joins the same task on
+engine shutdown. Healthy groups remain available for admission.
+Each client finishes its outstanding socket polls and closes the sockets
+on the orchestrator loop. Background threads wait for the stage processes.
+The runtime keeps the rendezvous store until every process has exited.
+The result pump unlinks discarded shared memory without copying the media.
+If shutdown starts during unpacking, the pump checks the terminal state
+under the cache lock before publishing the output.
+
 See [Async diffusion output](../../feature/async_diffusion_output.md) for the
 multiproc request-mode timeline.
 
@@ -436,12 +473,18 @@ engine queues or change scheduler state.
 executor and scheduler, then normally runs a small dummy request to warm up the
 model.
 
-Warmup is skipped only when distributed layerwise offload with AllGather
-is enabled (via `enable_distributed_layerwise_offload` and `dlo_use_allgather`)
-and `max(data_parallel_size, sequence_parallel_size) > 1`, because
-the dummy run sends one request while AllGather needs every shard rank to
-enter the same collective. If initialization or warmup fails, the runtime
-closes scheduler state and worker resources before returning the error.
+In `wave` mode, the pipeline's dummy-run policy determines whether to run
+warmup. Enabling DLO AllGather alone does not skip it.
+
+In `cross_engine` mode, each worker must run a real forward and assist a
+peer on every shared root before the stage accepts requests. During `run_replica_warmup`, rank
+zero runs the first request while the others assist. The remaining ranks
+then run their requests while rank zero assists. All workers wait for
+outstanding device work to finish. A pipeline that normally skips the
+dummy run must still support a text-only warmup in this mode.
+
+If startup fails, the launcher stops all peers concurrently. It retains
+the rendezvous store until it has confirmed that every process has exited.
 
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy
