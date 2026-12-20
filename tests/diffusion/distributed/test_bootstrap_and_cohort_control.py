@@ -242,6 +242,41 @@ def test_independent_cohorts_use_disjoint_devices_and_group_local_ranks(devices)
     assert specs[0].store_prefix != specs[2].store_prefix
 
 
+@pytest.mark.parametrize("devices", ["0,1", "0,1,2,3", None])
+def test_flat_cross_engine_resolves_all_groups_against_the_captured_mask(devices):
+    stage = _legacy_ep_stage()
+    del stage.engine_args.parallel_config
+    stage.engine_args.data_parallel_size = 2
+    stage.engine_args.enable_expert_parallel = True
+    stage.runtime.num_replicas = 2
+    stage.runtime.devices = devices
+    runtime = _runtime(stage)
+    runtime._init_visible_devices_baseline = "5,7,3,1"
+    (plan,) = runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
+    assert [r.bootstrap_spec.visible_device for r in plan.replicas] == ["5", "7", "3", "1"]
+
+
+@pytest.mark.parametrize(
+    ("devices", "visible"),
+    [
+        ("0,1", "2,0"),
+        ("0,1,2,3", "2,3"),
+        ("0,1,00,2", None),
+        ("0,1,2,3", "2,3,02,5"),
+        ("0,1,2,4", "5,7,3,1"),
+        (None, "5,7,3"),
+    ],
+)
+def test_cross_engine_rejects_invalid_stage_placement_before_launch(devices, visible):
+    stage = _legacy_ep_stage()
+    stage.runtime.num_replicas = 2
+    stage.runtime.devices = devices
+    runtime = _runtime(stage)
+    runtime._init_visible_devices_baseline = visible
+    with pytest.raises(ValueError, match="visible|distinct"):
+        runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
+
+
 @pytest.mark.parametrize(("spec", "warmup"), [(None, True), (BOOTSTRAP, False)])
 def test_bootstrap_defers_engine_warmup(monkeypatch, spec, warmup):
     engine = Mock()

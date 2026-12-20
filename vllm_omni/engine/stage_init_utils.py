@@ -1034,18 +1034,34 @@ def independent_diffusion_dp_size(stage_cfg: Any, stage_id: int, num_replicas: i
     return dp_size
 
 
-def split_diffusion_dp_devices(devices: str | int | None, dp_size: int, stage_id: int) -> list[str | None]:
-    """Coupled DP replicas are colocated and must own disjoint devices."""
+def split_diffusion_dp_devices(
+    devices: str | int | None,
+    dp_size: int,
+    stage_id: int,
+    *,
+    visible_baseline: str | None,
+) -> list[str | None]:
+    """Validate all logical ranks against the launcher's allocation before any group starts."""
     if devices == "cpu":
         return ["cpu"] * dp_size
     if devices is None:
-        visible = os.environ.get(current_omni_platform.device_control_env_var)
-        if visible and len(set(visible.split(","))) < dp_size:
-            raise ValueError(f"Diffusion stage {stage_id} has too few visible devices for Coupled DP")
         devices = ",".join(str(index) for index in range(dp_size))
     slices = split_devices_for_replicas(str(devices), dp_size, 1, stage_id)
-    if len(set(slices)) != dp_size:
-        raise ValueError(f"Diffusion stage {stage_id} needs one distinct device per DP rank")
+    pool = (
+        [part.strip() for part in visible_baseline.split(",") if part.strip()] if visible_baseline is not None else None
+    )
+    assigned: set[str] = set()
+    for logical in slices:
+        if logical is None or not logical.isdecimal():
+            raise ValueError(f"Diffusion stage {stage_id} requires non-negative logical device IDs")
+        index = int(logical)
+        if pool is not None and index >= len(pool):
+            raise ValueError(f"Diffusion stage {stage_id}: logical device {index} is outside the visible device pool")
+        physical = pool[index] if pool is not None else logical
+        canonical = str(int(physical)) if physical.isdecimal() else physical
+        if canonical in assigned:
+            raise ValueError(f"Diffusion stage {stage_id} needs one distinct physical device per DP rank")
+        assigned.add(canonical)
     return slices
 
 
@@ -1079,8 +1095,6 @@ def compute_replica_layout(
         )
         if num_replicas < 0:
             raise ValueError(f"num_replicas must be >= 0, got {num_replicas}")
-        if num_replicas > 1 and getattr(stage_cfg, "stage_type", None) == "diffusion":
-            independent_diffusion_dp_size(stage_cfg, len(replicas_per_stage), num_replicas)
         replicas_per_stage.append(num_replicas)
 
     replica_devices_map: dict[int, list[str | None]] = {}
@@ -1093,6 +1107,11 @@ def compute_replica_layout(
             raise ValueError(f"Stage {stage_id}: local replica count {local_replicas} must be in [0, {num_replicas}]")
         if num_replicas <= 1:
             continue
+        coupled_width = (
+            independent_diffusion_dp_size(stage_cfg, stage_id, num_replicas)
+            if getattr(stage_cfg, "stage_type", None) == "diffusion"
+            else None
+        )
         if local_replicas == 0:
             replica_devices_map[stage_id] = [None] * num_replicas
             continue
@@ -1100,7 +1119,7 @@ def compute_replica_layout(
         devices_str = (
             runtime_cfg.get("devices") if hasattr(runtime_cfg, "get") else getattr(runtime_cfg, "devices", None)
         )
-        devices_per_replica = get_stage_devices_per_replica(stage_cfg)
+        devices_per_replica = coupled_width or get_stage_devices_per_replica(stage_cfg)
         replica_devices_map[stage_id] = split_devices_for_replicas(
             devices_str,
             local_replicas,

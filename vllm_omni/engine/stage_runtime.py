@@ -1012,7 +1012,9 @@ class StageRuntime:
                 )
                 if replica_devices and all(group is not None for group in replica_devices):
                     devices = ",".join(str(group) for group in replica_devices)
-                replica_devices = split_diffusion_dp_devices(devices, num_replicas, stage_id)
+                replica_devices = split_diffusion_dp_devices(
+                    devices, num_replicas, stage_id, visible_baseline=self._init_visible_devices_baseline
+                )
 
             replicas: list[ReplicaInitPlan] = []
             stage_vllm_config = None

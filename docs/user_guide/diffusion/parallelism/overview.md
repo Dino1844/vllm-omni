@@ -30,8 +30,9 @@ starts a separate group of `data_parallel_size` engines. For example,
 `num_replicas: 2` and DP 2 require four distinct GPUs. Given
 `devices: "0,1,2,3"`, engines 0 and 1 share weights, as do engines 2 and 3.
 A per-group template such as `devices: "0,1"` expands to the same placement
-when four devices are visible. Each group has its own store and local ranks
-0 and 1. For a full model
+when four devices are visible. Each logical ID must be within the
+launcher's visible list and resolve to a distinct device across the stage.
+Each group has its own store and local ranks 0 and 1. For a full model
 copy per GPU, use ordinary replicas with DP 1.
 
 The encoder and VAE stay on each rank. Startup rejects encoder AllGather.
@@ -82,5 +83,10 @@ of service. Unfinished requests bound to the failed group receive HTTP
 503. Completed stages are left intact. If another group survives, it can
 continue to serve new requests. Restart the deployment to restore lost
 capacity. There is no automatic replay.
+
+This isolation applies to independent async requests. A synchronous
+`Omni.generate([...])` call is one fail-fast batch. When a request raises,
+the caller cancels its remaining batch members, including work on other
+groups. Use separate async requests when clients must fail independently.
 
 See [Supported Models](../../diffusion_features.md#supported-models) for per-model compatibility.

@@ -241,6 +241,9 @@ each request to a separate engine. Each engine runs one request at a time
 through `RequestScheduler`, `execute_batch()` and `execute_request()`.
 The MP result pump resolves the request RPC on `COMPUTE_DONE`. The engine
 can then admit the next request while the worker prepares `OUTPUT_READY`.
+The orchestrator isolates independent async requests by sharing group.
+The synchronous `Omni.generate` caller still cancels its own outstanding
+batch on an exception, even when some members use a healthy group.
 
 After loading, the worker binds each shared root to its request hooks
 and assistance function. DLO can use a separate ring per DiT. HSDP and
