@@ -587,4 +587,3 @@ def test_independent_hsdp_guards_the_actual_sharded_children(cpu_process_group):
             for block in root.blocks:
                 x = block(x)
     assert all(not hasattr(module, "_hsdp_assist") for module in pipe.modules())
-
