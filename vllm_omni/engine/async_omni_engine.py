@@ -221,6 +221,8 @@ class AsyncOmniEngine(OmniEngineBase):
             return None, prompt
 
         stage0_pool = stage_pools[0]
+        if stage0_pool.stage_type == "diffusion" or getattr(stage0_pool, "cohort_failed", False) is True:
+            return None, prompt
         prompts = prompt if isinstance(prompt, list) else [prompt]
         if not any(isinstance(p, dict) and p.get("multi_modal_data") for p in prompts):
             return None, prompt
@@ -234,7 +236,7 @@ class AsyncOmniEngine(OmniEngineBase):
 
         # TODO: Currently only supports the ar -> dit process.
         # Future scenarios (e.g., dit -> ar) need to be added, which will require modifications here.
-        if stage0_pool.stage_type == "diffusion" or self._stage_pool_replica_count(stage0_pool) <= 1:
+        if self._stage_pool_replica_count(stage0_pool) <= 1:
             return None, prompt
 
         if requested_replica_id is not None:

@@ -18,6 +18,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+from vllm.exceptions import GracefulHTTPError
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.diffusion.models.sam3d_body import inputs
@@ -149,6 +151,24 @@ def _client(engine: FakeVideoBodiesEngine) -> TestClient:
 
 
 VIDEO = {"video": ("clip.mp4", b"fake video bytes", "video/mp4")}
+
+
+def test_video_bodies_stage_failure_keeps_status_and_removes_upload(monkeypatch):
+    engine = FakeVideoBodiesEngine()
+    client = _client(engine)
+    client.app.state.args.log_error_stack = False
+    init_exception_handler(client.app)
+
+    def unavailable(prompt, **kwargs):
+        engine.captured_prompt = prompt
+        raise GracefulHTTPError("coupled worker exited", HTTPStatus.SERVICE_UNAVAILABLE)
+
+    monkeypatch.setattr(engine, "generate", unavailable)
+    response = client.post("/v1/videos/bodies", files=VIDEO, data={"frames": json.dumps(_frames())})
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["message"] == "coupled worker exited"
+    assert engine.captured_prompt is not None
+    assert not os.path.exists(engine.captured_prompt["multi_modal_data"]["video"])
 
 
 def test_video_bodies_returns_bodies_per_frame_and_cleans_up_the_upload():
