@@ -48,7 +48,11 @@ def _set_forward_context_dp_metadata(num_tokens: int) -> None:
     with torch.inference_mode(False):
         local = torch.tensor([num_tokens], dtype=torch.int64, device="cpu")
         counts = torch.empty(dp_group.world_size, dtype=torch.int64, device="cpu")
-        torch.distributed.all_gather_single(counts, local, group=dp_group.cpu_group)
+        all_gather_single = getattr(torch.distributed, "all_gather_single", None)
+        if all_gather_single is not None:
+            all_gather_single(counts, local, group=dp_group.cpu_group)
+        else:
+            torch.distributed.all_gather_into_tensor(counts, local, group=dp_group.cpu_group)
     forward_context.dp_metadata = _vllm_fc.DPMetadata(counts)
 
 
@@ -217,7 +221,7 @@ def check_expert_forward(
             rows = hidden.shape[0]
         for tensor, spec in zip((hidden, logits), inputs[order.modules[index]], strict=True):
             if (
-                not rows
+                rows is None
                 or tensor.shape != (rows, spec.shape[1])
                 or tensor.dtype != spec.dtype
                 or tensor.device != spec.device
