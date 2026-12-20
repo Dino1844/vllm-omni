@@ -342,7 +342,13 @@ def resolve_offload(config: Any) -> ResolvedOffload:
     parallel_config = getattr(config, "parallel_config", None)
     data_parallel_size = int(getattr(parallel_config, "data_parallel_size", 1))
     cache_backend = getattr(config, "cache_backend", None)
-    if data_parallel_size > 1 and resolved.any_allgather and cache_backend not in (None, "none"):
+    external_skip = (
+        getattr(parallel_config, "diffusion_dp_mode", "wave") == "cross_engine"
+        and cache_backend == "step_cache"
+        and resolved.uses_allgather(DIT_COMPONENT)
+        and not resolved.uses_allgather(TEXT_ENCODER_COMPONENT)
+    )
+    if data_parallel_size > 1 and resolved.any_allgather and cache_backend not in (None, "none") and not external_skip:
         raise ValueError(
             "Diffusion cache acceleration cannot be combined with DLO AllGather "
             "across data-parallel ranks because rank-local cache decisions can skip "
