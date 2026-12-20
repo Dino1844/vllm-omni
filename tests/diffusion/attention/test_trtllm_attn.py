@@ -158,19 +158,19 @@ def test_skip_factor_from_threshold_no_calibration():
 
 
 @hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
-def test_skip_timestep_gate(monkeypatch):
+def test_skip_timestep_gate():
     from vllm_omni.diffusion import forward_context as fc
 
     impl = _calibrated(100.0, 0.0, target_sparsity=0.5, disabled_until_timestep=0.6)
     ctx = fc.ForwardContext(denoise_timestep=0.9)
-    monkeypatch.setattr(fc, "_forward_context", ctx)
-    assert impl._resolve_skip_factor(4096) is None
-    ctx.denoise_timestep = 0.3
-    assert impl._resolve_skip_factor(4096) == pytest.approx(100.0)
+    with fc.override_forward_context(ctx):
+        assert impl._resolve_skip_factor(4096) is None
+        ctx.denoise_timestep = 0.3
+        assert impl._resolve_skip_factor(4096) == pytest.approx(100.0)
 
 
 @hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
-def test_denoise_progress_mixin(monkeypatch):
+def test_denoise_progress_mixin():
     import types
 
     from vllm_omni.diffusion import forward_context as fc
@@ -179,16 +179,16 @@ def test_denoise_progress_mixin(monkeypatch):
         scheduler = types.SimpleNamespace(config=types.SimpleNamespace(num_train_timesteps=1000))
 
     ctx = fc.ForwardContext()
-    monkeypatch.setattr(fc, "_forward_context", ctx)
-    _Pipe().record_denoise_step(3, 250)
-    assert ctx.denoise_step_idx == 3
-    assert ctx.denoise_timestep == pytest.approx(0.25)
+    with fc.override_forward_context(ctx):
+        _Pipe().record_denoise_step(3, 250)
+        assert ctx.denoise_step_idx == 3
+        assert ctx.denoise_timestep == pytest.approx(0.25)
 
-    _Pipe().record_denoise_step(4)
-    assert ctx.denoise_step_idx == 4 and ctx.denoise_timestep == pytest.approx(0.25)
+        _Pipe().record_denoise_step(4)
+        assert ctx.denoise_step_idx == 4 and ctx.denoise_timestep == pytest.approx(0.25)
 
-    _Pipe().record_denoise_step(5, normalized_timestep=0.7)
-    assert ctx.denoise_step_idx == 5 and ctx.denoise_timestep == pytest.approx(0.7)
+        _Pipe().record_denoise_step(5, normalized_timestep=0.7)
+        assert ctx.denoise_step_idx == 5 and ctx.denoise_timestep == pytest.approx(0.7)
 
 
 @hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
@@ -228,7 +228,9 @@ def test_ring_sp_with_skip_softmax_rejected():
 
     from vllm_omni.diffusion.attention.layer import Attention
 
-    fake = types.SimpleNamespace(attention=_impl(target_sparsity=0.5), ring_runner=None)
+    fake = types.SimpleNamespace(
+        attention=_impl(target_sparsity=0.5), attn_backend=tg.TrtllmAttentionBackend, ring_runner=None
+    )
     with pytest.raises(NotImplementedError, match="ring sequence parallelism"):
         Attention._run_ring_attention(fake, None, None, None, None)
 
@@ -313,7 +315,8 @@ def test_forward_packed_serves_trtllm_with_the_row_layout(monkeypatch):
 
     layer = Attention.__new__(Attention)
     object.__setattr__(layer, "attn_backend", tg.TrtllmAttentionBackend)
-    object.__setattr__(layer, "forward", _impl().forward_cuda)
+    object.__setattr__(layer, "attention", _impl())
+    object.__setattr__(layer, "forward", layer.attention.forward_cuda)
     object.__setattr__(layer, "_kv_cache_dtype", None)
     object.__setattr__(layer, "_disable_kv_quant", False)
     object.__setattr__(layer, "_kv_cache_skip_steps", None)
@@ -685,8 +688,8 @@ def test_skip_end_to_end_config_path(monkeypatch):
     expected = 7.93 * math.exp(8.61 * 0.65)
 
     ctx = fc.ForwardContext(denoise_timestep=0.3)
-    monkeypatch.setattr(fc, "_forward_context", ctx)
-    assert impl._resolve_skip_factor(4096) == pytest.approx(expected)
+    with fc.override_forward_context(ctx):
+        assert impl._resolve_skip_factor(4096) == pytest.approx(expected)
 
 
 @hardware_test(res={"cuda": "B200"}, num_cards=1)

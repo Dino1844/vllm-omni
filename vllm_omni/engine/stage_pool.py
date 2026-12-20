@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
@@ -76,6 +77,7 @@ from vllm_omni.watermarking import WATERMARKER_REGISTRY, Watermarker
 from vllm_omni.watermarking.utils import watermark_outputs
 
 if TYPE_CHECKING:
+    from vllm_omni.engine.diffusion_cohort import DiffusionCohort
     from vllm_omni.engine.orchestrator import OrchestratorRequestState
 
 logger = init_logger(__name__)
@@ -288,13 +290,23 @@ class StagePool:
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
         first_frame_codec_stage_id: int | None = None,
+        cohorts: Sequence[DiffusionCohort] = (),
     ) -> None:
         self.stage_id = stage_id
         self.first_frame_codec_stage_id = first_frame_codec_stage_id
+        self._cohorts = tuple(cohorts)
+        self._member_groups = {member: group for group in cohorts for member in group.replica_ids}
+        self._cohort_shutdowns: dict[DiffusionCohort, asyncio.Task[None]] = {}
+        self._cohort_failure: str | None = None
         # A slot is empty after a startup failure or dynamic removal. Keep its
         # index reserved so routing and metrics use the original replica IDs.
         # Distributed heads can also start with no slots and add clients later.
         self.clients: list[StagePoolClient | None] = list(clients) if isinstance(clients, Sequence) else [clients]
+        if cohorts and (
+            set(self._member_groups) != set(self.live_replica_ids())
+            or sum(len(g.replica_ids) for g in cohorts) != len(self._member_groups)
+        ):
+            raise ValueError("Each coupled replica must belong to exactly one local cohort")
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
@@ -1264,6 +1276,9 @@ class StagePool:
             live = [r for r in self.live_replica_ids() if self.is_replica_available(r)]
             if not live:
                 raise StageUnavailableError(f"stage {self.stage_id} has no live replicas")
+            if self.is_coupled_cohort and len(live) > 1:
+                load = self._replica_load()
+                live = [r for r in live if not load[r]] or live
             chosen = self._select_talker_replica(live)
             if chosen is None:
                 if len(live) == 1:
@@ -1728,6 +1743,7 @@ class StagePool:
         expected_replica_id: int | None = None,
     ) -> int:
         """Submit a stage-entry request into this pool."""
+        self._check_cohort_admission()
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
         params = params_override if params_override is not None else req_state.sampling_params_list[self.stage_id]
         # Direct engine callers may provide plain vLLM SamplingParams.
@@ -1778,6 +1794,7 @@ class StagePool:
                     session_id=session_id,
                 )
 
+            self._check_cohort_admission()
             if session_id is not None:
                 # One ledger: whatever replica this request runs on becomes the
                 # session's holder (an explicit pin included).
@@ -1891,6 +1908,7 @@ class StagePool:
         submit_kwargs: DiffusionSubmitKwargs | None = None,
     ) -> int:
         """Submit a streaming update to an already admitted request."""
+        self._check_cohort_admission()
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
         submit_kwargs = submit_kwargs or DiffusionSubmitKwargs()
         params = req_state.sampling_params_list[self.stage_id]
@@ -1907,6 +1925,7 @@ class StagePool:
             else:
                 replica_id = bound_replica_id
 
+        self._check_cohort_admission()
         client = self.clients[replica_id]
         if client is None:
             raise StageUnavailableError(f"stage {self.stage_id} replica {replica_id} is not attached")
@@ -2237,7 +2256,9 @@ class StagePool:
 
     # ---- Stage-local control plane ----
 
-    async def abort_requests(self, request_ids: list[str]) -> list[tuple[str, Any]]:
+    async def abort_requests(
+        self, request_ids: list[str], *, ignore_dead_replicas: bool = False
+    ) -> list[tuple[str, Any]]:
         """Abort the given requests in this stage pool.
 
         Request-bound abort routing stays inside the pool because route affinity
@@ -2292,7 +2313,14 @@ class StagePool:
             watermark_abort_ids.extend(engine_abort_ids)
             client = self.clients[replica_id]
             if client is not None:
-                await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
+                try:
+                    await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
+                except EngineDeadError:
+                    if not ignore_dead_replicas:
+                        raise
+                    logger.warning(
+                        "[StagePool] Skipping abort RPC for dead stage-%s replica %s", self.stage_id, replica_id
+                    )
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
             if not is_diffusion and self._output_processor is not None:
@@ -2380,6 +2408,75 @@ class StagePool:
             if ready != [True]:
                 return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
         return None
+
+    @staticmethod
+    def validate_cohort_control(method: str, pools: Sequence[StagePool], stage_ids: list[int] | None = None) -> None:
+        """Reject a mixed control operation before dispatching to any target."""
+        if any(
+            getattr(pool, "is_coupled_cohort", False) is True
+            and (stage_ids is None or getattr(pool, "stage_id", index) in stage_ids)
+            for index, pool in enumerate(pools)
+        ):
+            from vllm_omni.diffusion.stage_control import ensure_cohort_control_supported
+
+            ensure_cohort_control_supported(method)
+
+    def _check_cohort_admission(self) -> None:
+        if self._cohort_failure is not None:
+            raise StageUnavailableError(f"Diffusion stage {self.stage_id} is unavailable: {self._cohort_failure}")
+
+    @property
+    def is_coupled_cohort(self) -> bool:
+        return bool(self._cohorts)
+
+    @property
+    def cohort_failed(self) -> bool:
+        return self._cohort_failure is not None
+
+    def is_retired_member(self, replica_id: int) -> bool:
+        return replica_id in self._member_groups and self.clients[replica_id] is None
+
+    def failure_members(self, replica_id: int) -> list[int]:
+        """Resolve the blast radius before invalidating any member bindings."""
+        group = self._member_groups.get(replica_id)
+        if group is None:
+            return [replica_id]
+        if group in self._cohort_shutdowns:
+            return []
+        return list(group.replica_ids)
+
+    def retire_cohort(self, replica_id: int, reason: str) -> tuple[list[int], list[str]]:
+        """Detach a whole communication group before yielding to other submissions."""
+        members = self.failure_members(replica_id)
+        if not members:
+            return [], []
+        group = self._member_groups[replica_id]
+        affected = []
+        for member in members:
+            affected.extend(self.release_replica_bindings(member))
+            self.clients[member] = None
+            self._unavailable_replicas.discard(member)
+            addr = self._replica_id_to_addr.pop(member, None)
+            if addr is not None:
+                self._addr_to_replica_id.pop(addr, None)
+        if not self.live_num_replicas:
+            self._cohort_failure = reason
+        self._cohort_shutdowns[group] = asyncio.create_task(group.shutdown_async())
+        self._notify_membership_changed()
+        return members, affected
+
+    def shutdown_cohorts_sync(self) -> None:
+        for group in self._cohorts:
+            group.shutdown()
+
+    def shutdown_cohort(self, reason: str | None = None) -> asyncio.Future[None] | asyncio.Future[list[None]]:
+        """Join earlier fault cleanups and shut down all remaining cohorts."""
+        for member in self.live_replica_ids():
+            self.retire_cohort(member, reason or "stage shutting down")
+        tasks = list(self._cohort_shutdowns.values())
+        if len(tasks) == 1:
+            return tasks[0]
+        return asyncio.gather(*tasks)
 
     async def collective_rpc(
         self,

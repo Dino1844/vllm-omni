@@ -8,13 +8,14 @@ import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
 
 import huggingface_hub
 import vllm.envs as envs
 from omegaconf import OmegaConf
 from vllm.config.profiler import validate_profile_iteration_bounds
-from vllm.exceptions import RetryableRequestError
+from vllm.exceptions import GracefulHTTPError, RetryableRequestError
 from vllm.logger import init_logger
 from vllm.transformers_utils.repo_utils import file_or_path_exists
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
@@ -582,6 +583,8 @@ class OmniBase(PDDisaggregationMixin):
         """Raise the exception for a non-fatal, request-scoped error message."""
         if msg.mm_cache_miss_hashes and msg.status_code == 503 and msg.error_type == "ServiceUnavailableError":
             raise RetryableRequestError(msg.error)
+        if msg.status_code == HTTPStatus.SERVICE_UNAVAILABLE and msg.error_type == "StageUnavailableError":
+            raise GracefulHTTPError(msg.error, HTTPStatus.SERVICE_UNAVAILABLE)
         raise_client_error_or(
             msg.error,
             status_code=msg.status_code,

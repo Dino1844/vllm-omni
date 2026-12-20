@@ -34,7 +34,7 @@ from vllm.entrypoints.generate.base.serving import GenerateBaseServing as OpenAI
 from vllm.entrypoints.launchers.launcher import terminate_if_errored
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import VLLMClientError, VLLMValidationError
+from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media import AudioMediaIO, MediaConnector
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -3058,7 +3058,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         except asyncio.CancelledError:
             return self._diffusion_error_response("Client disconnected")
-        except (EngineGenerateError, EngineDeadError):
+        except (EngineGenerateError, EngineDeadError, GracefulHTTPError):
             raise  # Propagate to the global Omni exception handler
         except (ValueError, VLLMClientError) as e:
             return self._diffusion_error_response(str(e), status_code=400)
@@ -3323,7 +3323,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 total_ms,
             )
             return self.create_error_response("Client disconnected")
-        except (EngineGenerateError, EngineDeadError):
+        except (EngineGenerateError, EngineDeadError, GracefulHTTPError):
             total_ms = (time.perf_counter() - request_start_s) * 1000.0
             logger.error(
                 "[SpeechE2E] request_id=%s stream=%s status=engine_error total_ms=%.2f",

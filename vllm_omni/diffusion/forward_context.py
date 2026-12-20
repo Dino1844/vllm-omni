@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -75,6 +77,7 @@ class ForwardContext:
     in_diffusion_kv_memory_profile: bool = False
     split_text_embed_in_sp: bool = False
     denoise_step_idx: int | None = None
+    denoise_scope: ExitStack | None = field(default=None, init=False, repr=False, compare=False)
     denoise_timestep: float | None = None
     # The step's scheduler sigma in [0, 1], published only while sigma windows are bound.
     denoise_sigma: float | None = None
@@ -164,19 +167,18 @@ class ForwardContext:
         pass
 
 
-_forward_context: ForwardContext | None = None
+_forward_context_var: ContextVar[ForwardContext | None] = ContextVar("diffusion_forward_context", default=None)
 
 
 def get_forward_context() -> ForwardContext:
     """Get the current forward context."""
-    assert _forward_context is not None, (
-        "Forward context is not set. Please use `set_forward_context` to set the forward context."
-    )
-    return _forward_context
+    ctx = _forward_context_var.get()
+    assert ctx is not None, "Forward context is not set. Please use `set_forward_context` to set the forward context."
+    return ctx
 
 
 def is_forward_context_available() -> bool:
-    return _forward_context is not None
+    return _forward_context_var.get() is not None
 
 
 def get_sp_shard_original_seq_len(shard_group: str) -> int | None:
@@ -265,13 +267,11 @@ def override_forward_context(forward_context: ForwardContext | None):
     This is used to override the forward context for a specific
     forward pass.
     """
-    global _forward_context
-    prev_context = _forward_context
-    _forward_context = forward_context
+    token = _forward_context_var.set(forward_context)
     try:
         yield
     finally:
-        _forward_context = prev_context
+        _forward_context_var.reset(token)
 
 
 @contextmanager
@@ -326,19 +326,20 @@ def override_paged_kv_adapter(adapter: Any | None):
     only replaces one opaque field while its prepared native metadata is live.
     """
 
-    if _forward_context is None:
+    ctx = _forward_context_var.get()
+    if ctx is None:
         # Unit-level adapter users can prepare/activate metadata without an
         # Omni model forward context.  In that case there is nothing to
         # override and the adapter's explicit ``forward`` API remains usable.
         yield
         return
 
-    previous = _forward_context.paged_kv_adapter
-    _forward_context.paged_kv_adapter = adapter
+    previous = ctx.paged_kv_adapter
+    ctx.paged_kv_adapter = adapter
     try:
         yield
     finally:
-        _forward_context.paged_kv_adapter = previous
+        ctx.paged_kv_adapter = previous
 
 
 @contextmanager
@@ -353,9 +354,9 @@ def bind_attention_schedule(
 
     ``from_request`` marks step ranges the request sent itself; begin_scheduled_denoise checks only those.
     """
-    if _forward_context is None:
+    ctx = _forward_context_var.get()
+    if ctx is None:
         raise RuntimeError("bind_attention_schedule requires an active forward context")
-    ctx = _forward_context
     previous = (ctx.attention_schedule, ctx.attention_sigma_schedule, ctx.attention_schedule_from_request)
     previous_trace = ctx.attention_schedule_trace
     ctx.attention_schedule = None if schedule is None else tuple(schedule)
@@ -375,7 +376,7 @@ def get_attention_schedule_profile() -> str | None:
     The selection is computed once per (schedule, step, total) or (sigma windows, sigma)
     and reused by every scheduled layer in that step.
     """
-    ctx = _forward_context
+    ctx = _forward_context_var.get()
     # Check the schedules before the step, so unscheduled compiled code never guards on the step index.
     if ctx is None:
         return None
@@ -406,7 +407,7 @@ def get_attention_schedule_profile() -> str | None:
 
 def record_attention_schedule_step(*request_traces: AttentionScheduleTrace | None) -> None:
     """Append the selected profile at the current denoise position to the execution summary."""
-    ctx = _forward_context
+    ctx = _forward_context_var.get()
     if ctx is None or ctx.denoise_step_idx is None:
         return
     if ctx.attention_schedule_trace is None and all(trace is None for trace in request_traces):
@@ -420,17 +421,39 @@ def record_attention_schedule_step(*request_traces: AttentionScheduleTrace | Non
 
 
 def start_attention_schedule_sequence() -> None:
-    trace = getattr(_forward_context, "attention_schedule_trace", None)
+    trace = getattr(_forward_context_var.get(), "attention_schedule_trace", None)
     if trace is not None:
         trace.start_sequence()
 
 
+@contextmanager
+def denoise_loop(*, enabled: bool = True) -> Iterator[None]:
+    """Scope resources shared by consecutive denoiser calls, ending before decode.
+
+    Only opt in when the loop can reach its next call or exit using local
+    work. User callbacks and private encoders must stay outside that interval.
+    """
+    ctx = _forward_context_var.get()
+    if ctx is not None and ctx.denoise_scope is not None:
+        raise RuntimeError("A continuous denoising loop cannot contain another loop")
+    if ctx is None or not enabled:
+        yield
+        return
+    with ExitStack() as scope:
+        ctx.denoise_scope = scope
+        try:
+            yield
+        finally:
+            ctx.denoise_scope = None
+
+
 def set_forward_context_denoise_step_idx(step_idx: int | None) -> None:
     """Set the current diffusion denoise step on the active ForwardContext."""
-    if _forward_context is not None:
-        _forward_context.denoise_step_idx = step_idx
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.denoise_step_idx = step_idx
         if step_idx is not None:
-            paged_kv_runtime = getattr(_forward_context, "paged_kv_runtime", None)
+            paged_kv_runtime = getattr(ctx, "paged_kv_runtime", None)
             ensure_active = getattr(paged_kv_runtime, "ensure_active", None)
             if callable(ensure_active):
                 ensure_active(step_idx)
@@ -446,7 +469,7 @@ def begin_scheduled_denoise(total_steps: int) -> int | None:
     unscheduled run keeps publishing no total (RAINFUSION with end_step runs dense while the
     total is None). Call it once per sequence that restarts at step 0.
     """
-    ctx = _forward_context
+    ctx = _forward_context_var.get()
     if ctx is None or not (ctx.attention_schedule or ctx.attention_sigma_schedule):
         return None
     if ctx.attention_schedule and ctx.attention_schedule_from_request:
@@ -469,12 +492,13 @@ def clear_scheduled_denoise_step_on_exit(total_steps: int | None):
     try:
         yield
     finally:
-        if total_steps is not None and _forward_context is not None:
+        ctx = _forward_context_var.get()
+        if total_steps is not None and ctx is not None:
             set_forward_context_denoise_step_idx(None)
             set_forward_context_denoise_timestep(None)
             set_forward_context_denoise_total_steps(None)
             # Not the sigma setter: it stores nothing unless sigma windows are bound.
-            _forward_context.denoise_sigma = None
+            ctx.denoise_sigma = None
 
 
 @contextmanager
@@ -492,9 +516,9 @@ def request_denoise_progress(
     is evaluated separately under its own step, total, timestep and sigma. Restoring assigns the
     saved fields directly, so a restore never calls the paged runtime's ensure_active.
     """
-    if _forward_context is None:
+    ctx = _forward_context_var.get()
+    if ctx is None:
         raise RuntimeError("request_denoise_progress requires an active forward context")
-    ctx = _forward_context
     previous = (ctx.denoise_step_idx, ctx.denoise_timestep, ctx.denoise_sigma, ctx.total_denoise_steps)
     try:
         set_forward_context_denoise_step_idx(step_idx)
@@ -509,7 +533,8 @@ def request_denoise_progress(
 
 
 def get_paged_kv_computed_tokens() -> tuple[int, ...]:
-    runtime = _forward_context.paged_kv_runtime if _forward_context is not None else None
+    ctx = _forward_context_var.get()
+    runtime = ctx.paged_kv_runtime if ctx is not None else None
     if runtime is None:
         return ()
     return tuple(row.kv_start_pos for row in runtime.metadata.prefill_rows)
@@ -554,8 +579,9 @@ def set_forward_context_denoise_sigma(sigma: float | None) -> None:
 
     Without bound windows nothing reads the noise level, so the value is neither checked nor stored.
     """
-    if _forward_context is not None and _forward_context.attention_sigma_schedule:
-        _forward_context.denoise_sigma = None if sigma is None else checked_sigma(sigma)
+    ctx = _forward_context_var.get()
+    if ctx is not None and ctx.attention_sigma_schedule:
+        ctx.denoise_sigma = None if sigma is None else checked_sigma(sigma)
 
 
 def check_scheduler_sigmas(sigmas: torch.Tensor, *, sigma_scheduled: bool | None = None) -> None:
@@ -568,7 +594,8 @@ def check_scheduler_sigmas(sigmas: torch.Tensor, *, sigma_scheduled: bool | None
     context passes the request's own answer.
     """
     if sigma_scheduled is None:
-        sigma_scheduled = _forward_context is not None and bool(_forward_context.attention_sigma_schedule)
+        ctx = _forward_context_var.get()
+        sigma_scheduled = ctx is not None and bool(ctx.attention_sigma_schedule)
     if not sigma_scheduled:
         return
     # One host copy of the whole ladder instead of a device sync per step.
@@ -615,8 +642,9 @@ def set_forward_context_denoise_timestep(timestep: float | None) -> None:
     denoise loop can publish it directly instead of going through
     :meth:`DenoiseProgressMixin.record_denoise_step`.
     """
-    if _forward_context is not None:
-        _forward_context.denoise_timestep = None if timestep is None else float(timestep)
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.denoise_timestep = None if timestep is None else float(timestep)
 
 
 def set_forward_context_denoise_total_steps(total_steps: int | None) -> None:
@@ -625,21 +653,26 @@ def set_forward_context_denoise_total_steps(total_steps: int | None) -> None:
     Denoise loops publish it so tail-fallback gates (e.g. ``end_step`` in
     RAINFUSION_ATTN) know when the final denoise steps begin.
     """
-    if _forward_context is not None:
-        _forward_context.total_denoise_steps = total_steps
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.total_denoise_steps = total_steps
 
 
 def set_forward_context_generation_tokens(tokens: int | None) -> None:
-    if _forward_context is not None:
-        _forward_context.generation_tokens = tokens
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.generation_tokens = tokens
 
 
 def set_forward_context_attention_layout(attention_layout: int | None) -> None:
-    if _forward_context is not None:
-        _forward_context.attention_layout = attention_layout
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.attention_layout = attention_layout
 
 
 class DenoiseProgressMixin:
+    scheduler: Any
+
     def record_denoise_step(
         self,
         step_idx: int | None,
@@ -655,27 +688,28 @@ class DenoiseProgressMixin:
         for sigma windows without an explicit ``sigma``, which then read ``scheduler.sigmas[step_idx]``.
         """
         set_forward_context_denoise_step_idx(step_idx)
-        if _forward_context is None:
+        ctx = _forward_context_var.get()
+        if ctx is None:
             return
-        _forward_context.total_denoise_steps = total_steps
-        if _forward_context.attention_sigma_schedule:
+        ctx.total_denoise_steps = total_steps
+        if ctx.attention_sigma_schedule:
             # Only sigma windows read the noise level, so unscheduled runs never compute it.
             if step_idx is None:
-                _forward_context.denoise_sigma = None
+                ctx.denoise_sigma = None
             elif sigma is not None:
-                _forward_context.denoise_sigma = checked_sigma(sigma)
+                ctx.denoise_sigma = checked_sigma(sigma)
             else:
                 active = self.scheduler if scheduler is None else scheduler
-                _forward_context.denoise_sigma = denoise_sigma(step_idx, active.sigmas)
-        if _forward_context.attention_schedule_trace is not None:
+                ctx.denoise_sigma = denoise_sigma(step_idx, active.sigmas)
+        if ctx.attention_schedule_trace is not None:
             record_attention_schedule_step()
         if normalized_timestep is not None:
-            _forward_context.denoise_timestep = float(normalized_timestep)
+            ctx.denoise_timestep = float(normalized_timestep)
             return
         if timestep is None:
             return
         active = self.scheduler if scheduler is None else scheduler
-        _forward_context.denoise_timestep = float(timestep) / active.config.num_train_timesteps
+        ctx.denoise_timestep = float(timestep) / active.config.num_train_timesteps
 
 
 def set_forward_context_ref_latent(ref_latent: torch.Tensor | None) -> None:
@@ -685,11 +719,13 @@ def set_forward_context_ref_latent(ref_latent: torch.Tensor | None) -> None:
     transformer can read the reference latent from request scope instead of
     module instance state.
     """
-    if _forward_context is not None:
-        _forward_context.ref_latent = ref_latent
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.ref_latent = ref_latent
 
 
 def set_forward_context_direct_condition(direct_condition: torch.Tensor | None) -> None:
     """Set the projected direct-VLM condition on the active context."""
-    if _forward_context is not None:
-        _forward_context.direct_condition = direct_condition
+    ctx = _forward_context_var.get()
+    if ctx is not None:
+        ctx.direct_condition = direct_condition

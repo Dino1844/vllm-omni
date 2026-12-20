@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_dlo_host_registration_options
+from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_independent_dp, validate_dlo_host_registration_options
 
 from .component_utils import encoder_component_type
 from .config import (
@@ -78,6 +78,7 @@ class OffloadConfig:
     # a frozenset is an explicit compact-API selection.
     components: frozenset[str] | None = None
     dlo_transfers: dict[str, DLOTransfer] | None = None
+    independent_requests: bool = False
 
     def __post_init__(self) -> None:
         if self.components is not None:
@@ -149,11 +150,9 @@ class OffloadConfig:
 
         parallel_config = getattr(od_config, "parallel_config", None)
         use_hsdp = getattr(parallel_config, "use_hsdp", False) if parallel_config else False
-        # Derive dp_size from parallel_config — not user-configurable.
-        # The offload adapts to whatever DP/SP is already configured.
-        dp_size = 1
+        dp_size = getattr(parallel_config, "data_parallel_size", 1) or 1
+        independent_requests = uses_independent_dp(od_config) and dp_size > 1 and resolved.any_allgather
         if parallel_config is not None:
-            dp_size = getattr(parallel_config, "data_parallel_size", 1)
             # HSDP shard and replica sizes determine the effective group size.
             hsdp_shard_size = getattr(parallel_config, "hsdp_shard_size", -1) if use_hsdp else -1
             hsdp_replicate_size = getattr(parallel_config, "hsdp_replicate_size", 1) if use_hsdp else 1
@@ -222,6 +221,7 @@ class OffloadConfig:
             dlo_host_registration_limit_gib=dlo_host_registration_limit_gib,
             components=components,
             dlo_transfers=dlo_transfers,
+            independent_requests=independent_requests,
         )
 
 

@@ -41,7 +41,7 @@ class AsyncOutputFutureMixin:
     """Mixin: ``_finish_output`` / ``wait_output_ready`` / ``drop_output``.
 
     Subclasses must provide ``_futures_lock``, ``_output_futures``,
-    ``_completed_outputs``, ``_dropped_output_ids``, and ``_closed``.
+    ``_completed_outputs``, ``_dropped_output_ids``, ``_is_failed`` and ``_closed``.
     """
 
     _futures_lock: threading.RLock
@@ -49,6 +49,8 @@ class AsyncOutputFutureMixin:
     _completed_outputs: dict[str, concurrent.futures.Future]
     _dropped_output_ids: OrderedDict[str, None]
     _closed: bool
+    _is_failed: bool
+    _failure_cause: BaseException | None = None
 
     def _finish_output(
         self,
@@ -57,6 +59,8 @@ class AsyncOutputFutureMixin:
         exc: BaseException | None,
     ) -> None:
         """Hand one delivered async output to its waiter. Caller holds ``_futures_lock``."""
+        if self._closed or self._is_failed:
+            return
         pending = self._output_futures.pop(async_output_id, None)
         if pending is None:
             if async_output_id in self._dropped_output_ids:
@@ -93,10 +97,11 @@ class AsyncOutputFutureMixin:
     def wait_output_ready(self, async_output_id: str) -> concurrent.futures.Future:
         """Return a Future that resolves when the async output is ready."""
         with self._futures_lock:
-            if self._closed:
-                closed: concurrent.futures.Future = concurrent.futures.Future()
-                closed.set_exception(RuntimeError("Executor shut down"))
-                return closed
+            if self._closed or self._is_failed:
+                failed: concurrent.futures.Future = concurrent.futures.Future()
+                error = self._failure_cause or RuntimeError("Executor shut down" if self._closed else "Executor failed")
+                failed.set_exception(error)
+                return failed
             cached = self._completed_outputs.pop(async_output_id, None)
             if cached is not None:
                 return cached
@@ -122,7 +127,7 @@ class AsyncOutputFutureMixin:
         executor closes). An abort must not replace another consumer's Future.
         """
         with self._futures_lock:
-            if self._closed:
+            if self._closed or self._is_failed:
                 return
             if self._completed_outputs.pop(async_output_id, None) is not None:
                 self._remember_dropped(async_output_id)

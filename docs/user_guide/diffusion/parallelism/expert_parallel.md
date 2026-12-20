@@ -1,10 +1,10 @@
 # Expert Parallelism Guide
 
-
 ## Table of Content
 
 - [Overview](#overview)
 - [Quick Start](#quick-start)
+- [Independent HunyuanImage requests](#independent-hunyuanimage-requests)
 - [Configuration Parameters](#configuration-parameters)
 - [Best Practices](#best-practices)
 - [Summary](#summary)
@@ -20,7 +20,7 @@ During the forward pass, a gating mechanism routes tokens to their designated ex
 See supported models list in [Supported Models](../../diffusion_features.md#supported-models).
 
 !!! note "EP Size Constraint"
-    The effective EP size equals `tp × sp × cfg × dp`. At least one of TP/SP/CFG/DP must be set when EP is enabled.
+    The EP group size is `tp × sp × cfg × dp`. To shard experts across GPUs, at least one of these parallel sizes must exceed 1.
 
 ---
 
@@ -53,15 +53,59 @@ outputs = omni.generate(
 
 ---
 
+## Independent HunyuanImage requests
+
+Use this deployment for the HunyuanImage 3.0 Instruct DiT on four GPUs.
+For reproducibility checks on NVIDIA GPUs, set `VLLM_BATCH_INVARIANT=1`
+before starting **both** the reference and the cross-engine runs. It also
+disables cuDNN autotuning in the HunyuanImage3 DiT projection blocks.
+Leave `vae_cudnn_benchmark` at its default of `false`. This setting can
+affect performance and generated pixels. A fixed seed alone does not
+ensure pixel equality across different routing batches or convolution
+algorithms.
+
+Each engine owns one request and a shard of the experts. In `cross_engine`
+mode, set `data_parallel_size` to the number of engines (at least 2) and
+keep TP, SP and CFG at 1. The four engines below form one EP group of size 4.
+
+```yaml
+pipeline: hunyuan_image3_dit
+async_chunk: false
+stages:
+  - stage_id: 0
+    devices: "0,1,2,3"
+    max_num_seqs: 1
+    enforce_eager: true
+    step_execution: false
+    parallel_config:
+      diffusion_dp_mode: cross_engine
+      data_parallel_size: 4
+      enable_expert_parallel: true
+```
+
+Use unquantized weights, no LoRA adapters and an even, static expert
+partition with the `allgather_reducescatter` backend. Each engine enters
+the shared decoder once per forward. vLLM routes tokens at each MoE
+layer. An idle rank contributes zero tokens, runs its local experts on
+peer tokens and returns the results through native combine.
+
+Both modes use the same vLLM collectives and HunyuanImage convolution
+settings. A request stays on its assigned engine until it finishes.
+The next request may run on a different GPU depending on which engine
+is free. Floating-point reduction order and cuDNN algorithm selection
+can vary across GPUs and runs, so the same seed can yield different images.
+See [shared restrictions](overview.md#independent-requests-on-one-host).
+
 ## Configuration Parameters
 
 In `DiffusionParallelConfig`:
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `enable_expert_parallel` | bool | False | Enable Expert Parallelism for MoE models |
+| Parameter                | Type | Default | Description                              |
+| ------------------------ | ---- | ------- | ---------------------------------------- |
+| `enable_expert_parallel` | bool | False   | Enable Expert Parallelism for MoE models |
 
-EP size is derived automatically as `tp × sp × cfg × dp` — configure at least one of those to set the EP degree.
+The EP group size is derived automatically from `tensor_parallel_size`,
+`sequence_parallel_size`, `cfg_parallel_size` and `data_parallel_size`.
 
 ---
 
@@ -84,4 +128,4 @@ EP size is derived automatically as `tp × sp × cfg × dp` — configure at lea
 ## Summary
 
 1. ✅ **Enable EP** - Set `enable_expert_parallel=True` in `DiffusionParallelConfig` for MoE models
-2. ✅ **Set parallelism degree** - At least one of `tensor_parallel_size` / `ulysses_degree` / `cfg_parallel_size` must be > 1 to define the EP size
+2. ✅ **Set the EP group size** - In wave mode, increase at least one of TP, SP, CFG or DP above 1. In `cross_engine` mode, set only `data_parallel_size` above 1 and keep TP, SP and CFG at 1.

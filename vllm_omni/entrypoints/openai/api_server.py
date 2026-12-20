@@ -80,7 +80,7 @@ from vllm.entrypoints.speech_to_text.transcription.serving import (
 from vllm.entrypoints.speech_to_text.translation.serving import (
     OpenAIServingTranslation,
 )
-from vllm.exceptions import VLLMClientError
+from vllm.exceptions import GracefulHTTPError, VLLMClientError
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
@@ -1613,6 +1613,8 @@ async def create_chat_completion(request: OmniChatCompletionRequest, raw_request
         generator = await handler.create_chat_completion(request, raw_request)
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
+    except GracefulHTTPError:
+        raise
     except Exception as e:
         logger.exception("Chat completion failed: %s", e)
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
@@ -1759,6 +1761,8 @@ async def create_speech(request: OpenAICreateSpeechRequest, raw_request: Request
         return result
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
+    except (HTTPException, GracefulHTTPError):
+        raise
     except Exception as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
 
@@ -2678,7 +2682,7 @@ async def generate_images(
 
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as e:
         logger.info("Client error during image generation: %s", e)
@@ -3044,7 +3048,7 @@ async def edit_images(
 
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as e:
         logger.info("Client error during image edit: %s", e)
@@ -3131,7 +3135,7 @@ async def segment_image(
         )
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
@@ -3203,7 +3207,7 @@ async def segment_video(
         return Response(content=body, media_type="application/json")
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
@@ -3307,7 +3311,7 @@ async def estimate_video_depth(
         return Response(content=body, media_type="application/json")
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
@@ -3405,7 +3409,7 @@ async def estimate_video_bodies(
         return Response(content=body, media_type="application/json")
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message) from e
@@ -3560,7 +3564,7 @@ async def create_video_sync(
         )
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
-    except HTTPException:
+    except (HTTPException, GracefulHTTPError):
         raise
     except OmniClientError as exc:
         logger.info("Client error during sync video generation: %s", exc)

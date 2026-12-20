@@ -3257,6 +3257,7 @@ async def test_resumable_segment_boundary_builds_stage_metrics(mocker: MockerFix
 
     pool = RecordingPool()
     orchestrator = object.__new__(Orchestrator)
+    orchestrator._failing_coupled_requests = set()
     req_state = OrchestratorRequestState(
         request_id="req-stream",
         sampling_params_list=[_sampling_params()],
@@ -3453,6 +3454,7 @@ async def test_disabled_stage_metrics_preserve_completion_routing() -> None:
 
     pool = RecordingPool()
     orchestrator = object.__new__(Orchestrator)
+    orchestrator._failing_coupled_requests = set()
     orchestrator.collect_stage_metrics = False
     req_state = OrchestratorRequestState(
         request_id="req-no-metrics",
@@ -4530,7 +4532,8 @@ async def test_abort_retry_does_not_repeat_successful_stage_abort():
             self.fail_once = fail_once
             self.physical_abort_calls = 0
 
-        async def abort_requests(self, request_ids: list[str]) -> None:
+        async def abort_requests(self, request_ids: list[str], *, ignore_dead_replicas: bool = False) -> None:
+            assert not ignore_dead_replicas
             active = self.bound.intersection(request_ids)
             if not active:
                 return
