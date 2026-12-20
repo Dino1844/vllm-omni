@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """Unit tests for StepCacheBackend and StepCacheState."""
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -75,31 +74,6 @@ class TestStepCacheState:
 
 
 class TestStepCacheBackend:
-    def test_wan_rejects_pipeline_parallelism_before_installing_cache(self):
-        class Wan22Pipeline:
-            is_dmd = False
-            od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
-
-        pipeline = Wan22Pipeline()
-        with pytest.raises(ValueError, match="pipeline_parallel_size"):
-            StepCacheBackend(DiffusionCacheConfig()).enable(pipeline)
-        assert not is_stepcache_active(pipeline)
-
-    def test_wan_refresh_leaves_history_local_to_each_request(self, monkeypatch):
-        class Wan22Pipeline:
-            is_dmd = False
-            od_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))
-
-        pipeline = Wan22Pipeline()
-        backend = StepCacheBackend(DiffusionCacheConfig())
-        warn = Mock()
-        monkeypatch.setattr("vllm_omni.diffusion.cache.stepcache.backend.logger.warning", warn)
-        backend.enable(pipeline)
-        backend.refresh(pipeline, num_inference_steps=8)
-        assert is_stepcache_active(pipeline)
-        assert not hasattr(pipeline, STEP_CACHE_STATE_ATTR)
-        warn.assert_not_called()
-
     def test_enable_dreamzero_pipeline(self):
         mock_pipeline = Mock()
         mock_pipeline.__class__.__name__ = "DreamZeroPipeline"

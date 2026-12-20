@@ -20,8 +20,6 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.config.stage_config import DiffusionStageRole, resolve_diffusion_stage_role
-from vllm_omni.diffusion.cache.stepcache.backend import get_stepcache_config
-from vllm_omni.diffusion.cache.stepcache.state import StepCacheState
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
@@ -33,7 +31,6 @@ from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
     check_scheduler_sigmas,
     clear_scheduled_denoise_step_on_exit,
-    denoise_loop,
     get_forward_context,
     is_forward_context_available,
 )
@@ -457,7 +454,6 @@ class Wan22Pipeline(
     # Both CFG branches share latents, timestep and the active expert; UMT5
     # prompts are zero-padded back to max_sequence_length.
     supports_cfg_batching = True
-    independent_dp_backends: ClassVar = frozenset({"dlo"})
     supports_request_batch = True
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -736,16 +732,8 @@ class Wan22Pipeline(
         # Checks a bound attention schedule against the actual sequence (3 steps for DMD) and returns its
         # length; None without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
-        config = get_stepcache_config(self)
-        cache = StepCacheState(config) if config is not None and config.enabled else None
-        history: list[tuple[torch.Tensor, ...]] = []
-        previous_model = None
         sigma_scheduled = is_forward_context_available() and bool(get_forward_context().attention_sigma_schedule)
-        with (
-            self.progress_bar(total=len(timesteps)) as pbar,
-            clear_scheduled_denoise_step_on_exit(total_steps),
-            denoise_loop(enabled=cache is None),
-        ):
+        with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
             for step_idx, t in enumerate(timesteps):
                 self._current_timestep = t
                 self.record_denoise_step(
@@ -826,23 +814,13 @@ class Wan22Pipeline(
                 else:
                     negative_kwargs = None
 
-                if cache is not None and current_model is not previous_model:
-                    cache.reset()
-                    history.clear()
-                    previous_model = current_model
-                if cache is not None and not cache.should_run_step(history):
-                    noise_pred = history[-1][0]
-                else:
-                    noise_pred = self.predict_noise_maybe_with_cfg(
-                        do_true_cfg=do_true_cfg,
-                        true_cfg_scale=current_guidance_scale,
-                        positive_kwargs=positive_kwargs,
-                        negative_kwargs=negative_kwargs,
-                        cfg_normalize=False,
-                    )
-                    if cache is not None:
-                        history.append((noise_pred,))
-                        cache.trim_history(history)
+                noise_pred = self.predict_noise_maybe_with_cfg(
+                    do_true_cfg=do_true_cfg,
+                    true_cfg_scale=current_guidance_scale,
+                    positive_kwargs=positive_kwargs,
+                    negative_kwargs=negative_kwargs,
+                    cfg_normalize=False,
+                )
 
                 if self.is_dmd:
                     pred_clean = self.scheduler.predict_clean(noise_pred, latents, t).to(noise_pred.dtype)

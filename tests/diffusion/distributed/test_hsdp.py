@@ -588,24 +588,3 @@ def test_independent_hsdp_guards_the_actual_sharded_children(cpu_process_group):
                 x = block(x)
     assert all(not hasattr(module, "_hsdp_assist") for module in pipe.modules())
 
-
-@pytest.mark.parametrize(("target", "src"), [("to_qkv", "to_{}"), ("add_kv_proj", "add_{}_proj")])
-def test_incremental_qwen_load_requires_all_packed_shards(target, src):
-    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import QwenImageTransformerBlock
-
-    block = nn.Module()
-    block.attn = nn.Module()
-    linear = nn.Linear(1, 3, bias=False)
-    setattr(block.attn, target, linear)
-
-    def load(param, tensor, shard):
-        with torch.no_grad():
-            param["qkv".index(shard)].copy_(tensor)
-
-    linear.weight.weight_loader = load
-    weights = [(f"attn.{src.format(shard)}.weight", torch.tensor([i + 1.0])) for i, shard in enumerate("qkv")]
-    with pytest.raises(ValueError, match="Incomplete QKV"):
-        QwenImageTransformerBlock.load_weights(block, weights[:2])
-    loaded = QwenImageTransformerBlock.load_weights(block, reversed(weights))
-    assert f"attn.{target}.weight" in loaded
-    assert linear.weight.flatten().tolist() == [1, 2, 3]

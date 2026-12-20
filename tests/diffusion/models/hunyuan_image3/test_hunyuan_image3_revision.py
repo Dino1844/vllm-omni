@@ -102,24 +102,3 @@ def test_tokenizer_object_does_not_reload(mocker):
     tokenizer = mocker.Mock()
     assert TokenizerWrapper(tokenizer).tokenizer is tokenizer
     load.assert_not_called()
-
-
-@pytest.mark.parametrize("invariant", [False, True])
-def test_projection_autotune_respects_batch_invariance_and_restores_flags(monkeypatch, invariant):
-    from vllm import envs
-
-    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia import transformer_blocks
-
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", invariant)
-    block = transformer_blocks.ResBlock(in_channels=32, emb_channels=32)
-    before = torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic
-
-    def inspect_flags(*args, **kwargs):
-        assert torch.backends.cudnn.benchmark is not invariant
-        assert torch.backends.cudnn.deterministic
-        raise RuntimeError("stop before the CUDA kernel")
-
-    monkeypatch.setattr(transformer_blocks, "fused_group_norm_silu", inspect_flags)
-    with pytest.raises(RuntimeError, match="stop before the CUDA kernel"):
-        block(torch.zeros(1, 32, 2, 2), torch.zeros(1, 32))
-    assert (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic) == before

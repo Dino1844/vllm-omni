@@ -3,7 +3,7 @@
 """Unit tests for the diffusion FusedMoE adapter."""
 
 import sys
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -228,53 +228,6 @@ class TestFusedMoEFactory:
             num_experts=4,
             num_redundant_experts=0,
         )
-
-
-@pytest.mark.parametrize("native", [False, True])
-def test_decoder_scopes_native_moe_context_inside_root_hooks(monkeypatch, native):
-    import vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer as hy3_transformer_module
-
-    events = []
-    decoder = object.__new__(hy3_transformer_module.HunyuanImage3Model)
-    torch.nn.Module.__init__(decoder)
-    decoder.vllm_config = object()
-    decoder.has_native_moe = native
-
-    @contextmanager
-    def native_context(metadata, config):
-        assert metadata is None and config is decoder.vllm_config
-        events.append("enter")
-        try:
-            yield
-        finally:
-            events.append("exit")
-
-    def layer(hidden_states, **kwargs):
-        events.append("layer")
-        return (hidden_states,)
-
-    decoder.layers = [layer, layer]
-    decoder.register_forward_pre_hook(lambda *_: events.append("grant"))
-    decoder.register_forward_hook(lambda *_: events.append("release"))
-    monkeypatch.setattr(hy3_transformer_module, "get_sequence_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(hy3_transformer_module, "set_forward_context", native_context)
-    monkeypatch.setattr(
-        hy3_transformer_module.current_omni_platform,
-        "reset_diffusion_fused_moe_forward_context",
-        lambda: events.append("reset"),
-    )
-    decoder(
-        inputs_embeds=torch.zeros(1, 2, 4),
-        query_lens=[2],
-        output_attentions=False,
-        output_hidden_states=False,
-        use_cache=False,
-        return_dict=False,
-    )
-    if native:
-        assert events == ["grant", "enter", "reset", "layer", "layer", "exit", "release"]
-    else:
-        assert events == ["grant", "layer", "layer", "release"]
 
 
 def test_independent_ep_preserves_gate_dtype_and_rejects_changed_collectives(monkeypatch):

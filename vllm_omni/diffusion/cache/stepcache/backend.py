@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """
 StepCache backend implementation.
@@ -76,21 +76,7 @@ def enable_dreamzero_stepcache(pipeline: Any, config: DiffusionCacheConfig) -> N
 
 enable_dreamzero_step_cache_dit = enable_dreamzero_stepcache
 
-
-def enable_wan_stepcache(pipeline: Any, config: DiffusionCacheConfig) -> None:
-    """Keep only the immutable configuration on Wan. State belongs to one denoise call."""
-    settings = StepCacheConfig.from_diffusion_cache_config(config)
-    if settings.min_history_steps < 2 or settings.max_history < settings.min_history_steps:
-        raise ValueError("Wan step_cache requires max_history >= min_history_steps >= 2")
-    if settings.enabled and pipeline.od_config.parallel_config.pipeline_parallel_size > 1:
-        raise ValueError("Wan step_cache requires pipeline_parallel_size=1 because only the last stage has predictions")
-    if pipeline.is_dmd:
-        raise ValueError("Wan step_cache does not support distilled DMD schedules")
-    setattr(pipeline, STEP_CACHE_CONFIG_ATTR, settings)
-
-
 CUSTOM_STEPCACHE_ENABLERS = {
-    "Wan22Pipeline": enable_wan_stepcache,
     "DreamZeroPipeline": enable_dreamzero_stepcache,
 }
 
@@ -99,10 +85,10 @@ CUSTOM_STEP_CACHE_DIT_ENABLERS = CUSTOM_STEPCACHE_ENABLERS
 
 class StepCacheBackend(CacheBackend):
     """
-    Velocity cosine step-skipping cache backend for DreamZero and Wan.
+    Velocity cosine step-skipping cache backend for DreamZero.
 
-    DreamZero owns a resettable state. Wan allocates it per denoise call.
-    The denoise loop calls :meth:`StepCacheState.should_run_step` to
+    Attaches :class:`StepCacheConfig` and :class:`StepCacheState` to supported
+    pipelines. The denoise loop calls :meth:`StepCacheState.should_run_step` to
     decide whether to run ``predict_noise``.
 
     Example:
@@ -136,7 +122,7 @@ class StepCacheBackend(CacheBackend):
                     "stepcache state refreshed (num_inference_steps=%d)",
                     num_inference_steps,
                 )
-        elif verbose and is_stepcache_active(pipeline) and pipeline.__class__.__name__ != "Wan22Pipeline":
+        elif verbose and is_stepcache_active(pipeline):
             logger.warning("stepcache config active but state not found on pipeline")
 
 

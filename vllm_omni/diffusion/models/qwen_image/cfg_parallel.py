@@ -15,7 +15,6 @@ import torch
 
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
-from vllm_omni.diffusion.forward_context import denoise_loop
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 
 logger = logging.getLogger(__name__)
@@ -70,7 +69,7 @@ class QwenImageCFGParallelMixin(CFGParallelMixin, ProgressBarMixin):
         self.scheduler.set_begin_index(0)
         additional_transformer_kwargs = additional_transformer_kwargs or {}
 
-        with self.progress_bar(total=len(timesteps)) as pbar, denoise_loop():
+        with self.progress_bar(total=len(timesteps)) as pbar:
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue

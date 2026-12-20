@@ -267,7 +267,6 @@ class QwenImagePipeline(
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
 
-    independent_dp_backends: ClassVar = frozenset({"dlo", "hsdp"})
     supports_step_execution: ClassVar[bool] = True
     # Opt-in: this pipeline packs mixed-resolution requests into one denoise
     # step via ragged latents, so the scheduler may relax height/width out of
