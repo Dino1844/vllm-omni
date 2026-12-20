@@ -4,7 +4,10 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import pytest
 import torch.nn as nn
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_bind_dp_forward_uses_pipeline_capability_for_step_cache(mocker):
