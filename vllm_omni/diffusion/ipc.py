@@ -19,7 +19,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import AsyncDiffusionOutput, DiffusionOutput
 from vllm_omni.diffusion.media import (
     DiffusionMediaOutput,
     FloatVideoConsumer,
@@ -213,13 +213,19 @@ def _unlink_shm_handle(handle: dict[str, Any]) -> None:
             pass
 
 
-def _unlink_shm_handles(handles: list[dict[str, Any]]) -> None:
-    for handle in handles:
-        try:
-            _unlink_shm_handle(handle)
-        except Exception:
-            # Cleanup is best-effort; never mask the original packing failure.
-            pass
+def _unlink_shm_handles(value: object) -> None:
+    if isinstance(value, dict):
+        if value.get("__tensor_shm__") is True or value.get("__ndarray_shm__") is True:
+            try:
+                _unlink_shm_handle(value)
+            except (OSError, ValueError, TypeError):
+                logger.debug("Failed to release a diffusion SHM handle", exc_info=True)
+        else:
+            for child in value.values():
+                _unlink_shm_handles(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _unlink_shm_handles(child)
 
 
 def _allocate_d2h_buffer(tensor: torch.Tensor) -> torch.Tensor:
@@ -655,39 +661,28 @@ def _pack_output_shm(
     return output
 
 
-def _unpack_diffusion_fields(output: DiffusionOutput) -> DiffusionOutput:
-    output.output = _unpack_if_shm_handle(output.output)
-    if isinstance(output.media, dict):
-        output.media = _unpack_diffusion_media(output.media)
-    output.trajectory_latents = _unpack_if_shm_handle(output.trajectory_latents)
-    output.trajectory_timesteps = _unpack_if_shm_handle(output.trajectory_timesteps)
-    output.trajectory_log_probs = _unpack_if_shm_handle(output.trajectory_log_probs)
-    return output
-
-
 def unpack_diffusion_output_shm(output: object) -> object:
     """Reconstruct tensors from SHM handles in diffusion worker outputs."""
-    if isinstance(output, DiffusionOutput):
-        return _unpack_diffusion_fields(output)
-
-    # DP multi-concurrency: {"dp_rank": int, "output": DiffusionOutput}
-    if isinstance(output, dict) and "dp_rank" in output and "output" in output:
-        inner = output["output"]
-        if isinstance(inner, DiffusionOutput):
-            output["output"] = _unpack_diffusion_fields(inner)
-        return output
-
-    if _is_rpc_result_envelope(output):
-        result = output.get("result")
-        output["result"] = unpack_diffusion_output_shm(result)
-        return output
-
-    result = getattr(output, "result", None)
-    if isinstance(result, DiffusionOutput):
-        setattr(output, "result", _unpack_diffusion_fields(result))
-
-    runner_outputs = getattr(output, "runner_outputs", None)
-    if isinstance(runner_outputs, list):
-        for runner_output in runner_outputs:
-            unpack_diffusion_output_shm(runner_output)
+    for item in _iter_diffusion_outputs(output):
+        item.output = _unpack_if_shm_handle(item.output)
+        if isinstance(item.media, dict):
+            item.media = _unpack_diffusion_media(item.media)
+        item.trajectory_latents = _unpack_if_shm_handle(item.trajectory_latents)
+        item.trajectory_timesteps = _unpack_if_shm_handle(item.trajectory_timesteps)
+        item.trajectory_log_probs = _unpack_if_shm_handle(item.trajectory_log_probs)
     return output
+
+
+def discard_diffusion_output_shm(output: object) -> None:
+    """Unlink a dropped worker payload without materializing its arrays."""
+    if isinstance(output, AsyncDiffusionOutput):
+        output = output.output if output.output is not None else output.result
+    for item in _iter_diffusion_outputs(output):
+        _unlink_shm_handles(item.output)
+        if isinstance(item.media, dict) and item.media.get("__type__") == _DIFFUSION_MEDIA_WIRE_TYPE:
+            video = item.media.get("video")
+            if isinstance(video, dict):
+                _unlink_shm_handles(video.get("tensor"))
+        _unlink_shm_handles(item.trajectory_latents)
+        _unlink_shm_handles(item.trajectory_timesteps)
+        _unlink_shm_handles(item.trajectory_log_probs)

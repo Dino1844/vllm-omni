@@ -31,7 +31,7 @@ def _client_without_subprocess() -> StageDiffusionClient:
     client._proc_manager = None
     client._engine_dead = False
     client.stage_id, client.replica_id = 0, 0
-    client._pending_rpcs = set()
+    client._pending_rpcs = {}
     return client
 
 
@@ -153,7 +153,7 @@ def test_mp_shutdown_preserves_npu_worker_grace(monkeypatch, npu, exits):
     client._response_socket = Mock()
     client._encoder = OmniMsgpackEncoder()
     client._zmq_ctx = Mock()
-    manager = Mock(distributed_executor_backend="mp", uses_multiproc=True)
+    manager = Mock(distributed_executor_backend="mp", uses_multiproc=True, bootstrap_spec=None)
     manager.proc.is_alive.return_value = True
     manager.wait_for_shutdown.return_value = exits
     client._proc_manager = manager
@@ -168,6 +168,28 @@ def test_mp_shutdown_preserves_npu_worker_grace(monkeypatch, npu, exits):
     else:
         manager.shutdown.assert_called_once_with(timeout=10.0)
     client._zmq_ctx.term.assert_called_once()
+
+
+@pytest.mark.parametrize("sent,exits", [(True, True), (True, False), (False, False)])
+def test_cohort_shutdown_waits_before_signalling_stage(mocker, sent, exits):
+    client = _client_without_subprocess()
+    manager = mocker.Mock(distributed_executor_backend="mp", uses_multiproc=True, bootstrap_spec=object())
+    manager.proc.is_alive.return_value = True
+    manager.wait_for_shutdown.return_value = exits
+    client._proc_manager = manager
+    if sent:
+        mocker.patch.object(client._request_socket, "send")
+
+    client.shutdown()
+
+    if sent:
+        manager.wait_for_shutdown.assert_called_once_with(timeout=20.0)
+    else:
+        manager.wait_for_shutdown.assert_not_called()
+    if exits:
+        manager.shutdown.assert_not_called()
+    else:
+        manager.shutdown.assert_called_once_with(timeout=5.0)
 
 
 @pytest.mark.parametrize("headless", [False, True])
@@ -231,7 +253,7 @@ def test_npu_mp_shutdown_does_not_wait_if_request_cannot_be_sent(mocker):
     client._response_socket = mocker.Mock()
     client._encoder = OmniMsgpackEncoder()
     client._zmq_ctx = mocker.Mock()
-    manager = mocker.Mock(distributed_executor_backend="mp", uses_multiproc=True)
+    manager = mocker.Mock(distributed_executor_backend="mp", uses_multiproc=True, bootstrap_spec=None)
     manager.proc.is_alive.return_value = True
     client._proc_manager = manager
     mocker.patch.object(module.current_omni_platform, "is_npu", return_value=True)
