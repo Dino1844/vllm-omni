@@ -1,0 +1,1609 @@
+{
+  "revisions": [
+    "c8f6398df44da7ffda92965baebddb4757b715d6",
+    "7e439eff081d49d27a4d3d68d345d38c791b2267"
+  ],
+  "inputs": {
+    "main": {
+      "A": {
+        "model": "MiniMaxAI/MiniMax-H3",
+        "prompt": "A red sailboat crosses a calm sea under the bright blue sky. Small waves lap against the hull. Only natural ocean sounds.",
+        "width": "512",
+        "height": "288",
+        "fps": "24",
+        "num_inference_steps": "20",
+        "flow_shift": "12",
+        "seed": "11598",
+        "extra_params": {
+          "task": "t2va",
+          "duration": 16.0,
+          "aspect_ratio": "16:9",
+          "audio_flow_shift": 3.0,
+          "video_encoder_backend": "ffmpeg",
+          "long_video": true,
+          "long_video_mode": "continuation",
+          "continuation_window_frames": 158,
+          "continuation_overlap_frames": 22,
+          "quality": "lossless"
+        }
+      },
+      "B": {
+        "model": "MiniMaxAI/MiniMax-H3",
+        "prompt": "A white rabbit hops across a snowy clearing in a pine forest. Its tiny paws crunch in fresh snow. Only natural forest sounds.",
+        "width": "512",
+        "height": "288",
+        "fps": "24",
+        "num_inference_steps": "20",
+        "flow_shift": "12",
+        "seed": "11598",
+        "extra_params": {
+          "task": "t2va",
+          "duration": 16.0,
+          "aspect_ratio": "16:9",
+          "audio_flow_shift": 3.0,
+          "video_encoder_backend": "ffmpeg",
+          "long_video": true,
+          "long_video_mode": "continuation",
+          "continuation_window_frames": 158,
+          "continuation_overlap_frames": 22,
+          "quality": "lossless"
+        }
+      }
+    },
+    "mixed": {
+      "A": {
+        "model": "MiniMaxAI/MiniMax-H3",
+        "prompt": "A red sailboat crosses a calm sea under the bright blue sky. Small waves lap against the hull. Only natural ocean sounds.",
+        "width": "512",
+        "height": "288",
+        "fps": "24",
+        "num_inference_steps": "2",
+        "flow_shift": "12",
+        "seed": "11598",
+        "extra_params": {
+          "task": "t2va",
+          "duration": 16.0,
+          "aspect_ratio": "16:9",
+          "audio_flow_shift": 3.0,
+          "video_encoder_backend": "ffmpeg",
+          "long_video": true,
+          "long_video_mode": "continuation",
+          "continuation_window_frames": 158,
+          "continuation_overlap_frames": 22,
+          "quality": "lossless"
+        }
+      },
+      "B": {
+        "model": "MiniMaxAI/MiniMax-H3",
+        "prompt": "A white rabbit hops across a snowy clearing in a pine forest. Its tiny paws crunch in fresh snow. Only natural forest sounds.",
+        "width": "512",
+        "height": "288",
+        "fps": "24",
+        "num_inference_steps": "2",
+        "flow_shift": "12",
+        "seed": "11598",
+        "extra_params": {
+          "task": "t2va",
+          "duration": 16.0,
+          "aspect_ratio": "16:9",
+          "audio_flow_shift": 3.0,
+          "video_encoder_backend": "ffmpeg",
+          "long_video": true,
+          "long_video_mode": "continuation",
+          "continuation_window_frames": 277,
+          "continuation_overlap_frames": 22,
+          "quality": "lossless"
+        }
+      }
+    }
+  },
+  "checks": {
+    "before-main": {
+      "complete_matches": 2,
+      "results": {
+        "A-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "e1ebd8e08e59238c3c4a059697294ab020c299834e95b3feb4d6f66a9203956b",
+          "rgb": "58bac63618f79240ac2cbb99ab2c3f50c2e6520f2ed0adb8a6c597bcbc7d64bb",
+          "pcm": "9f80b5ddfa4d6295fa17da669408446a0523569ba73529679369b9cc1d160e93"
+        },
+        "B-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "b1a3f31adf4f05ea293151a442eb35c3290e28ce19c2834e0235d59e1efc9512",
+          "rgb": "aded83a2193a32d8ccbda351040e4edf764abe282ff0487bf5f45bf050e4be8a",
+          "pcm": "031d6c27b5f56cea9a91fcf0961022c53152c75a61155eecc389e0f260924536"
+        },
+        "AB-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "e1ebd8e08e59238c3c4a059697294ab020c299834e95b3feb4d6f66a9203956b",
+          "rgb": "58bac63618f79240ac2cbb99ab2c3f50c2e6520f2ed0adb8a6c597bcbc7d64bb",
+          "pcm": "9f80b5ddfa4d6295fa17da669408446a0523569ba73529679369b9cc1d160e93",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            }
+          ]
+        },
+        "AB-B": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "e1ebd8e08e59238c3c4a059697294ab020c299834e95b3feb4d6f66a9203956b",
+          "rgb": "58bac63618f79240ac2cbb99ab2c3f50c2e6520f2ed0adb8a6c597bcbc7d64bb",
+          "pcm": "9f80b5ddfa4d6295fa17da669408446a0523569ba73529679369b9cc1d160e93",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            }
+          ]
+        },
+        "BA-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "b1a3f31adf4f05ea293151a442eb35c3290e28ce19c2834e0235d59e1efc9512",
+          "rgb": "aded83a2193a32d8ccbda351040e4edf764abe282ff0487bf5f45bf050e4be8a",
+          "pcm": "031d6c27b5f56cea9a91fcf0961022c53152c75a61155eecc389e0f260924536",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            }
+          ]
+        },
+        "BA-A": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "b1a3f31adf4f05ea293151a442eb35c3290e28ce19c2834e0235d59e1efc9512",
+          "rgb": "aded83a2193a32d8ccbda351040e4edf764abe282ff0487bf5f45bf050e4be8a",
+          "pcm": "031d6c27b5f56cea9a91fcf0961022c53152c75a61155eecc389e0f260924536",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            }
+          ]
+        }
+      },
+      "observed_windows": [
+        {
+          "order": "A",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "B",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "AB",
+          "serial": false,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "BA",
+          "serial": false,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "after-main": {
+      "complete_matches": 4,
+      "results": {
+        "A-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "e1ebd8e08e59238c3c4a059697294ab020c299834e95b3feb4d6f66a9203956b",
+          "rgb": "58bac63618f79240ac2cbb99ab2c3f50c2e6520f2ed0adb8a6c597bcbc7d64bb",
+          "pcm": "9f80b5ddfa4d6295fa17da669408446a0523569ba73529679369b9cc1d160e93"
+        },
+        "B-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "b1a3f31adf4f05ea293151a442eb35c3290e28ce19c2834e0235d59e1efc9512",
+          "rgb": "aded83a2193a32d8ccbda351040e4edf764abe282ff0487bf5f45bf050e4be8a",
+          "pcm": "031d6c27b5f56cea9a91fcf0961022c53152c75a61155eecc389e0f260924536"
+        },
+        "AB-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "e1ebd8e08e59238c3c4a059697294ab020c299834e95b3feb4d6f66a9203956b",
+          "rgb": "58bac63618f79240ac2cbb99ab2c3f50c2e6520f2ed0adb8a6c597bcbc7d64bb",
+          "pcm": "9f80b5ddfa4d6295fa17da669408446a0523569ba73529679369b9cc1d160e93",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            }
+          ]
+        },
+        "AB-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "b1a3f31adf4f05ea293151a442eb35c3290e28ce19c2834e0235d59e1efc9512",
+          "rgb": "aded83a2193a32d8ccbda351040e4edf764abe282ff0487bf5f45bf050e4be8a",
+          "pcm": "031d6c27b5f56cea9a91fcf0961022c53152c75a61155eecc389e0f260924536",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            }
+          ]
+        },
+        "BA-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "b1a3f31adf4f05ea293151a442eb35c3290e28ce19c2834e0235d59e1efc9512",
+          "rgb": "aded83a2193a32d8ccbda351040e4edf764abe282ff0487bf5f45bf050e4be8a",
+          "pcm": "031d6c27b5f56cea9a91fcf0961022c53152c75a61155eecc389e0f260924536",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            }
+          ]
+        },
+        "BA-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "e1ebd8e08e59238c3c4a059697294ab020c299834e95b3feb4d6f66a9203956b",
+          "rgb": "58bac63618f79240ac2cbb99ab2c3f50c2e6520f2ed0adb8a6c597bcbc7d64bb",
+          "pcm": "9f80b5ddfa4d6295fa17da669408446a0523569ba73529679369b9cc1d160e93",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            }
+          ]
+        }
+      },
+      "observed_windows": [
+        {
+          "order": "A",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "B",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "AB",
+          "serial": false,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "BA",
+          "serial": false,
+          "by_worker": [
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "after-mixed": {
+      "complete_matches": 4,
+      "results": {
+        "A-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "5bedd20c0152cb6471ba31386f12f599eeb3e82564ed85d4dfadc30abb4d9ae3",
+          "rgb": "21eedff74fe6ea7b206e7ccdcba638ef2cd3ddc9d5dcfd92a302a7e79750a78d",
+          "pcm": "7040c94c94a50ba4791ed50d84058f3101160f03e733456a422bb1fbfd2e0495"
+        },
+        "B-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "a7d64015b3a062443e66e34c0d923484df6bd010addfb553619c7d5d8fe2a170",
+          "rgb": "52511e5422e952f07f5f57581c8366df9d9e41bbe9c947c2f123faaea74ca256",
+          "pcm": "d305c2f9751a61b674fc3fb77ecb7dd211ac5e0751b045b1df78fff339ea98a5"
+        },
+        "AB-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "5bedd20c0152cb6471ba31386f12f599eeb3e82564ed85d4dfadc30abb4d9ae3",
+          "rgb": "21eedff74fe6ea7b206e7ccdcba638ef2cd3ddc9d5dcfd92a302a7e79750a78d",
+          "pcm": "7040c94c94a50ba4791ed50d84058f3101160f03e733456a422bb1fbfd2e0495",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            }
+          ]
+        },
+        "AB-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "a7d64015b3a062443e66e34c0d923484df6bd010addfb553619c7d5d8fe2a170",
+          "rgb": "52511e5422e952f07f5f57581c8366df9d9e41bbe9c947c2f123faaea74ca256",
+          "pcm": "d305c2f9751a61b674fc3fb77ecb7dd211ac5e0751b045b1df78fff339ea98a5",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                277
+              ],
+              "samples": [
+                0,
+                369333
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                277,
+                396
+              ],
+              "samples": [
+                369333,
+                528000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            }
+          ]
+        },
+        "BA-B": {
+          "matching_standalone": {
+            "sha256": [
+              "B"
+            ],
+            "rgb": [
+              "B"
+            ],
+            "pcm": [
+              "B"
+            ]
+          },
+          "original": "a7d64015b3a062443e66e34c0d923484df6bd010addfb553619c7d5d8fe2a170",
+          "rgb": "52511e5422e952f07f5f57581c8366df9d9e41bbe9c947c2f123faaea74ca256",
+          "pcm": "d305c2f9751a61b674fc3fb77ecb7dd211ac5e0751b045b1df78fff339ea98a5",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                277
+              ],
+              "samples": [
+                0,
+                369333
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            },
+            {
+              "frames": [
+                277,
+                396
+              ],
+              "samples": [
+                369333,
+                528000
+              ],
+              "rgb": [
+                "B"
+              ],
+              "pcm": [
+                "B"
+              ]
+            }
+          ]
+        },
+        "BA-A": {
+          "matching_standalone": {
+            "sha256": [
+              "A"
+            ],
+            "rgb": [
+              "A"
+            ],
+            "pcm": [
+              "A"
+            ]
+          },
+          "original": "5bedd20c0152cb6471ba31386f12f599eeb3e82564ed85d4dfadc30abb4d9ae3",
+          "rgb": "21eedff74fe6ea7b206e7ccdcba638ef2cd3ddc9d5dcfd92a302a7e79750a78d",
+          "pcm": "7040c94c94a50ba4791ed50d84058f3101160f03e733456a422bb1fbfd2e0495",
+          "by_section": [
+            {
+              "frames": [
+                0,
+                158
+              ],
+              "samples": [
+                0,
+                210667
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                158,
+                294
+              ],
+              "samples": [
+                210667,
+                392000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            },
+            {
+              "frames": [
+                294,
+                396
+              ],
+              "samples": [
+                392000,
+                528000
+              ],
+              "rgb": [
+                "A"
+              ],
+              "pcm": [
+                "A"
+              ]
+            }
+          ]
+        }
+      },
+      "observed_windows": [
+        {
+          "order": "A",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "B",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  277,
+                  0
+                ],
+                [
+                  255,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  277,
+                  0
+                ],
+                [
+                  255,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "AB",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  277,
+                  0
+                ],
+                [
+                  255,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  277,
+                  0
+                ],
+                [
+                  255,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "order": "BA",
+          "serial": true,
+          "by_worker": [
+            {
+              "rank": 0,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  277,
+                  0
+                ],
+                [
+                  255,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "B",
+              "windows": [
+                [
+                  0,
+                  277,
+                  0
+                ],
+                [
+                  255,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 0,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            },
+            {
+              "rank": 1,
+              "prompt": "A",
+              "windows": [
+                [
+                  0,
+                  158,
+                  0
+                ],
+                [
+                  136,
+                  294,
+                  22
+                ],
+                [
+                  272,
+                  396,
+                  22
+                ]
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
