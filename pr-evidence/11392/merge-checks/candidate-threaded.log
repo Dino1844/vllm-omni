@@ -1,9 +1,9 @@
-/home/runner/dep-work/.audit/pr-11392-20261229/fix/vllm_omni/version.py:55: RuntimeWarning: vLLM and vLLM-Omni appear to have mismatched major/minor versions:
+/example/comparison/fix/vllm_omni/version.py:55: RuntimeWarning: vLLM and vLLM-Omni appear to have mismatched major/minor versions:
  --> vLLM-Omni version 0.34.0.dev0
  --> vLLM version 0.36.0
 This will likely cause compatibility issues.
   warn_if_misaligned_vllm_version()
-W1229 16:49:51.263000 1124881 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/home/runner/dep-work/vllm-omni-dev/.venv/lib/python3.12/site-packages/nvidia/cu13'
+W1229 16:49:51.263000 REDACTED torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/example/venv/lib/python3.12/site-packages/nvidia/cu13'
 PASS 1 fits
 PASS 1 tight
 PASS 1 oom

@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+date: Tue, 29 Dec 2026 09:10:12 GMT
+server: uvicorn
+x-request-id: video_sync-aaff255f2925cf65
+x-model: /example/models/MAGI-2-preview
+x-inference-time-s: 871.106
+x-stage-durations: {"magi2_preview_e2e":869.7323587299907,"queue_wait_ms":1.1761369969462976,"stage_0_gen_ms":870344.7182790114}
+x-peak-memory-mb: 77510.000
+content-length: 6187342
+content-type: video/mp4
+vary: Origin
+

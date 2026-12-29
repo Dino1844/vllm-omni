@@ -60,8 +60,8 @@
       "failure": 0,
       "error": 0
     },
-    "offloader-unit": {
-      "passed": 6,
+    "ready-offloader": {
+      "passed": 8,
       "skipped": 0,
       "failure": 0,
       "error": 0
@@ -121,7 +121,7 @@
       "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[activation2-relu]": "skipped"
     }
   },
-  "unique_cuda_passes": 123,
+  "unique_cuda_passes": 125,
   "cuda_passed_in_multiple_selections": 77,
   "cuda_skipped": {
     "cuda-graphs": [],
@@ -135,6 +135,6 @@
       "::tests.diffusion.models.magi2.test_npu_mhc",
       "::tests.diffusion.models.magi2.test_npu_moe"
     ],
-    "offloader-unit": []
+    "ready-offloader": []
   }
 }

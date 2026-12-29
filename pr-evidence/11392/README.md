@@ -7,6 +7,9 @@ Compare each video candidate with its own baseline. Each full run uses one promp
 | [H200, Dec 2](H200.md) | `119044e47546` → `0987a63ba410` | Cold 540p requests, with and without pressure on GPU 3. More free memory under pressure came with extra latency. |
 | [A800, Dec 24](A800/results.json) | `c4a03d64c33a` → local `d74ba8b36700`, same tree as `126e2c37d9bb` | Paired 540p output after warmup, two forced 272p pressure trials and follow-up requests. |
 | [A800, Dec 29 probe and tests](merge-checks/README.md) | `5637f71e44cb` → `9723a9ae0900` | Released Qwen TP1 with a small DiT stand-in, a capped CUDA recovery test, Gloo, graph recapture and [source provenance](merge-comparison.json). |
+| [A800, Dec 29 videos](A800-20261229/README.md) | `5637f71e44cb` → `9723a9ae0900` | Paired current 540p outputs, one-step pressure and subsequent recovery on the same four A800s. |
+
+**Current originals** · [Baseline MP4](A800-20261229/baseline/full.mp4) · [Candidate MP4](A800-20261229/candidate/full.mp4) · [Raw records](A800-20261229/run-records.zip) · [Decoded comparison](A800-20261229/full.compare)
 
 ## A800 original responses from December 24
 
@@ -41,10 +44,18 @@ The separate small-model two-rank test used [MagiCompiler f49fa3fa](https://gith
 
 ## How to check the results
 
+The [verification script](verify_media.py) compares the archived MP4s within each study and resolution. Running it without options uses the Python standard library. The `--decode` option compares every RGB24 frame and stereo PCM checksum with its record. The reference environment used Python 3.12, PyAV 19.0.2 and NumPy 2.3.5. Use `--originals` to also compare the archived H200 copies with the four GitHub attachments over the network. All other checks can run offline.
+
+```sh
+python verify_media.py
+python verify_media.py --decode
+```
+
 The MP4s are separate from the record archive. With this directory checked out, verify the files and reproduce the source comparison as follows.
 
 ```sh
 sha256sum -c SHA256SUMS
+cmp A800-20261229/baseline/full.mp4 A800-20261229/candidate/full.mp4
 cmp A800/baseline/full.mp4 A800/candidate/full.mp4
 python -m zipfile -e A800/run-records.zip records
 git hash-object -t commit records/revisions/d74ba8b36700.commit

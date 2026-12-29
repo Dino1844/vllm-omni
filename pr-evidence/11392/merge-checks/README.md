@@ -1,6 +1,6 @@
 # MAGI-2 Preview checks on December 29
 
-The tested comparison is [5637f71e44cb](https://github.com/vllm-project/vllm-omni/commit/5637f71e44cb1d3514065507da66488c6fa20339) to [9723a9ae0900](https://github.com/Dino1844/vllm-omni/commit/9723a9ae0900a096b823757dd45415f1476ee85b). [Download the commands, test logs, JUnit results and individual rank records](current-checks.zip). Local paths and test hostnames have been redacted. The archive calls the final checkout `fix` and the comparison checkout `baseline`.
+The tested comparison is [5637f71e44cb](https://github.com/vllm-project/vllm-omni/commit/5637f71e44cb1d3514065507da66488c6fa20339) to [9723a9ae0900](https://github.com/Dino1844/vllm-omni/commit/9723a9ae0900a096b823757dd45415f1476ee85b). [Download the commands, test logs, JUnit results and individual rank records](current-checks.zip). Local machine paths, process IDs and test hostnames have been redacted in this package. The archive calls the final checkout `fix` and the comparison checkout `baseline`.
 
 The machine used NVIDIA A800-SXM4-80GB GPUs, driver 595.58.03, Python 3.12.16, vLLM 0.36.0 (`g770a0d5ea`), PyTorch 2.14.0+cu130 and Transformers 5.22.2. The MagiCompiler checks used [f49fa3fa](https://github.com/SandAI-org/MagiCompiler/commit/f49fa3fa09656096d8235c5e414fb24d3822dd1f). The local editable install still reports vLLM-Omni 0.34.0.dev0. The metadata and logs record the source path and the actual Git checkout used. These are local runs, independent of hosted CI.
 
@@ -29,9 +29,9 @@ Free bytes before the two conditioning windows were 83,336,495,104 and 82,753,48
 | Shared MAGI-2 example defaults | 20 | 0 | 0 |
 | CUDA graphs, native compile and MoE selection | 77 | 0 | 0 |
 | CUDA Ready selection for MAGI-2 models | 117 | 6 | 0 |
-| Offloader plan and BF16 transfer tests | 6 | 0 | 0 |
+| CUDA Ready selection for offloaders | 8 | 0 | 0 |
 
-The CUDA selections have 123 unique passing tests after removing 77 duplicate outcomes. The MAGI-2 Ready command selects single-card tests marked for L4. It ran on an A800 here. Six NPU-dependent modules were skipped during collection. The CPU comparison had 19 candidate-only test IDs and 2 baseline-only IDs. All common test outcomes matched.
+The CUDA selections have 125 unique passing tests after removing 77 duplicate outcomes. The MAGI-2 Ready command selects single-card tests marked for L4. It ran on an A800 here. Six NPU-dependent modules were skipped during collection. The CPU comparison had 19 candidate-only test IDs and 2 baseline-only IDs. All common test outcomes matched.
 
 The [22 focused tests](candidate-focused.log) and [two real Gloo tests](candidate-gloo.log) are subsets of the wider CPU run. The [per-test comparison](cpu-summary.json) records added cases, changes in outcome and skips. The [pre-commit run](candidate-lint.log) passed all applicable hooks. NPU configuration was exercised on CPU. Actual NPU execution was unavailable.
 
@@ -56,7 +56,7 @@ CUDA_VISIBLE_DEVICES=2 python -m pytest "${args[@]}" -m cuda "$T/test_magi_compi
 CUDA_VISIBLE_DEVICES=2 python -m pytest "${args[@]}" -m cuda "$T"/test_{bf16_moe_wiring,mh_moe_routing,mh_moe_kernel,moe_routing_parity,owned_weights}.py
 CUDA_VISIBLE_DEVICES=2 python -m pytest "${args[@]}" -m cuda "$T/test_native_compile_cuda.py"
 CUDA_VISIBLE_DEVICES=2 python -m pytest "${args[@]}" "$T/" -m 'core_model and cuda and L4 and cards_1'
-CUDA_VISIBLE_DEVICES=2 python -m pytest "${args[@]}" tests/diffusion/offloader/test_backend_plan_contract.py tests/diffusion/offloader/test_bf16_transfer.py -m 'core_model and cuda'
+CUDA_VISIBLE_DEVICES=3 python -m pytest "${args[@]}" tests/diffusion/offloader -m 'core_model and cuda'
 pre-commit run --from-ref 5637f71e44cb1d3514065507da66488c6fa20339 --to-ref 9723a9ae0900a096b823757dd45415f1476ee85b --show-diff-on-failure
 ```
 
