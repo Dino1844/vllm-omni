@@ -1,0 +1,85 @@
+{
+  "revision": "9723a9ae0900a096b823757dd45415f1476ee85b",
+  "rank0": [
+    {
+      "rank": 0,
+      "case": "resident",
+      "devices": [
+        "cuda",
+        "cuda"
+      ],
+      "invalidated": false,
+      "graph_count_after": 1
+    },
+    {
+      "rank": 0,
+      "case": "one_staged",
+      "devices": [
+        "cuda",
+        "cuda"
+      ],
+      "invalidated": true,
+      "graph_count_after": 1
+    },
+    {
+      "rank": 0,
+      "case": "failure",
+      "devices": [
+        "cuda"
+      ],
+      "invalidated": true,
+      "graph_count_after": 1
+    },
+    {
+      "rank": 0,
+      "case": "recovery",
+      "devices": [
+        "cuda",
+        "cuda"
+      ],
+      "invalidated": false,
+      "graph_count_after": 1
+    }
+  ],
+  "rank1": [
+    {
+      "rank": 1,
+      "case": "resident",
+      "devices": [
+        "cuda",
+        "cuda"
+      ],
+      "invalidated": false,
+      "graph_count_after": 1
+    },
+    {
+      "rank": 1,
+      "case": "one_staged",
+      "devices": [
+        "cpu",
+        "cpu"
+      ],
+      "invalidated": true,
+      "graph_count_after": 1
+    },
+    {
+      "rank": 1,
+      "case": "failure",
+      "devices": [
+        "cpu"
+      ],
+      "invalidated": true,
+      "graph_count_after": 1
+    },
+    {
+      "rank": 1,
+      "case": "recovery",
+      "devices": [
+        "cuda",
+        "cuda"
+      ],
+      "invalidated": false,
+      "graph_count_after": 1
+    }
+  ]
+}

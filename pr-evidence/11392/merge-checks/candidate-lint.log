@@ -1,0 +1,35 @@
+Check YAML syntax and duplicate keys...........................(no files to check)Skipped
+check for merge conflicts..........................................................Passed
+check toml.....................................................(no files to check)Skipped
+check json.....................................................(no files to check)Skipped
+check for added large files........................................................Passed
+Check security (private keys)......................................................Passed
+debug statements (python)..........................................................Passed
+fix end of files...................................................................Passed
+mixed line ending..................................................................Passed
+trim trailing whitespace...........................................................Passed
+ruff check.........................................................................Passed
+Ruff (mutable defaults and loop captures)......................(no files to check)Skipped
+ruff format........................................................................Passed
+typos..............................................................................Passed
+Lint GitHub Actions workflow files.............................(no files to check)Skipped
+markdownlint-cli2..............................................(no files to check)Skipped
+Run mypy for Python 3.10...........................................................Passed
+Check CI test marks................................................................Passed
+Check test case imports and module-level process launches..........................Passed
+Ratchet TTS per-model branches out of serving_speech.py........(no files to check)Skipped
+- hook id: check-tts-adapter-migration
+Lint shell scripts.............................................(no files to check)Skipped
+Check SPDX headers.................................................................Passed
+Check source provenance............................................................Passed
+Check forbidden imports............................................................Passed
+Check forbidden API calls..........................................................Passed
+Check Python code style............................................................Passed
+Check for removed serve flags and deprecated deploy settings...(no files to check)Skipped
+Validate Buildkite Pipelines...................................(no files to check)Skipped
+Suggestion.........................................................................Passed
+- hook id: suggestion
+- duration: 0.01s
+
+To bypass all the pre-commit hooks, add --no-verify to git commit. To skip a specific hook, prefix the commit command with SKIP=<hook-id>.
+

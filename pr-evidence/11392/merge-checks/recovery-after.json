@@ -1,0 +1,50 @@
+{
+  "revision": "9723a9ae0900a096b823757dd45415f1476ee85b",
+  "gpu": "NVIDIA A800-SXM4-80GB",
+  "cap_mib": 128,
+  "shard_mib": 80,
+  "encoder_mib": 80,
+  "rows": [
+    {
+      "attempt": 0,
+      "injected_release_error": true,
+      "error": {
+        "kind": "RuntimeError",
+        "message": "injected release synchronization error"
+      },
+      "shard_to": [
+        "cpu"
+      ],
+      "needs_restore": true,
+      "shard_device": "cpu",
+      "encoder_loaded": true,
+      "allocated_bytes": 83886080
+    },
+    {
+      "attempt": 1,
+      "injected_release_error": false,
+      "error": null,
+      "shard_to": [
+        "cpu",
+        "cuda:0"
+      ],
+      "needs_restore": false,
+      "shard_device": "cuda:0",
+      "encoder_loaded": false,
+      "allocated_bytes": 83886080
+    },
+    {
+      "attempt": 2,
+      "injected_release_error": false,
+      "error": null,
+      "shard_to": [
+        "cpu",
+        "cuda:0"
+      ],
+      "needs_restore": false,
+      "shard_device": "cuda:0",
+      "encoder_loaded": false,
+      "allocated_bytes": 83886080
+    }
+  ]
+}

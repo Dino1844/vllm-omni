@@ -1,0 +1,65 @@
+import sys
+import threading
+import traceback
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+import pytest
+import torch
+import torch.distributed as dist
+import torch.testing._internal.distributed.multi_threaded_pg as mt
+from tests.diffusion.models.magi2 import test_pipeline_magi2 as tests
+from vllm_omni.diffusion.distributed import parallel_state
+
+n = 4
+pool = dist.HashStore()
+failures = []
+local = threading.local()
+
+def check_rank(rank):
+    try:
+        dist.init_process_group("threaded", store=pool, rank=rank, world_size=n, timeout=timedelta(seconds=15))
+        local.group = SimpleNamespace(cpu_group=dist.group.WORLD, device_group=dist.group.WORLD, world_size=n, rank_in_group=rank)
+        for tp in (1, 4):
+            for scenario in ("fits", "tight", "oom", "error", "recovery"):
+                pipe, encoder, stager = fixtures[rank]
+                pipe._init_conditioning(tests._topology_config(sequence_parallel_size=4, ulysses_degree=4, text_encoder_tp_size=tp, additional_config={"magi2_compiler_backend":"magi", "magi2_magi_cudagraph":"FULL"}))
+                pipe.device_str = "cpu"
+                pipe.transformer.block._magi2_graph_manager = manager = object()
+                mover = tp - 1
+                tight = scenario in ("tight", "error") and rank == mover
+                pipe._conditioning_free_bytes = lambda device: 0 if tight else 4*1024**3
+                pipe.transformer.to = move = Mock()
+                stager.load.side_effect = [torch.OutOfMemoryError("injected"),None] if scenario == "oom" and rank==mover else None
+                stager.offload.side_effect = RuntimeError("injected release") if scenario == "error" and rank==mover else None
+                encoder.text_model.forward = lambda input_ids, **kwargs: SimpleNamespace(last_hidden_state=input_ids.float())
+                if scenario == "error":
+                    with pytest.raises(RuntimeError, match="MAGI-2 text conditioning failed"):
+                        pipe.encode_prompt("positive")
+                else:
+                    assert pipe.encode_prompt("positive").tolist() == [[1.,1.]]
+                if scenario in ("fits","recovery"):
+                    assert pipe.transformer.block._magi2_graph_manager is manager
+                    move.assert_not_called()
+                else:
+                    assert not hasattr(pipe.transformer.block, "_magi2_graph_manager"), (rank,tp,scenario)
+                    assert move.call_count == (2 if rank==mover else 0)
+                assert not pipe._dit_needs_restore
+                dist.barrier()
+                if not rank: print("PASS", tp, scenario, flush=True)
+    except BaseException as e:
+        failures.append((rank,traceback.format_exc()))
+        mt.ProcessLocalGroup.exception_handle(e)
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    fixtures = [tests._conditioning_pipeline(monkeypatch) for _ in range(n)]
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: local.group)
+    torch._C._distributed_c10d._set_thread_isolation_mode(True)
+    mt._install_threaded_pg()
+    threads = [threading.Thread(target=check_rank,args=(rank,),daemon=True) for rank in range(n)]
+    for t in threads: t.start()
+    for t in threads: t.join(timeout=16)
+    mt._uninstall_threaded_pg()
+    torch._C._distributed_c10d._set_thread_isolation_mode(False)
+    for rank, trace in failures: print(rank, trace)
+    assert not failures and not any(t.is_alive() for t in threads)

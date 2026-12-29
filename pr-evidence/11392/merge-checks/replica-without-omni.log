@@ -1,0 +1,27 @@
+5637f71e44cb1d3514065507da66488c6fa20339
+PASS pipeline 1 0
+PASS pipeline 1 1
+PASS pipeline 2 0
+PASS pipeline 2 1
+PASS pipeline_magi2 1 0
+PASS pipeline_magi2 1 1
+PASS pipeline_magi2 2 0
+PASS pipeline_magi2 2 1
+7ad513fd2729dabfe338cdffcdaeb190132bf826
+FAIL pipeline 1 0 AssertionError('world group is not initialized')
+FAIL pipeline 1 1 AssertionError('world group is not initialized')
+FAIL pipeline 2 0 AssertionError('pipeline model parallel group is not initialized')
+FAIL pipeline 2 1 AssertionError('pipeline model parallel group is not initialized')
+FAIL pipeline_magi2 1 0 AssertionError('world group is not initialized')
+FAIL pipeline_magi2 1 1 AssertionError('world group is not initialized')
+FAIL pipeline_magi2 2 0 AssertionError('pipeline model parallel group is not initialized')
+FAIL pipeline_magi2 2 1 AssertionError('pipeline model parallel group is not initialized')
+9723a9ae0900a096b823757dd45415f1476ee85b
+PASS pipeline 1 0
+PASS pipeline 1 1
+PASS pipeline 2 0
+PASS pipeline 2 1
+PASS pipeline_magi2 1 0
+PASS pipeline_magi2 1 1
+PASS pipeline_magi2 2 0
+PASS pipeline_magi2 2 1

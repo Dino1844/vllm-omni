@@ -1,0 +1,156 @@
+{
+  "baseline": {
+    "revision": "5637f71e44cb1d3514065507da66488c6fa20339",
+    "role": "baseline",
+    "gpu": "NVIDIA A800-SXM4-80GB",
+    "dtype": "torch.bfloat16",
+    "encoder": "Qwen3.5, released TP1 weights",
+    "dit": "stand-in, one 1 GiB bf16 parameter",
+    "prompts": [
+      "A red fox walks through fresh snow while wind moves the pine branches.",
+      "blurry"
+    ],
+    "rows": [
+      {
+        "iteration": 0,
+        "free_bytes_before_window": 83336495104,
+        "candidate_budget_bytes": null,
+        "dit_moves": [
+          {
+            "start": "cuda:0",
+            "end": "cpu",
+            "weight_bytes": 1073741824
+          },
+          {
+            "start": "cpu",
+            "end": "cuda:0",
+            "weight_bytes": 1073741824
+          }
+        ],
+        "dit_device_at_qwen_forward": [
+          "cpu",
+          "cpu"
+        ],
+        "embedding_shapes": [
+          [
+            1,
+            14,
+            5120
+          ],
+          [
+            1,
+            2,
+            5120
+          ]
+        ],
+        "embedding_sha256": [
+          "abb8d1e74d778488516bb21ddd319837df4ed54d94cd083aa7cea50df5ea2e06",
+          "9f403819d6562b375db0f02641ba8a76b094201cd36aa3f47ec8286cd7394a28"
+        ]
+      },
+      {
+        "iteration": 1,
+        "free_bytes_before_window": 82753486848,
+        "candidate_budget_bytes": null,
+        "dit_moves": [
+          {
+            "start": "cuda:0",
+            "end": "cpu",
+            "weight_bytes": 1073741824
+          },
+          {
+            "start": "cpu",
+            "end": "cuda:0",
+            "weight_bytes": 1073741824
+          }
+        ],
+        "dit_device_at_qwen_forward": [
+          "cpu",
+          "cpu"
+        ],
+        "embedding_shapes": [
+          [
+            1,
+            14,
+            5120
+          ],
+          [
+            1,
+            2,
+            5120
+          ]
+        ],
+        "embedding_sha256": [
+          "abb8d1e74d778488516bb21ddd319837df4ed54d94cd083aa7cea50df5ea2e06",
+          "9f403819d6562b375db0f02641ba8a76b094201cd36aa3f47ec8286cd7394a28"
+        ]
+      }
+    ]
+  },
+  "candidate": {
+    "revision": "9723a9ae0900a096b823757dd45415f1476ee85b",
+    "role": "fix",
+    "gpu": "NVIDIA A800-SXM4-80GB",
+    "dtype": "torch.bfloat16",
+    "encoder": "Qwen3.5, released TP1 weights",
+    "dit": "stand-in, one 1 GiB bf16 parameter",
+    "prompts": [
+      "A red fox walks through fresh snow while wind moves the pine branches.",
+      "blurry"
+    ],
+    "rows": [
+      {
+        "iteration": 0,
+        "free_bytes_before_window": 83336495104,
+        "candidate_budget_bytes": 53406022912,
+        "dit_moves": [],
+        "dit_device_at_qwen_forward": [
+          "cuda:0",
+          "cuda:0"
+        ],
+        "embedding_shapes": [
+          [
+            1,
+            14,
+            5120
+          ],
+          [
+            1,
+            2,
+            5120
+          ]
+        ],
+        "embedding_sha256": [
+          "abb8d1e74d778488516bb21ddd319837df4ed54d94cd083aa7cea50df5ea2e06",
+          "9f403819d6562b375db0f02641ba8a76b094201cd36aa3f47ec8286cd7394a28"
+        ]
+      },
+      {
+        "iteration": 1,
+        "free_bytes_before_window": 82753486848,
+        "candidate_budget_bytes": 53406022912,
+        "dit_moves": [],
+        "dit_device_at_qwen_forward": [
+          "cuda:0",
+          "cuda:0"
+        ],
+        "embedding_shapes": [
+          [
+            1,
+            14,
+            5120
+          ],
+          [
+            1,
+            2,
+            5120
+          ]
+        ],
+        "embedding_sha256": [
+          "abb8d1e74d778488516bb21ddd319837df4ed54d94cd083aa7cea50df5ea2e06",
+          "9f403819d6562b375db0f02641ba8a76b094201cd36aa3f47ec8286cd7394a28"
+        ]
+      }
+    ]
+  }
+}

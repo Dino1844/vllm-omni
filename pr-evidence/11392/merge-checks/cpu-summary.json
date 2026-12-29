@@ -1,0 +1,140 @@
+{
+  "revisions": {
+    "baseline": "5637f71e44cb1d3514065507da66488c6fa20339",
+    "fix": "9723a9ae0900a096b823757dd45415f1476ee85b"
+  },
+  "cpu": {
+    "baseline": {
+      "passed": 880,
+      "skipped": 11,
+      "failure": 0,
+      "error": 0
+    },
+    "fix": {
+      "passed": 897,
+      "skipped": 11,
+      "failure": 0,
+      "error": 0
+    }
+  },
+  "selections_on_candidate": {
+    "focused": {
+      "passed": 22,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    },
+    "distributed": {
+      "passed": 2,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    },
+    "cuda-graphs": {
+      "passed": 2,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    },
+    "cuda-moe": {
+      "passed": 74,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    },
+    "cuda-native": {
+      "passed": 1,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    },
+    "example": {
+      "passed": 20,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    },
+    "ready-magi": {
+      "passed": 117,
+      "skipped": 6,
+      "failure": 0,
+      "error": 0
+    },
+    "offloader-unit": {
+      "passed": 6,
+      "skipped": 0,
+      "failure": 0,
+      "error": 0
+    }
+  },
+  "changed_outcomes": {},
+  "baseline_only": [
+    "tests.diffusion.models.magi2.test_magi_compiler_integration::test_conditioning_invalidates_peer_graphs_only_when_staging",
+    "tests.diffusion.models.magi2.test_magi_compiler_integration::test_preload_cpu_guard_and_conditioning_memory_window_without_magi_compiler"
+  ],
+  "candidate_only": {
+    "tests.diffusion.models.magi2.test_magi_compiler_integration::test_preload_cpu_guard_without_magi_compiler": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_conditioning_real_process_groups": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_conditioning_recovers_without_restoring_dit_before_encoder_release[release]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_conditioning_recovers_without_restoring_dit_before_encoder_release[restore]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[hsdp]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[layerwise]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[magi-cpu-offload]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[tp1-active-oom]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[tp1-fits]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[tp1-load-oom]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_text_conditioning_placement_and_release_order[tp1-workspace]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[1-AttributeError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[1-NotImplementedError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[1-RuntimeError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[1-ValueError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[2-AttributeError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[2-NotImplementedError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[2-RuntimeError]": "passed",
+    "tests.diffusion.models.magi2.test_pipeline_magi2::test_unavailable_memory_keeps_default_placement[2-ValueError]": "passed"
+  },
+  "non_passing": {
+    "baseline": {
+      "::tests.diffusion.models.magi2.test_magi2_eqbsa": "skipped",
+      "::tests.diffusion.models.magi2.test_magi2_npu": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_attention": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_layers": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_mhc": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_moe": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_missing_mindiesd_api[None]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_missing_mindiesd_api[mindiesd]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[None-None]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[activation1-silu]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[activation2-relu]": "skipped"
+    },
+    "fix": {
+      "::tests.diffusion.models.magi2.test_magi2_eqbsa": "skipped",
+      "::tests.diffusion.models.magi2.test_magi2_npu": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_attention": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_layers": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_mhc": "skipped",
+      "::tests.diffusion.models.magi2.test_npu_moe": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_missing_mindiesd_api[None]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_missing_mindiesd_api[mindiesd]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[None-None]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[activation1-silu]": "skipped",
+      "tests.diffusion.models.magi2.test_turbo_vae::test_turbo_norm_mindiesd_dispatch[activation2-relu]": "skipped"
+    }
+  },
+  "unique_cuda_passes": 123,
+  "cuda_passed_in_multiple_selections": 77,
+  "cuda_skipped": {
+    "cuda-graphs": [],
+    "cuda-moe": [],
+    "cuda-native": [],
+    "ready-magi": [
+      "::tests.diffusion.models.magi2.test_magi2_eqbsa",
+      "::tests.diffusion.models.magi2.test_magi2_npu",
+      "::tests.diffusion.models.magi2.test_npu_attention",
+      "::tests.diffusion.models.magi2.test_npu_layers",
+      "::tests.diffusion.models.magi2.test_npu_mhc",
+      "::tests.diffusion.models.magi2.test_npu_moe"
+    ],
+    "offloader-unit": []
+  }
+}

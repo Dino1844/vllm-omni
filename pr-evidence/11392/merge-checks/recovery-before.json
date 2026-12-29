@@ -1,0 +1,55 @@
+{
+  "revision": "c0086a082118b6ab81a8d5d7e836c11b2631fa27",
+  "gpu": "NVIDIA A800-SXM4-80GB",
+  "cap_mib": 128,
+  "shard_mib": 80,
+  "encoder_mib": 80,
+  "rows": [
+    {
+      "attempt": 0,
+      "injected_release_error": true,
+      "error": {
+        "kind": "OutOfMemoryError",
+        "message": "CUDA out of memory"
+      },
+      "shard_to": [
+        "cpu",
+        "cuda:0"
+      ],
+      "needs_restore": true,
+      "shard_device": "cpu",
+      "encoder_loaded": true,
+      "allocated_bytes": 83886080
+    },
+    {
+      "attempt": 1,
+      "injected_release_error": false,
+      "error": {
+        "kind": "OutOfMemoryError",
+        "message": "CUDA out of memory"
+      },
+      "shard_to": [
+        "cuda:0"
+      ],
+      "needs_restore": true,
+      "shard_device": "cpu",
+      "encoder_loaded": true,
+      "allocated_bytes": 83886080
+    },
+    {
+      "attempt": 2,
+      "injected_release_error": false,
+      "error": {
+        "kind": "OutOfMemoryError",
+        "message": "CUDA out of memory"
+      },
+      "shard_to": [
+        "cuda:0"
+      ],
+      "needs_restore": true,
+      "shard_device": "cpu",
+      "encoder_loaded": true,
+      "allocated_bytes": 83886080
+    }
+  ]
+}

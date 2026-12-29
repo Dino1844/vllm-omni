@@ -1,0 +1,36 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+import json
+import torch.distributed as dist
+from vllm_omni.diffusion.distributed import parallel_state as ps
+from vllm_omni.diffusion.models.magi2 import pipeline, pipeline_magi2
+
+def coordinator(size,rank):
+    return SimpleNamespace(device_group=object(), cpu_group=object(),world_size=size,rank_in_group=rank)
+
+rows=[]
+for module in (pipeline_magi2, pipeline):
+    f=module.get_magi2_replica_group
+    local=f(1)
+    assert (local.world_size,local.rank,local.group)==(1,0,None)
+    enhanced=hasattr(local,'cpu_group')
+    if enhanced:
+        assert local.cpu_group is None
+    for world_size,dp in [(1,1),(4,1),(4,2),(4,4)]:
+        for rank in range(world_size):
+            size=world_size//dp
+            w=coordinator(world_size,rank)
+            sp=coordinator(size,rank%size)
+            with (patch.object(ps,'_WORLD',w),patch.object(ps,'_SP',sp),
+                  patch.object(dist,'is_initialized',return_value=True),
+                  patch.object(dist,'get_world_size',return_value=world_size),
+                  patch.object(dist,'get_rank',return_value=rank),
+                  patch.object(dist,'group',SimpleNamespace(WORLD=w.device_group))):
+                result=f(dp)
+                coord=w if dp==1 else sp
+                assert (result.rank,result.world_size)==(rank%size,size)
+                assert result.group is coord.device_group
+                if enhanced:
+                    assert result.cpu_group is (coord.cpu_group if size>1 else None)
+                rows.append((module.__name__,world_size,dp,rank,result.rank,result.world_size))
+print(json.dumps(rows))

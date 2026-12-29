@@ -1,0 +1,97 @@
+{
+  "method": "PyAV RGB24 and native decoded stereo samples",
+  "versions": {
+    "PyAV": "19.0.2",
+    "numpy": "2.3.5"
+  },
+  "files": [
+    {
+      "role": "baseline",
+      "url": "https://github.com/user-attachments/assets/1210e0a3-5493-4f6e-9270-fa318016b038",
+      "size": 6264310,
+      "mp4": "bfb167aa4716db06cb03e344f2720f62205532e97dc1d8e9283581324b157eb9",
+      "width": 896,
+      "height": 512,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "93adc88164a6f894f2182dd2e51c3f5ad35d6ec33fb71c3efa33f808423da11d",
+      "audio_pcm": "04db9956f1ba12a1c7b636656fc2d2c7175fdaa849e4b6116564160667e03e48",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.028718755284364426,
+      "differences_from_first": {
+        "rgb_different_elements": 0,
+        "rgb_max_abs_error": 0.0,
+        "pcm_different_elements": 0,
+        "pcm_max_abs_error": 0.0
+      }
+    },
+    {
+      "role": "candidate",
+      "url": "https://github.com/user-attachments/assets/3e3aab12-0e60-404a-8632-1136fe0e1395",
+      "size": 6264310,
+      "mp4": "bfb167aa4716db06cb03e344f2720f62205532e97dc1d8e9283581324b157eb9",
+      "width": 896,
+      "height": 512,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "93adc88164a6f894f2182dd2e51c3f5ad35d6ec33fb71c3efa33f808423da11d",
+      "audio_pcm": "04db9956f1ba12a1c7b636656fc2d2c7175fdaa849e4b6116564160667e03e48",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.028718755284364426,
+      "differences_from_first": {
+        "rgb_different_elements": 0,
+        "rgb_max_abs_error": 0.0,
+        "pcm_different_elements": 0,
+        "pcm_max_abs_error": 0.0
+      }
+    },
+    {
+      "role": "baseline_pressure",
+      "url": "https://github.com/user-attachments/assets/ad420c56-a72d-492b-91c3-572362429f4f",
+      "size": 6264310,
+      "mp4": "bfb167aa4716db06cb03e344f2720f62205532e97dc1d8e9283581324b157eb9",
+      "width": 896,
+      "height": 512,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "93adc88164a6f894f2182dd2e51c3f5ad35d6ec33fb71c3efa33f808423da11d",
+      "audio_pcm": "04db9956f1ba12a1c7b636656fc2d2c7175fdaa849e4b6116564160667e03e48",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.028718755284364426,
+      "differences_from_first": {
+        "rgb_different_elements": 0,
+        "rgb_max_abs_error": 0.0,
+        "pcm_different_elements": 0,
+        "pcm_max_abs_error": 0.0
+      }
+    },
+    {
+      "role": "candidate_pressure",
+      "url": "https://github.com/user-attachments/assets/8004890e-ee85-4d23-8b6c-49339cf590ea",
+      "size": 6264310,
+      "mp4": "bfb167aa4716db06cb03e344f2720f62205532e97dc1d8e9283581324b157eb9",
+      "width": 896,
+      "height": 512,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "93adc88164a6f894f2182dd2e51c3f5ad35d6ec33fb71c3efa33f808423da11d",
+      "audio_pcm": "04db9956f1ba12a1c7b636656fc2d2c7175fdaa849e4b6116564160667e03e48",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.028718755284364426,
+      "differences_from_first": {
+        "rgb_different_elements": 0,
+        "rgb_max_abs_error": 0.0,
+        "pcm_different_elements": 0,
+        "pcm_max_abs_error": 0.0
+      }
+    }
+  ]
+}

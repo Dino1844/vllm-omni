@@ -1,0 +1,51 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+___________ test_distributed_weight_placement_and_merged_projections ___________
+tests/diffusion/models/magi2/test_magi2_weights.py:397: in test_distributed_weight_placement_and_merged_projections
+    torch.multiprocessing.spawn(_weights_worker, args=((tmp_path / "rendezvous").as_uri(), str(tmp_path)), nprocs=2)
+../../../vllm-omni-dev/.venv/lib/python3.12/site-packages/torch/multiprocessing/spawn.py:340: in spawn
+    return start_processes(fn, args, nprocs, join, daemon, start_method="spawn")
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../vllm-omni-dev/.venv/lib/python3.12/site-packages/torch/multiprocessing/spawn.py:296: in start_processes
+    while not context.join():
+              ^^^^^^^^^^^^^^
+../../../vllm-omni-dev/.venv/lib/python3.12/site-packages/torch/multiprocessing/spawn.py:211: in join
+    raise ProcessRaisedException(msg, error_index, failed_process.pid)
+E   torch.multiprocessing.spawn.ProcessRaisedException: 
+E   
+E   -- Process 0 terminated with the following error:
+E   Traceback (most recent call last):
+E     File "/home/runner/dep-work/vllm-omni-dev/.venv/lib/python3.12/site-packages/torch/multiprocessing/spawn.py", line 87, in _wrap
+E       fn(i, *args)
+E     File "/home/runner/dep-work/.audit/pr-11392-20261229/merge_only/tests/diffusion/models/magi2/test_magi2_weights.py", line 357, in _weights_worker
+E       replica = get_magi2_replica_group(parallel.data_parallel_size)
+E                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E     File "/home/runner/dep-work/.audit/pr-11392-20261229/merge_only/vllm_omni/diffusion/models/magi2/parallel.py", line 123, in get_magi2_replica_group
+E       coordinator = get_sp_group() if data_parallel_size > 1 else get_world_group()
+E                                                                   ^^^^^^^^^^^^^^^^^
+E     File "/home/runner/dep-work/.audit/pr-11392-20261229/merge_only/vllm_omni/diffusion/distributed/parallel_state.py", line 252, in get_world_group
+E       assert _WORLD is not None, "world group is not initialized"
+E              ^^^^^^^^^^^^^^^^^^
+E   AssertionError: world group is not initialized
+---------------------------- Captured stdout setup -----------------------------
+--- Running test: test_distributed_weight_placement_and_merged_projections
+----------------------------- Captured stderr call -----------------------------
+/home/runner/dep-work/.audit/pr-11392-20261229/merge_only/vllm_omni/version.py:55: RuntimeWarning: vLLM and vLLM-Omni appear to have mismatched major/minor versions:
+ --> vLLM-Omni version 0.34.0.dev0
+ --> vLLM version 0.36.0
+This will likely cause compatibility issues.
+  warn_if_misaligned_vllm_version()
+/home/runner/dep-work/.audit/pr-11392-20261229/merge_only/vllm_omni/version.py:55: RuntimeWarning: vLLM and vLLM-Omni appear to have mismatched major/minor versions:
+ --> vLLM-Omni version 0.34.0.dev0
+ --> vLLM version 0.36.0
+This will likely cause compatibility issues.
+  warn_if_misaligned_vllm_version()
+W1229 16:43:09.681000 1109985 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/home/runner/dep-work/vllm-omni-dev/.venv/lib/python3.12/site-packages/nvidia/cu13'
+W1229 16:43:09.743000 1109987 torch/utils/cpp_extension.py:183] No CUDA runtime is found, using CUDA_HOME='/home/runner/dep-work/vllm-omni-dev/.venv/lib/python3.12/site-packages/nvidia/cu13'
+Failed to import from vllm._C_AVX512: ModuleNotFoundError("No module named 'vllm._C_AVX512'")
+Failed to import from vllm._C_AVX512: ModuleNotFoundError("No module named 'vllm._C_AVX512'")
+W1229 16:43:21.307000 1109492 torch/multiprocessing/spawn.py:165] Terminating process 1109987 via signal SIGTERM
+------------------------------ Captured log call -------------------------------
+WARNING  torch.multiprocessing.spawn:spawn.py:165 Terminating process 1109987 via signal SIGTERM
+--- Running Summary
+1 failed, 18 warnings in 20.33s

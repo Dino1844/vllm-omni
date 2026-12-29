@@ -1,0 +1,67 @@
+[
+  {
+    "tp": 1,
+    "case": "fits",
+    "queries": 1,
+    "empty_cache_calls": 0,
+    "moves": []
+  },
+  {
+    "tp": 1,
+    "case": "reclaim",
+    "queries": 2,
+    "empty_cache_calls": 1,
+    "moves": []
+  },
+  {
+    "tp": 1,
+    "case": "stays-tight",
+    "queries": 2,
+    "empty_cache_calls": 2,
+    "moves": [
+      "cpu",
+      "cuda:0"
+    ]
+  },
+  {
+    "tp": 1,
+    "case": "lost-after-reclaim",
+    "queries": 2,
+    "empty_cache_calls": 2,
+    "moves": [
+      "cpu",
+      "cuda:0"
+    ]
+  },
+  {
+    "tp": 4,
+    "case": "fits",
+    "queries": 1,
+    "empty_cache_calls": 0,
+    "moves": []
+  },
+  {
+    "tp": 4,
+    "case": "reclaim",
+    "queries": 2,
+    "empty_cache_calls": 1,
+    "moves": []
+  },
+  {
+    "tp": 4,
+    "case": "stays-tight",
+    "queries": 2,
+    "empty_cache_calls": 2,
+    "moves": [
+      "cpu",
+      "cuda:0"
+    ]
+  },
+  {
+    "tp": 4,
+    "case": "lost-after-reclaim",
+    "queries": 2,
+    "empty_cache_calls": 1,
+    "moves": []
+  }
+]

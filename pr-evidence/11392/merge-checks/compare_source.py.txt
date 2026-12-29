@@ -1,0 +1,60 @@
+from pathlib import Path
+import ast
+import hashlib
+import json
+import subprocess as sp
+
+repo=Path('candidate')
+previous='126e2c37d9bb58bff4b6d26770dae20122cdacce'
+original='c4a03d64c33ac8755d62dedd528bfb76dd015a94'
+latest='5637f71e44cb1d3514065507da66488c6fa20339'
+merge='7ad513fd2729dabfe338cdffcdaeb190132bf826'
+groups='c0086a082118b6ab81a8d5d7e836c11b2631fa27'
+head='9723a9ae0900a096b823757dd45415f1476ee85b'
+
+def git(*args):
+    return sp.check_output(['git','-C',str(repo),*args])
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+def lines(a,b):
+    data=git('diff','--no-ext-diff','--no-renames','--unified=0',a,b)
+    return b''.join(r for r in data.splitlines(keepends=True) if r.startswith((b'-',b'+')))
+def changed_files(a,b):
+    return git('diff','--name-only',a,b).decode().splitlines()
+def members(rev,path,clsname=None):
+    module=ast.parse(git('show',rev+':'+path).decode())
+    if clsname:
+        module=next(x for x in module.body if isinstance(x,ast.ClassDef) and x.name==clsname)
+    return {n.name:ast.dump(n,include_attributes=False) for n in module.body if isinstance(n,ast.FunctionDef)}
+def changed_members(a,b,path,clsname=None):
+    before,after=members(a,path,clsname),members(b,path,clsname)
+    return sorted(n for n in before.keys()|after.keys() if before.get(n)!=after.get(n))
+
+paths=changed_files(latest,head)
+assert len(paths)==5 and paths==changed_files(original,previous)
+pipeline=next(p for p in paths if p.endswith('/pipeline_magi2.py'))
+helper=next(p for p in paths if p.endswith('/parallel.py'))
+assert git('merge-base',latest,head).decode().strip()==latest
+assert git('log','-1','--format=%P',merge).decode().split()==[previous,latest]
+assert git('log','-1','--format=%P',groups).decode().split()==[merge]
+assert git('log','-1','--format=%P',head).decode().split()==[groups]
+assert lines(original,previous)==lines(latest,merge)
+assert changed_members(previous,merge,pipeline,'Magi2Pipeline')==['__init__']
+assert members(head,pipeline)['_npu_options']==members(latest,pipeline)['_npu_options']
+assert changed_files(merge,groups)==[helper]
+assert changed_members(merge,groups,helper)==['get_magi2_replica_group']
+assert changed_files(groups,head)==[paths[0],paths[1],pipeline]
+assert changed_members(groups,head,pipeline,'_Magi2StagedComponent')==['loaded']
+assert changed_members(groups,head,pipeline,'Magi2Pipeline')==['_restore_dit','_stage_text_encoder']
+assert changed_members(previous,head,pipeline,'Magi2Pipeline')==['__init__','_restore_dit','_stage_text_encoder']
+revs={'dec_24_reviewed':previous,'dec_29_base':latest,'import_merge':merge,'replica_fix':groups,'dec_29_candidate':head}
+files={path:{role:git('rev-parse',rev+':'+path).decode().strip() for role,rev in revs.items()} for path in paths}
+data=dict(dec_24_base=original,revisions=revs,files=files,
+    dec_24_diff_and_import_merge_diff_match=True,initial_diff_digest=sha(lines(latest,merge)),
+    current_diff_digest=sha(lines(latest,head)),upstream_npu_helper_preserved=True,
+    pipeline_methods_changed_since_dec_24=changed_members(previous,head,pipeline,'Magi2Pipeline'),
+    staged_component_changes=changed_members(groups,head,pipeline,'_Magi2StagedComponent'),
+    replica_helper_changes=changed_members(merge,groups,helper),
+    post_merge_production_diff=git('diff','--unified=3',merge,head,'--',pipeline,helper).decode().splitlines())
+Path('evidence/merge-comparison.json').write_text(json.dumps(data,indent=2)+'\n')
+print(data['pipeline_methods_changed_since_dec_24'],data['current_diff_digest'])

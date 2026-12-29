@@ -1,0 +1,10 @@
+evidence/A800/baseline/full.mp4 OK 125 441000 e123e8da04ec9d6534950ec5278bab4ae535d473f3aa3a7c6291a2905cb20749
+evidence/A800/baseline/smoke.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+evidence/A800/candidate/full.mp4 OK 125 441000 e123e8da04ec9d6534950ec5278bab4ae535d473f3aa3a7c6291a2905cb20749
+evidence/A800/candidate/next.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+evidence/A800/candidate/pressure.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+evidence/A800/candidate/recovery.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+evidence/A800/candidate/repeat.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+evidence/A800/candidate/single.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+evidence/A800/candidate/smoke.mp4 OK 125 441000 b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1
+Both 540p MP4s byte-identical: True

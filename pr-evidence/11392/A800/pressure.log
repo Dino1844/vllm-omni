@@ -1,0 +1,19 @@
+{"at": "2026-12-24T02:07:05.854935", "state": "before", "free_mib": 5497, "usage_mib": {"1164740": 75606}}
+{"at": "2026-12-24T02:07:06.187046", "state": "holding", "free_mib": 694, "usage_mib": {"1164740": 75606, "1179871": 4798}}
+{"status":"healthy"}2026-12-24T02:07:06+08:00 pressure 1 272p
+{"at": "2026-12-24T02:08:10.407663", "state": "worker dropped below 18 GiB", "free_mib": 74104, "usage_mib": {"1164740": 2192, "1179871": 4798}}
+{"at": "2026-12-24T02:08:10.583836", "state": "released", "free_mib": 76012, "usage_mib": {"1164740": 4596, "1179871": 490}}
+200 95.441576 1143214
+HTTP/1.1 200 OK
+date: Wed, 23 Dec 2026 18:07:05 GMT
+server: uvicorn
+x-request-id: video_sync-9fe99e43f267e58f
+x-model: /home/runner/models/MAGI-2-preview
+x-inference-time-s: 95.430
+x-stage-durations: {"magi2_preview_e2e":94.72207343578339,"queue_wait_ms":1.1828616261482239,"stage_0_gen_ms":94897.93153107166}
+x-peak-memory-mb: 65838.000
+content-length: 1143214
+content-type: video/mp4
+vary: Origin
+
+{"at": "2026-12-24T02:08:41.758011", "state": "after", "free_mib": 13474, "usage_mib": {"1164740": 67134, "1179871": 490}}

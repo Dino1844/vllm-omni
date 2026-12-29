@@ -1,0 +1,52 @@
+import threading
+import traceback
+from datetime import timedelta
+
+import torch
+import torch.distributed as dist
+import torch.testing._internal.distributed.multi_threaded_pg as mt
+from vllm_omni.diffusion.distributed import parallel_state
+from vllm_omni.diffusion.models.magi2 import pipeline, pipeline_magi2
+
+assert parallel_state._WORLD is None and parallel_state._SP is None
+n = 2
+pool = dist.HashStore()
+outcomes = []
+failures = []
+
+def check(rank):
+    try:
+        dist.init_process_group("threaded", store=pool, rank=rank, world_size=n, timeout=timedelta(seconds=15))
+        for module in (pipeline, pipeline_magi2):
+            for dp in (1, 2):
+                case = (module.__name__.split(".")[-1], dp, rank)
+                try:
+                    replica = module.get_magi2_replica_group(dp)
+                    assert (replica.world_size, replica.rank) == ((2, rank) if dp == 1 else (1, 0))
+                    assert replica.group is (dist.group.WORLD if dp == 1 else None)
+                    assert getattr(replica, "cpu_group", None) is None
+                    outcomes.append(case)
+                except Exception as error:
+                    failures.append((case, repr(error)))
+        dist.barrier()
+    except BaseException as error:
+        failures.append((("fatal", 0, rank), traceback.format_exc()))
+        mt.ProcessLocalGroup.exception_handle(error)
+
+torch._C._distributed_c10d._set_thread_isolation_mode(True)
+mt._install_threaded_pg()
+try:
+    threads = [threading.Thread(target=check, args=(rank,), daemon=True) for rank in range(n)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert not any(thread.is_alive() for thread in threads)
+finally:
+    mt._uninstall_threaded_pg()
+    torch._C._distributed_c10d._set_thread_isolation_mode(False)
+for case in sorted(outcomes):
+    print("PASS", *case)
+for case, error in sorted(failures):
+    print("FAIL", *case, error)
+assert len(outcomes) == 8 and not failures

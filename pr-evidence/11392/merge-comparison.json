@@ -1,0 +1,126 @@
+{
+  "dec_24_base": "c4a03d64c33ac8755d62dedd528bfb76dd015a94",
+  "revisions": {
+    "dec_24_reviewed": "126e2c37d9bb58bff4b6d26770dae20122cdacce",
+    "dec_29_base": "5637f71e44cb1d3514065507da66488c6fa20339",
+    "import_merge": "7ad513fd2729dabfe338cdffcdaeb190132bf826",
+    "replica_fix": "c0086a082118b6ab81a8d5d7e836c11b2631fa27",
+    "dec_29_candidate": "9723a9ae0900a096b823757dd45415f1476ee85b"
+  },
+  "files": {
+    "tests/diffusion/models/magi2/test_magi_compiler_integration.py": {
+      "dec_24_reviewed": "8d87e87108ae9e3a24e4ef118dfb786933c1dd3e",
+      "dec_29_base": "ec12bbeb184e66ea0f29e9b420753d3a46823d19",
+      "import_merge": "8d87e87108ae9e3a24e4ef118dfb786933c1dd3e",
+      "replica_fix": "8d87e87108ae9e3a24e4ef118dfb786933c1dd3e",
+      "dec_29_candidate": "2ba5b3b8011118ce12dfbca03cb75d373764ce27"
+    },
+    "tests/diffusion/models/magi2/test_pipeline_magi2.py": {
+      "dec_24_reviewed": "f4d07fa54413fc76b8ac9f6d12ab13360740f7e0",
+      "dec_29_base": "7543966b0bf3f0b7467f3a4cf780a9ae537129e6",
+      "import_merge": "f4d07fa54413fc76b8ac9f6d12ab13360740f7e0",
+      "replica_fix": "f4d07fa54413fc76b8ac9f6d12ab13360740f7e0",
+      "dec_29_candidate": "713326143a61153904ca3ccdf9bc887fe831bfa4"
+    },
+    "vllm_omni/diffusion/models/magi2/conditioning.py": {
+      "dec_24_reviewed": "4adeb1a632f8f99476a1cd4a29fb7bd02daeb249",
+      "dec_29_base": "00849cf75915323aebe5683ecd8a774730d26beb",
+      "import_merge": "4adeb1a632f8f99476a1cd4a29fb7bd02daeb249",
+      "replica_fix": "4adeb1a632f8f99476a1cd4a29fb7bd02daeb249",
+      "dec_29_candidate": "4adeb1a632f8f99476a1cd4a29fb7bd02daeb249"
+    },
+    "vllm_omni/diffusion/models/magi2/parallel.py": {
+      "dec_24_reviewed": "41210420cfc5cca326c8e23feaf2de33822c5d5b",
+      "dec_29_base": "caada6a2d68ab148a8f5955c0181e15e760754ff",
+      "import_merge": "41210420cfc5cca326c8e23feaf2de33822c5d5b",
+      "replica_fix": "6a508bec8f650bf9fb45d7fb031785c378474d74",
+      "dec_29_candidate": "6a508bec8f650bf9fb45d7fb031785c378474d74"
+    },
+    "vllm_omni/diffusion/models/magi2/pipeline_magi2.py": {
+      "dec_24_reviewed": "8e22642ebe6bf563c3ead53e9144812b7166fd78",
+      "dec_29_base": "1c16c9d56dbe6b93218818d784567583c138828d",
+      "import_merge": "fc45b955e735ca29cfac64ecffad1fbb65439cb0",
+      "replica_fix": "fc45b955e735ca29cfac64ecffad1fbb65439cb0",
+      "dec_29_candidate": "549b18b0d21f7562d14eae43aae9c0836887ecfb"
+    }
+  },
+  "dec_24_diff_and_import_merge_diff_match": true,
+  "initial_diff_digest": "6f5d25cba78a5c7fda40077ebd22819828c4dfc60f33dd1ab9c433d3bb6ac210",
+  "current_diff_digest": "ea9103d68bf2f58ecb9489f2d7f677cb507f696774dc8e6c7e60053ff5feeefa",
+  "upstream_npu_helper_preserved": true,
+  "pipeline_methods_changed_since_dec_24": [
+    "__init__",
+    "_restore_dit",
+    "_stage_text_encoder"
+  ],
+  "staged_component_changes": [
+    "loaded"
+  ],
+  "replica_helper_changes": [
+    "get_magi2_replica_group"
+  ],
+  "post_merge_production_diff": [
+    "diff --git a/vllm_omni/diffusion/models/magi2/parallel.py b/vllm_omni/diffusion/models/magi2/parallel.py",
+    "index 41210420c..6a508bec8 100644",
+    "--- a/vllm_omni/diffusion/models/magi2/parallel.py",
+    "+++ b/vllm_omni/diffusion/models/magi2/parallel.py",
+    "@@ -118,9 +118,14 @@ def get_magi2_replica_group(data_parallel_size: int) -> Magi2ParallelGroup:",
+    " ",
+    "     if not dist.is_available() or not dist.is_initialized():",
+    "         return Magi2ParallelGroup(None, 1, 0)",
+    "-    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group",
+    "+    try:",
+    "+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group",
+    " ",
+    "-    coordinator = get_sp_group() if data_parallel_size > 1 else get_world_group()",
+    "+        coordinator = get_sp_group() if data_parallel_size > 1 else get_world_group()",
+    "+    except (AssertionError, RuntimeError):",
+    "+        if data_parallel_size > 1:",
+    "+            return Magi2ParallelGroup(None, 1, 0)",
+    "+        return Magi2ParallelGroup(dist.group.WORLD, dist.get_world_size(), dist.get_rank())",
+    "     return Magi2ParallelGroup(",
+    "         group=coordinator.device_group if data_parallel_size > 1 else dist.group.WORLD,",
+    "         world_size=coordinator.world_size,",
+    "diff --git a/vllm_omni/diffusion/models/magi2/pipeline_magi2.py b/vllm_omni/diffusion/models/magi2/pipeline_magi2.py",
+    "index fc45b955e..549b18b0d 100644",
+    "--- a/vllm_omni/diffusion/models/magi2/pipeline_magi2.py",
+    "+++ b/vllm_omni/diffusion/models/magi2/pipeline_magi2.py",
+    "@@ -539,6 +539,10 @@ class _Magi2StagedComponent(nn.Module):",
+    "             pin_memory=pin_memory,",
+    "         )",
+    " ",
+    "+    @property",
+    "+    def loaded(self) -> bool:",
+    "+        return self._stager.loaded",
+    "+",
+    "     def load_to_device(self) -> None:",
+    "         self._stager.load()",
+    " ",
+    "@@ -858,7 +862,7 @@ class Magi2Pipeline(",
+    "                 component.offload_to_cpu()",
+    " ",
+    "     def _restore_dit(self) -> None:",
+    "-        if self._dit_needs_restore:",
+    "+        if self._dit_needs_restore and not self.text_encoder.loaded:",
+    "             self.transformer.to(self.device_str)",
+    "             self._dit_needs_restore = False",
+    " ",
+    "@@ -883,7 +887,6 @@ class Magi2Pipeline(",
+    "             stage.enter_context(self._component_on_device(self.text_encoder))",
+    "             return",
+    " ",
+    "-        self._restore_dit()",
+    "         device = torch.device(self.device_str)",
+    "         required = self._text_encoder_weight_bytes + workspace_bytes",
+    "         free = self._conditioning_free_bytes(device)",
+    "@@ -892,7 +895,7 @@ class Magi2Pipeline(",
+    "             free = self._conditioning_free_bytes(device)",
+    " ",
+    "         needs_room = self._text_encoder_tp == 1 if free is None else free < required",
+    "-        if not needs_room:",
+    "+        if not self._dit_needs_restore and not needs_room:",
+    "             try:",
+    "                 stage.enter_context(self._component_on_device(self.text_encoder))",
+    "                 return"
+  ]
+}

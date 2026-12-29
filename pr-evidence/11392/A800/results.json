@@ -1,0 +1,724 @@
+{
+  "budget": {
+    "tokens": [
+      14,
+      429
+    ],
+    "weights_bytes": 14723366144,
+    "workspace_bytes": 2433169408,
+    "budget_mib": 16361.747314453125
+  },
+  "requests": [
+    {
+      "run": "baseline-smoke",
+      "status": "200",
+      "client_seconds": 11.414072,
+      "server_seconds": 11.397,
+      "output_worker_peak_reserved_mib": 77192.0,
+      "gpu_used_range_mib": [
+        [
+          64013,
+          78305
+        ],
+        [
+          66525,
+          78297
+        ],
+        [
+          66117,
+          78297
+        ],
+        [
+          66493,
+          78297
+        ]
+      ],
+      "path": "baseline/smoke.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    },
+    {
+      "run": "candidate-smoke",
+      "status": "200",
+      "client_seconds": 11.107955,
+      "server_seconds": 11.09,
+      "output_worker_peak_reserved_mib": 77192.0,
+      "gpu_used_range_mib": [
+        [
+          64013,
+          78245
+        ],
+        [
+          66015,
+          78237
+        ],
+        [
+          65703,
+          78237
+        ],
+        [
+          66019,
+          78237
+        ]
+      ],
+      "path": "candidate/smoke.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    },
+    {
+      "run": "baseline-full",
+      "status": "200",
+      "client_seconds": 870.258327,
+      "server_seconds": 870.234,
+      "output_worker_peak_reserved_mib": 77510.0,
+      "gpu_used_range_mib": [
+        [
+          65841,
+          79645
+        ],
+        [
+          64573,
+          79055
+        ],
+        [
+          69065,
+          79063
+        ],
+        [
+          68893,
+          79059
+        ]
+      ],
+      "path": "baseline/full.mp4",
+      "mp4": "e123e8da04ec9d6534950ec5278bab4ae535d473f3aa3a7c6291a2905cb20749",
+      "width": 896,
+      "height": 512,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "336a22ec471abb7a462b26007aae8efb8b650dd75fa3fa9c6f036a801cbef8a5",
+      "audio_pcm": "07606f62807f31a524f2dcb0e6379ca1d5378f7bb988da841f9b7205b2966d9a",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.03038050099954986
+    },
+    {
+      "run": "candidate-full",
+      "status": "200",
+      "client_seconds": 867.020703,
+      "server_seconds": 866.994,
+      "output_worker_peak_reserved_mib": 77510.0,
+      "gpu_used_range_mib": [
+        [
+          65841,
+          79645
+        ],
+        [
+          64375,
+          79271
+        ],
+        [
+          64375,
+          79295
+        ],
+        [
+          65495,
+          79271
+        ]
+      ],
+      "path": "candidate/full.mp4",
+      "mp4": "e123e8da04ec9d6534950ec5278bab4ae535d473f3aa3a7c6291a2905cb20749",
+      "width": 896,
+      "height": 512,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "336a22ec471abb7a462b26007aae8efb8b650dd75fa3fa9c6f036a801cbef8a5",
+      "audio_pcm": "07606f62807f31a524f2dcb0e6379ca1d5378f7bb988da841f9b7205b2966d9a",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.03038050099954986
+    },
+    {
+      "run": "candidate-pressure",
+      "status": "200",
+      "client_seconds": 95.441576,
+      "server_seconds": 95.43,
+      "output_worker_peak_reserved_mib": 65838.0,
+      "gpu_used_range_mib": [
+        [
+          3831,
+          68049
+        ],
+        [
+          64311,
+          79259
+        ],
+        [
+          64311,
+          79271
+        ],
+        [
+          2973,
+          69579
+        ]
+      ],
+      "path": "candidate/pressure.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    },
+    {
+      "run": "candidate-recovery",
+      "status": "200",
+      "client_seconds": 5.408155,
+      "server_seconds": 5.396,
+      "output_worker_peak_reserved_mib": 77430.0,
+      "gpu_used_range_mib": [
+        [
+          64743,
+          79329
+        ],
+        [
+          67221,
+          79079
+        ],
+        [
+          67233,
+          79091
+        ],
+        [
+          67195,
+          78995
+        ]
+      ],
+      "path": "candidate/recovery.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    },
+    {
+      "run": "candidate-single",
+      "status": "200",
+      "client_seconds": 83.868838,
+      "server_seconds": 83.858,
+      "output_worker_peak_reserved_mib": 66396.0,
+      "gpu_used_range_mib": [
+        [
+          5267,
+          68607
+        ],
+        [
+          64311,
+          79403
+        ],
+        [
+          64311,
+          79403
+        ],
+        [
+          2973,
+          69913
+        ]
+      ],
+      "path": "candidate/single.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    },
+    {
+      "run": "candidate-next",
+      "status": "200",
+      "client_seconds": 82.952925,
+      "server_seconds": 82.941,
+      "output_worker_peak_reserved_mib": 65828.0,
+      "gpu_used_range_mib": [
+        [
+          5863,
+          68039
+        ],
+        [
+          64311,
+          79151
+        ],
+        [
+          64311,
+          79163
+        ],
+        [
+          64345,
+          79055
+        ]
+      ],
+      "path": "candidate/next.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    },
+    {
+      "run": "candidate-repeat",
+      "status": "200",
+      "client_seconds": 5.34761,
+      "server_seconds": 5.337,
+      "output_worker_peak_reserved_mib": 77438.0,
+      "gpu_used_range_mib": [
+        [
+          64753,
+          79265
+        ],
+        [
+          67221,
+          79019
+        ],
+        [
+          67233,
+          79019
+        ],
+        [
+          67195,
+          78923
+        ]
+      ],
+      "path": "candidate/repeat.mp4",
+      "mp4": "b3fcc14cc22ccb1395e8ee10fed0d1c1200a50d5ca743b1b7bd79bd8ff0e55f1",
+      "width": 448,
+      "height": 256,
+      "frames": 125,
+      "fps": 12.5,
+      "video_rgb": "acfc520892634db4650e0c76d5096326edecccc77e6649dc0aa26697d121ea85",
+      "audio_pcm": "69babb3381a347911d81aca015aa96b4a83442fc00413d5a6d28d6bac08af9a5",
+      "sample_rate": 44100,
+      "channels": 2,
+      "samples": 441000,
+      "rms": 0.06659832814924392
+    }
+  ],
+  "tests": [
+    {
+      "group": "cpu-complete",
+      "passed": 482,
+      "skipped": 8
+    },
+    {
+      "group": "magi-graphs",
+      "passed": 2,
+      "skipped": 0
+    },
+    {
+      "group": "native-compile",
+      "passed": 1,
+      "skipped": 0
+    },
+    {
+      "group": "moe",
+      "passed": 74,
+      "skipped": 0
+    }
+  ],
+  "revisions": {
+    "candidate": "d74ba8b36700fb283b4dbddedc77c5dd53855d08",
+    "baseline": "c4a03d64c33ac8755d62dedd528bfb76dd015a94"
+  },
+  "runtime": "A800 80GB x4 per server, SP4, DiT TP1, Qwen TP4, eager, FlashAttention 2, MAGI2_DETERMINISTIC=1",
+  "seed": 42,
+  "prompt": "A red fox walks through fresh snow while wind moves the pine branches.",
+  "model": "sand-ai/MAGI-2-preview@2dea51b64db47ee5b4402d36fd90829a0c58913b",
+  "magi_compiler_tests_only": "f49fa3fa09656096d8235c5e414fb24d3822dd1f",
+  "evidence": "/home/runner/dep-work/.audit/resolve-pr-11392/a800-20261224",
+  "smoke": [
+    [
+      {
+        "rank": 0,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "warmup",
+        "seconds": 0.274950847029686,
+        "peak_allocated_bytes": 13592576,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 0,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "resident",
+        "seconds": 0.05083092674612999,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 0,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "forced-staging",
+        "seconds": 0.03329124301671982,
+        "peak_allocated_bytes": 12728320,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cpu",
+          "cpu"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 0,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "injected-oom",
+        "seconds": 0.014225874096155167,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda"
+        ]
+      },
+      {
+        "rank": 0,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "retry",
+        "seconds": 0.02551262453198433,
+        "peak_allocated_bytes": 13594112,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      }
+    ],
+    [
+      {
+        "rank": 1,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "warmup",
+        "seconds": 0.2751437537372112,
+        "peak_allocated_bytes": 13592576,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 1,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "resident",
+        "seconds": 0.05101896449923515,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 1,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "forced-staging",
+        "seconds": 0.033548127859830856,
+        "peak_allocated_bytes": 12728320,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cpu",
+          "cpu"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 1,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "injected-oom",
+        "seconds": 0.014435086399316788,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda"
+        ]
+      },
+      {
+        "rank": 1,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "retry",
+        "seconds": 0.025752507150173187,
+        "peak_allocated_bytes": 13598720,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      }
+    ],
+    [
+      {
+        "rank": 2,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "warmup",
+        "seconds": 0.2750917002558708,
+        "peak_allocated_bytes": 13592576,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 2,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "resident",
+        "seconds": 0.051069267094135284,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 2,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "forced-staging",
+        "seconds": 0.033406682312488556,
+        "peak_allocated_bytes": 12728320,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cpu",
+          "cpu"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 2,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "injected-oom",
+        "seconds": 0.014387749135494232,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda"
+        ]
+      },
+      {
+        "rank": 2,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "retry",
+        "seconds": 0.02570972591638565,
+        "peak_allocated_bytes": 13598720,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      }
+    ],
+    [
+      {
+        "rank": 3,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "warmup",
+        "seconds": 0.27506010979413986,
+        "peak_allocated_bytes": 13592576,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 3,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "resident",
+        "seconds": 0.0509054996073246,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 3,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "forced-staging",
+        "seconds": 0.03337765112519264,
+        "peak_allocated_bytes": 12728320,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cpu",
+          "cpu"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      },
+      {
+        "rank": 3,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "injected-oom",
+        "seconds": 0.014307111501693726,
+        "peak_allocated_bytes": 13596672,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda"
+        ]
+      },
+      {
+        "rank": 3,
+        "device": "NVIDIA A800-SXM4-80GB",
+        "case": "retry",
+        "seconds": 0.025594208389520645,
+        "peak_allocated_bytes": 13598720,
+        "peak_reserved_bytes": 23068672,
+        "dit_devices": [
+          "cuda",
+          "cuda"
+        ],
+        "max_abs_error": 9.5367431640625e-07
+      }
+    ]
+  ],
+  "peer": [
+    [
+      {
+        "rank": 0,
+        "case": "resident",
+        "devices": [
+          "cuda",
+          "cuda"
+        ],
+        "invalidated": false,
+        "graph_count_after": 1
+      },
+      {
+        "rank": 0,
+        "case": "one_staged",
+        "devices": [
+          "cuda",
+          "cuda"
+        ],
+        "invalidated": true,
+        "graph_count_after": 1
+      },
+      {
+        "rank": 0,
+        "case": "failure",
+        "devices": [
+          "cuda"
+        ],
+        "invalidated": true,
+        "graph_count_after": 1
+      },
+      {
+        "rank": 0,
+        "case": "recovery",
+        "devices": [
+          "cuda",
+          "cuda"
+        ],
+        "invalidated": false,
+        "graph_count_after": 1
+      }
+    ],
+    [
+      {
+        "rank": 1,
+        "case": "resident",
+        "devices": [
+          "cuda",
+          "cuda"
+        ],
+        "invalidated": false,
+        "graph_count_after": 1
+      },
+      {
+        "rank": 1,
+        "case": "one_staged",
+        "devices": [
+          "cpu",
+          "cpu"
+        ],
+        "invalidated": true,
+        "graph_count_after": 1
+      },
+      {
+        "rank": 1,
+        "case": "failure",
+        "devices": [
+          "cpu"
+        ],
+        "invalidated": true,
+        "graph_count_after": 1
+      },
+      {
+        "rank": 1,
+        "case": "recovery",
+        "devices": [
+          "cuda",
+          "cuda"
+        ],
+        "invalidated": false,
+        "graph_count_after": 1
+      }
+    ]
+  ]
+}
