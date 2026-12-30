@@ -19,7 +19,7 @@ from fastapi import Request
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
 from PIL import Image
 from pydantic import TypeAdapter
-from vllm.exceptions import RetryableRequestError
+from vllm.exceptions import GracefulHTTPError, RetryableRequestError
 from vllm.parser.utils import (
     count_chat_history_tool_calls as get_history_tool_calls_cnt,
 )
@@ -2784,7 +2784,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 final_outputs.append(res)
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
-        except (ValueError, RetryableRequestError) as e:
+        except (ValueError, RetryableRequestError, GracefulHTTPError) as e:
             return self.create_error_response(e)
 
         assert final_outputs is not None
@@ -4076,13 +4076,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             yield f"data: {client_error_chunk.model_dump_json()}\n\n"
         except Exception as exc:
             logger.exception("Streaming image edit failed: %s", exc)
+            error = self.create_error_response(exc).error if isinstance(exc, GracefulHTTPError) else None
             server_error_chunk = ImageEditStreamError(
                 created=created,
                 model=model,
                 error={
                     "message": str(exc),
-                    "type": "server_error",
-                    "code": 500,
+                    "type": error.type if error is not None else "server_error",
+                    "code": error.code if error is not None else 500,
                 },
             )
             yield f"data: {server_error_chunk.model_dump_json()}\n\n"
@@ -4463,6 +4464,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             return response
 
+        except GracefulHTTPError as e:
+            return self.create_error_response(e)
         except OmniClientError as e:
             logger.info("Client error during diffusion chat completion: %s", e)
             return self._create_error_response(

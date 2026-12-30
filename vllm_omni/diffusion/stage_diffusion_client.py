@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniPromptType
 
 logger = init_logger(__name__)
+_MP_SHUTDOWN_GRACE_S = 30.0
 
 
 def create_diffusion_client(
@@ -664,13 +665,22 @@ class StageDiffusionClient(StageClientBase):
                     )
                     self._proc_manager.shutdown(timeout=10.0)
             elif self._proc_manager.bootstrap_spec is not None:
-                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=20.0)
+                # A peer stuck in a collective can consume all three worker
+                # shutdown windows (15 + 5 + 5 s). Let the stage reap it and
+                # unlink its queues before signalling the stage itself.
+                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=_MP_SHUTDOWN_GRACE_S)
                 if not stopped:
                     self._proc_manager.shutdown(timeout=5.0)
             elif current_omni_platform.is_npu() and self._proc_manager.uses_multiproc:
                 # Allow the executor's 60s worker grace, its two 5s escalation
                 # windows, and stage finalization before signalling the tree.
                 stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=80.0)
+                if not stopped:
+                    self._proc_manager.shutdown(timeout=10.0)
+            elif self._proc_manager.uses_multiproc:
+                # Give the child process time to close its worker tree before
+                # falling back to signal-based termination.
+                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=_MP_SHUTDOWN_GRACE_S)
                 if not stopped:
                     self._proc_manager.shutdown(timeout=10.0)
             else:

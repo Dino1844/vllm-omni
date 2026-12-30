@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import janus
 import pytest
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.async_engine_utils import OutputQueueSink
@@ -100,7 +101,8 @@ def test_default_is_event_driven_loop(monkeypatch, value, expected) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory) -> None:
+@pytest.mark.parametrize("reader_failed", [False, True])
+async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory, monkeypatch, reader_failed) -> None:
     """Outputs from a replica whose client object was replaced still flow.
 
     The event-driven loop binds one reader task per client object; the
@@ -131,7 +133,17 @@ async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory) ->
         replacement = FakeStageClient(stage_type="llm", final_output=True)
         replacement.stage_id = stage0.stage_id
         replacement.replica_id = stage0.replica_id
-        pool.clients[0] = replacement
+        if reader_failed:
+            # The old reader exits with a queued failure before the dispatcher
+            # reconciles the replacement. Its error belongs to the old client.
+            async def swap_and_fail():
+                pool.clients[0] = replacement
+                pool.notify_membership_changed()
+                raise EngineDeadError("retired reader")
+
+            monkeypatch.setattr(stage0, "get_output_async", swap_and_fail)
+        else:
+            pool.clients[0] = replacement
 
         replacement.push_engine_core_outputs(_engine_core_outputs("swapped-raw", 1.0))
 

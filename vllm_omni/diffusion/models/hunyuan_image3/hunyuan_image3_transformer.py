@@ -78,6 +78,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
+    denoise_loop,
     check_scheduler_sigmas,
     get_forward_context,
     get_paged_kv_computed_tokens,
@@ -1760,6 +1761,8 @@ class HunYuanSparseMoeBlock(nn.Module):
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
+            # Non-EP replicas own the complete expert set locally.
+            dp_size=None if enable_expert_parallel else 1,
             pcp_size=None if enable_expert_parallel else 1,
         )
         self.make_token_layout = getattr(self.experts, "make_token_layout", None)
@@ -2202,6 +2205,7 @@ class HunyuanImagePostprocessor(nn.Module):
 
 
 class HunyuanImage3Model(nn.Module):
+    _layerwise_offload_blocks_attrs = ["layers"]
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
         block_forward_patterns={
             "layers": ForwardPattern.Pattern_4,
@@ -2262,6 +2266,18 @@ class HunyuanImage3Model(nn.Module):
             ),
             prefix=f"{prefix}.layers" if prefix else "layers",
         )
+        # Keep shared RoPE caches outside streamed layers. The vLLM RoPE
+        # factory may return one module for several layers.
+        rotary_embeddings: dict[int, nn.Module] = {}
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            attention = getattr(layer, "self_attn", None)
+            rotary_emb = getattr(attention, "rotary_emb", None)
+            if rotary_emb is None:
+                continue
+            rotary_embeddings[id(rotary_emb)] = rotary_emb
+            del attention.rotary_emb
+            object.__setattr__(attention, "rotary_emb", rotary_emb)
+        self.rotary_embeddings = nn.ModuleList(rotary_embeddings.values())
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -3427,7 +3443,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             tc_prev_pred = None
             tc_cnt = 0
 
-        with self.progress_bar(total=num_inference_steps) as progress_bar, _clear_denoise_progress_on_exit():
+        with (
+            self.progress_bar(total=num_inference_steps) as progress_bar,
+            _clear_denoise_progress_on_exit(),
+            denoise_loop(enabled=tea_cache_config is None and callback_on_step_end is None),
+        ):
             for i, t in enumerate(timesteps):
                 if scheduled_total is None:
                     set_forward_context_denoise_step_idx(i)

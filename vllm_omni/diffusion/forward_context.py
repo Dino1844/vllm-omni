@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -426,6 +427,10 @@ def start_attention_schedule_sequence() -> None:
         trace.start_sequence()
 
 
+def _denoise_loop_env_enabled() -> bool:
+    return os.environ.get("VLLM_OMNI_DP_DENOISE_LOOP", "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
 @contextmanager
 def denoise_loop(*, enabled: bool = True) -> Iterator[None]:
     """Scope resources shared by consecutive denoiser calls, ending before decode.
@@ -436,7 +441,7 @@ def denoise_loop(*, enabled: bool = True) -> Iterator[None]:
     ctx = _forward_context_var.get()
     if ctx is not None and ctx.denoise_scope is not None:
         raise RuntimeError("A continuous denoising loop cannot contain another loop")
-    if ctx is None or not enabled:
+    if ctx is None or not enabled or not _denoise_loop_env_enabled():
         yield
         return
     with ExitStack() as scope:

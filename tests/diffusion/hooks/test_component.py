@@ -147,3 +147,32 @@ def test_stream_handoff_tracks_mutable_inputs_and_skips_other_devices(mocker):
     metadata.record_stream.assert_called_once_with(shared)
     for tensor in (config, other, meta):
         tensor.record_stream.assert_not_called()
+
+
+def test_stream_handoff_records_all_request_context_dataclass_fields(mocker):
+    from vllm_omni.diffusion.forward_context import MixFusionStep
+    from vllm_omni.platforms import current_omni_platform
+
+    caller, shared = (mocker.Mock(device=torch.device("cuda:0")) for _ in range(2))
+    mocker.patch.object(current_omni_platform, "current_stream", return_value=caller)
+    mocker.patch.object(current_omni_platform, "stream", return_value=nullcontext())
+    ref_tensor, direct_tensor, packed_tensor, config_tensor, paged_tensor = [
+        mocker.Mock(spec=torch.Tensor, device=torch.device("cuda:0")) for _ in range(5)
+    ]
+
+    root = nn.Identity()
+    with set_forward_context(), ExitStack() as guards:
+        ctx = get_forward_context()
+        ctx.ref_latent = ref_tensor
+        ctx.direct_condition = direct_tensor
+        ctx.mixfusion_step = MixFusionStep(plan=None, packed={"x": packed_tensor})
+        ctx.omni_diffusion_config = {"cfg": config_tensor}
+        ctx.paged_kv_runtime = {"rt": paged_tensor}
+        scope = install_dp_forward_hooks(root, guards, shared, nullcontext)
+        with scope(nullcontext):
+            root(None)
+
+    for req_tensor in (ref_tensor, direct_tensor, packed_tensor):
+        req_tensor.record_stream.assert_called_once_with(shared)
+    for excluded in (config_tensor, paged_tensor):
+        excluded.record_stream.assert_not_called()

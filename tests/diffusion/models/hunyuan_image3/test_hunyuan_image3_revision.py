@@ -102,3 +102,167 @@ def test_tokenizer_object_does_not_reload(mocker):
     tokenizer = mocker.Mock()
     assert TokenizerWrapper(tokenizer).tokenizer is tokenizer
     load.assert_not_called()
+
+
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_effective_cudnn_benchmark_respects_batch_invariant(monkeypatch, requested, batch_invariant):
+    from vllm import envs
+
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia._cudnn import effective_cudnn_benchmark
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+
+    assert effective_cudnn_benchmark(requested) is (requested and not batch_invariant)
+
+
+def test_cudnn_settings_restores_flags_after_failure():
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia._cudnn import cudnn_settings
+
+    before = (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic)
+    with pytest.raises(RuntimeError, match="stop inside cuDNN scope"):
+        with cudnn_settings(benchmark=not before[0], deterministic=not before[1]):
+            raise RuntimeError("stop inside cuDNN scope")
+
+    assert (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic) == before
+
+
+def test_hunyuan_blocks_disable_autotune_in_batch_invariant_mode(monkeypatch):
+    from vllm import envs
+
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia import autoencoder_blocks, transformer_blocks
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+
+    observed: list[bool] = []
+
+    def inspect_group_norm(*args, **kwargs):
+        del args, kwargs
+        observed.append(torch.backends.cudnn.benchmark)
+        raise RuntimeError("stop before the CUDA kernel")
+
+    monkeypatch.setattr(transformer_blocks, "fused_group_norm_silu", inspect_group_norm)
+    transformer = transformer_blocks.ResBlock(32, 32, 32)
+    with pytest.raises(RuntimeError, match="stop before the CUDA kernel"):
+        transformer(torch.zeros(1, 32, 2, 2), torch.zeros(1, 32))
+
+    monkeypatch.setattr(autoencoder_blocks, "fused_group_norm_silu", inspect_group_norm)
+    vae = autoencoder_blocks.ResnetBlock(32, 32)
+    vae.cudnn_benchmark = True
+    with pytest.raises(RuntimeError, match="stop before the CUDA kernel"):
+        vae(torch.zeros(1, 32, 2, 2, 2))
+
+    assert observed == [False, False]
+
+
+def test_hunyuan_declares_dlo_component_contract():
+    from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import HunyuanImage3Model
+    from vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 import HunyuanImage3Pipeline
+
+    assert HunyuanImage3Model._layerwise_offload_blocks_attrs == ["layers"]
+    assert HunyuanImage3Pipeline._resident_modules == ["model.embed_tokens"]
+
+
+def test_hunyuan_dlo_resident_embedding_is_not_nested_offload_child():
+    from torch import nn
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+    from vllm_omni.diffusion.offloader.base import OffloadConfig
+    from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
+
+    class Model(nn.Module):
+        _layerwise_offload_blocks_attrs = ["layers"]
+
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(2, 2) for _ in range(3)])
+            self.embed_tokens = nn.Embedding(290943, 4096, device="meta", dtype=torch.bfloat16)
+
+    class Pipeline(nn.Module):
+        _dit_modules = ["model"]
+        _encoder_modules = ["vision_model"]
+        _vae_modules = ["vae"]
+        _resident_modules = ["model.embed_tokens"]
+
+        def __init__(self):
+            super().__init__()
+            self.model = Model()
+            self.vision_model = nn.Identity()
+            self.vae = nn.Identity()
+
+    config = OmniDiffusionConfig(
+        model="test",
+        model_class_name="HunyuanImage3Pipeline",
+        enable_distributed_layerwise_offload=True,
+        enforce_eager=True,
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+    )
+    pipeline = Pipeline()
+    plan = resolve_offload_plan(pipeline, OffloadConfig.from_od_config(config))
+
+    assert plan.dits[0].stacks[0].streaming == tuple(pipeline.model.layers)
+    assert [item.path for item in plan.residents] == ["model.embed_tokens"]
+    assert plan.dits[0].children[0].selected is False
+
+
+def test_hunyuan_owns_shared_rope_outside_streamed_layers(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from vllm_omni.diffusion.models.hunyuan_image3 import hunyuan_image3_transformer as transformer
+
+    rope = nn.Module()
+    rope.register_buffer("cos_sin_cache", torch.ones(8), persistent=False)
+    layers = nn.ModuleList([nn.Module() for _ in range(2)])
+    for layer in layers:
+        layer.self_attn = nn.Module()
+        layer.self_attn.rotary_emb = rope
+
+    monkeypatch.setattr(transformer, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        transformer,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(transformer, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(transformer, "make_layers", lambda *args, **kwargs: (0, len(layers), layers))
+    config = SimpleNamespace(pad_token_id=0, vocab_size=8, hidden_size=8, num_hidden_layers=2, rms_norm_eps=1e-6)
+
+    model = transformer.HunyuanImage3Model(config)
+
+    assert list(model.rotary_embeddings) == [rope]
+    for layer in model.layers:
+        assert layer.self_attn.rotary_emb is rope
+        assert "self_attn.rotary_emb.cos_sin_cache" not in dict(layer.named_buffers())
+
+
+@pytest.mark.parametrize("enable_ep", [False, True])
+def test_hunyuan_moe_uses_replica_local_weights_without_ep(monkeypatch, enable_ep):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from torch import nn
+
+    from vllm_omni.diffusion.models.hunyuan_image3 import hunyuan_image3_transformer as transformer
+
+    monkeypatch.setattr(transformer, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        transformer,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(parallel_config=SimpleNamespace(enable_expert_parallel=enable_ep)),
+    )
+    monkeypatch.setattr(transformer, "ReplicatedLinear", lambda *args, **kwargs: nn.Identity())
+    mock = Mock(return_value=nn.Identity())
+    monkeypatch.setattr(transformer, "FusedMoE", mock)
+    config = SimpleNamespace(
+        num_experts=3,
+        moe_topk=2,
+        hidden_size=8,
+        intermediate_size=5,
+        moe_intermediate_size=None,
+        use_mixed_mlp_moe=0,
+    )
+    transformer.HunYuanSparseMoeBlock(config)
+
+    assert mock.call_args.kwargs["dp_size"] == (None if enable_ep else 1)

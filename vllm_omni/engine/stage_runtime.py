@@ -10,12 +10,13 @@ import contextlib
 import copy
 import os
 import threading
+import time
 import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from multiprocessing.process import BaseProcess
-from typing import Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import janus
 from vllm.logger import init_logger
@@ -23,6 +24,8 @@ from vllm.logger import init_logger
 from vllm_omni.config.omni_config import BaseVllmOmniStageConfig, VllmOmniDiffusionStageConfig
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.config.weight_sharing import WeightSharingConfig
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
+from vllm_omni.diffusion.startup_memory_guard import host_memory_guard
 from vllm_omni.distributed.omni_connectors.utils.initialization import (
     resolve_omni_kv_config_for_stage,
 )
@@ -41,6 +44,12 @@ from vllm_omni.engine.cuda_mps import (
     physical_gpu_uuid,
     resolve_operator_pipe_directory,
 )
+from vllm_omni.engine.diffusion_cohort import (
+    CohortRecoveryPolicy,
+    DiffusionCohort,
+    UnconfirmedCohortExitError,
+    next_generation_plans,
+)
 from vllm_omni.engine.messages import (
     EngineQueueMessage,
     RegisterRemoteReplicaMessage,
@@ -55,6 +64,7 @@ from vllm_omni.engine.stage_engine_startup import (
     connect_remote_engine_cores,
     launch_diffusion_stage_replica,
     launch_stage_replica,
+    scoped_spawn_device_env,
 )
 from vllm_omni.engine.stage_init_utils import (
     LogicalStageInitPlan,
@@ -63,6 +73,7 @@ from vllm_omni.engine.stage_init_utils import (
     _inject_inferred_kv_tp_topology,
     _resolve_omni_metadata_hook,
     acquire_device_locks,
+    build_diffusion_config,
     build_engine_args_dict,
     build_engine_args_dict_from_omni_stage_config,
     build_llm_stage_output_processor,
@@ -72,12 +83,14 @@ from vllm_omni.engine.stage_init_utils import (
     extract_legacy_stage_metadata,
     extract_stage_metadata_from_omni_stage_config,
     get_stage_connector_spec,
+    independent_diffusion_dp_size,
     inject_kv_stage_info,
     inject_omni_kv_connector_config,
     load_omni_transfer_config_for_model,
     parse_physical_device_ids,
     prepare_engine_environment,
     release_device_locks,
+    split_diffusion_dp_devices,
     stage_pipeline_hook,
     stage_runtime_env,
 )
@@ -86,6 +99,9 @@ from vllm_omni.entrypoints.stage_utils import resolve_stage_physical_devices
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.cohort_controller import DiffusionCohortController
 
 logger = init_logger(__name__)
 
@@ -150,6 +166,11 @@ class StageEngineLaunch:
                     logger.warning("[StageEngineLaunch] resource shutdown failed", exc_info=True)
 
 
+def _is_diffusion_cohort(plan: LogicalStageInitPlan) -> bool:
+    """All replicas with a shared bootstrap must start and stop as one stage."""
+    return any(getattr(replica, "bootstrap_spec", None) is not None for replica in plan.replicas)
+
+
 def _build_load_balancer_factory(policy: str) -> Callable[[], LoadBalancer]:
     try:
         normalized = LoadBalancingPolicy(policy)
@@ -168,6 +189,17 @@ def _build_load_balancer_factory(policy: str) -> Callable[[], LoadBalancer]:
 # ===========================================================================
 # StageRuntime
 # ===========================================================================
+
+
+@dataclass(frozen=True, slots=True)
+class _CohortLaunchRecipe:
+    """Immutable launch inputs retained so a failed cohort can rebuild at generation + 1."""
+
+    stage_id: int
+    group_id: str
+    plans: tuple[ReplicaInitPlan, ...]
+    stage_init_timeout: int
+    dlo_enabled: bool
 
 
 class StageRuntime:
@@ -246,6 +278,9 @@ class StageRuntime:
         self.stage_pools: list[StagePool] = []
         self.stage_metadata: list[StageMetadata] = []
         self._stage_init_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._diffusion_cohorts: dict[int, list[DiffusionCohort]] = {}
+        self._diffusion_cohort_recipes: dict[tuple[int, str], _CohortLaunchRecipe] = {}
+        self._cohort_controller: DiffusionCohortController | None = None
         self._spawn_device_lock = threading.Lock()
         # Serialize process spawning and process-global environment overlays.
         # Readiness waits use per-device initialization protection so different
@@ -336,6 +371,7 @@ class StageRuntime:
 
     def initialize(self) -> None:
         """Run the full stage initialization sequence."""
+        self._init_visible_devices_baseline = os.environ.get(current_omni_platform.device_control_env_var)
         stage_plans = self._prepare_stage_plans()
         initialized_clients_by_stage: dict[int, list[StagePoolClient | None]] = {
             plan.stage_idx: [None] * len(plan.replicas) for plan in stage_plans
@@ -359,7 +395,14 @@ class StageRuntime:
                 "[StageRuntime] Stage initialization failed; shutting down %s initialized client(s)",
                 len(cleanup_clients),
             )
-            self._shutdown_initialized_clients(cleanup_clients)
+            cohort_client_ids: set[int] = set()
+            for plan in stage_plans:
+                for cohort in self._diffusion_cohorts.get(plan.stage_id, ()):
+                    cohort_client_ids.update(map(id, initialized_clients_by_stage[plan.stage_idx]))
+                    cohort.shutdown()
+            self._shutdown_initialized_clients(
+                [client for client in cleanup_clients if id(client) not in cohort_client_ids]
+            )
             self._cleanup_after_initialize_failure()
             raise exc
 
@@ -731,7 +774,14 @@ class StageRuntime:
                 return
             self._close_mps_servers()
             return
+        controller = getattr(self, "_cohort_controller", None)
+        if controller is not None:
+            controller.shutdown_sync()
         for pool in self.stage_pools:
+            if pool.stage_id in self._diffusion_cohorts or (
+                controller is not None and controller.owns_stage(pool.stage_id)
+            ):
+                continue
             for client in pool.clients:
                 if client is not None and hasattr(client, "shutdown"):
                     try:
@@ -741,11 +791,29 @@ class StageRuntime:
         if self._stage_init_executor is not None:
             self._stage_init_executor.shutdown(wait=True, cancel_futures=True)
             self._stage_init_executor = None
+        for groups in self._diffusion_cohorts.values():
+            for cohort in groups:
+                cohort.shutdown()
         self._close_mps_servers()
 
     def create_membership_controller(self) -> Any | None:
         """Return a distributed membership controller, if this runtime needs one."""
         return None
+
+    def create_cohort_controller(self) -> DiffusionCohortController | None:
+        """Transfer ownership after successful startup. Retain only launch recipes."""
+        if self._cohort_controller is not None or not self._diffusion_cohorts:
+            return self._cohort_controller
+        from vllm_omni.engine.cohort_controller import DiffusionCohortController
+
+        self._cohort_controller = DiffusionCohortController(
+            self.stage_pools,
+            self._diffusion_cohorts,
+            recovery_fn=self.recover_diffusion_cohort,
+            recovery_policy=CohortRecoveryPolicy.from_env(),
+        )
+        self._diffusion_cohorts.clear()
+        return self._cohort_controller
 
     def _prepare_stage_plans(self) -> list[LogicalStageInitPlan]:
         """Build logical stage plans and cache prompt expansion metadata."""
@@ -967,6 +1035,23 @@ class StageRuntime:
             )
             omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, stage_id)
             num_replicas = replicas_per_stage[stage_idx]
+            replica_devices = replica_devices_map.get(stage_idx)
+            coupled_dp = (
+                independent_diffusion_dp_size(stage_cfg, stage_id, num_replicas)
+                if base_metadata.stage_type == "diffusion"
+                else None
+            )
+            if coupled_dp is not None:
+                num_replicas *= coupled_dp
+                runtime_cfg = base_metadata.runtime_cfg
+                devices = (
+                    runtime_cfg.get("devices") if hasattr(runtime_cfg, "get") else getattr(runtime_cfg, "devices", None)
+                )
+                if replica_devices and all(group is not None for group in replica_devices):
+                    devices = ",".join(str(group) for group in replica_devices)
+                replica_devices = split_diffusion_dp_devices(
+                    devices, num_replicas, stage_id, visible_baseline=self._init_visible_devices_baseline
+                )
 
             replicas: list[ReplicaInitPlan] = []
             stage_vllm_config = None
@@ -1020,11 +1105,15 @@ class StageRuntime:
                     replica_id=replica_id,
                     num_replicas=num_replicas,
                 )
-                if stage_idx in replica_devices_map:
-                    devices = replica_devices_map[stage_idx][replica_id]
+                if replica_devices is not None:
+                    devices = replica_devices[replica_id]
                     runtime_cfg = getattr(replica_cfg, "runtime_config", getattr(replica_cfg, "runtime", None))
-                    if runtime_cfg is not None:
+                    if isinstance(runtime_cfg, dict):
+                        runtime_cfg["devices"] = devices
+                    elif runtime_cfg is not None:
                         runtime_cfg.devices = devices
+                    elif coupled_dp is not None:
+                        replica_cfg.runtime = {"devices": devices}
 
                 replica_metadata = (
                     extract_stage_metadata_from_omni_stage_config(replica_cfg)
@@ -1040,6 +1129,20 @@ class StageRuntime:
                 )
                 if launch_mode == "remote" and replica_metadata.stage_type != "diffusion":
                     replica_metadata.runtime_cfg = None
+                replica_bootstrap_spec: BootstrapSpec | None = None
+                if coupled_dp is not None:
+                    if launch_mode != "local" or self._get_omni_master_server() is not None:
+                        raise ValueError("Coupled DP requires colocated local diffusion replicas")
+                    replica_bootstrap_spec = BootstrapSpec(
+                        generation=0,
+                        master_addr="127.0.0.1",
+                        master_port=0,
+                        dp_rank=replica_id % coupled_dp,
+                        dp_size=coupled_dp,
+                        store_prefix=f"omni/s{stage_id}/c{replica_id // coupled_dp}/g0",
+                        visible_device=self._resolve_replica_physical_devices(stage_id, replica_metadata.runtime_cfg),
+                        startup_timeout_s=float(self._stage_init_timeout),
+                    )
                 replicas.append(
                     ReplicaInitPlan(
                         replica_id=replica_id,
@@ -1052,6 +1155,10 @@ class StageRuntime:
                         stage_vllm_config=replica_vllm_config,
                         executor_class=executor_class,
                         engine_args_dict=copy.deepcopy(engine_args_dict) if engine_args_dict is not None else None,
+                        bootstrap_spec=replica_bootstrap_spec,
+                        dp_group_id=(
+                            f"omni/s{stage_id}/dp{replica_id // coupled_dp}" if coupled_dp is not None else None
+                        ),
                     )
                 )
 
@@ -1107,7 +1214,6 @@ class StageRuntime:
         replicas_left = {plan.stage_idx: len(plan.replicas) for plan in stage_plans}
         primary_exc: Exception | None = None
         init_state_lock = threading.Lock()
-        self._init_visible_devices_baseline = os.environ.get(current_omni_platform.device_control_env_var)
 
         if self._parallel_stage_init:
             # Refuse executor backends the phase locks cannot cover, then prove
@@ -1118,6 +1224,16 @@ class StageRuntime:
             self._size_shared_device_kv_from_profiling(stage_plans)
 
         init_groups = self._build_init_groups(stage_plans)
+
+        for plan in stage_plans:
+            if _is_diffusion_cohort(plan):
+                try:
+                    initialized_clients_by_stage[plan.stage_idx] = self._initialize_local_diffusion_cohort(
+                        plan.replicas, stage_init_timeout
+                    )
+                except Exception as exc:
+                    primary_exc = exc
+                    break
 
         def _init_group(group: list[tuple[int, ReplicaInitPlan]]) -> None:
             """Initialize replicas in one scheduling group sequentially."""
@@ -1160,8 +1276,9 @@ class StageRuntime:
                     initialized_clients_by_stage[stage_idx][replica.replica_id] = client
 
         inline_keys = [key for key in init_groups if key.startswith("inline:")]
-        for key in inline_keys:
-            _init_group(init_groups.pop(key))
+        if primary_exc is None:
+            for key in inline_keys:
+                _init_group(init_groups.pop(key))
 
         if primary_exc is None and init_groups:
             if len(init_groups) == 1:
@@ -1386,7 +1503,12 @@ class StageRuntime:
         self,
         stage_plans: Sequence[LogicalStageInitPlan],
     ) -> dict[str, list[tuple[int, ReplicaInitPlan]]]:
-        items = [(plan.stage_idx, replica) for plan in stage_plans for replica in plan.replicas]
+        items = [
+            (plan.stage_idx, replica)
+            for plan in stage_plans
+            if not _is_diffusion_cohort(plan)
+            for replica in plan.replicas
+        ]
         groups: dict[str, list[tuple[int, ReplicaInitPlan]]] = {}
         for key, item in zip(self._init_group_keys([replica for _, replica in items]), items, strict=True):
             groups.setdefault(key, []).append(item)
@@ -1528,6 +1650,132 @@ class StageRuntime:
         """Return the master server for local distributed launches, if any."""
         return None
 
+    def _prepare_diffusion_kv_connectors(self, plan: ReplicaInitPlan) -> None:
+        omni_conn_cfg, omni_from, omni_to = plan.omni_kv_connector
+        if omni_conn_cfg:
+            if omni_from is None or omni_to is None:
+                raise RuntimeError("Omni KV connector requires source and destination stages")
+            inject_omni_kv_config(plan.stage_cfg, omni_conn_cfg, omni_from, omni_to)
+        inject_kv_stage_info(plan.stage_cfg, plan.metadata.stage_id, self._stage_configs)
+
+    def _spawn_diffusion_cohort_member(
+        self,
+        stage_id: int,
+        stage_init_timeout: int,
+        plan: ReplicaInitPlan,
+        spec: BootstrapSpec,
+    ) -> Any:
+        from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProcManager
+
+        self._prepare_diffusion_kv_connectors(plan)
+        with (
+            self._replica_launch_lock,
+            stage_runtime_env(stage_id, plan.metadata.runtime_cfg),
+            scoped_spawn_device_env(
+                spec.visible_device, self._spawn_device_lock, stage_id=stage_id, replica_id=plan.replica_id
+            ),
+        ):
+            od_config = build_diffusion_config(self._model, plan.stage_cfg, plan.metadata, bootstrap_spec=spec)
+            return StageDiffusionProcManager(
+                model=self._model,
+                od_config=od_config,
+                stage_init_timeout=stage_init_timeout,
+                omni_stage_id=stage_id,
+                omni_replica_id=plan.replica_id,
+                bootstrap_spec=spec,
+            )
+
+    def _initialize_local_diffusion_cohort(
+        self, plans: Sequence[ReplicaInitPlan], stage_init_timeout: int
+    ) -> list[StagePoolClient | None]:
+        if self._get_omni_master_server() is not None:
+            raise ValueError("External diffusion cohort startup requires colocated stage clients")
+        stage_id = plans[0].metadata.stage_id
+
+        def spawn(plan: ReplicaInitPlan, spec: BootstrapSpec) -> Any:
+            return self._spawn_diffusion_cohort_member(stage_id, stage_init_timeout, plan, spec)
+
+        first = plans[0].bootstrap_spec
+        assert first is not None
+        groups: list[DiffusionCohort] = []
+        self._diffusion_cohorts[stage_id] = groups
+        recipes = getattr(self, "_diffusion_cohort_recipes", None)
+        if recipes is None:
+            recipes = {}
+            self._diffusion_cohort_recipes = recipes
+        clients: list[StagePoolClient | None] = []
+        deadline = time.monotonic() + stage_init_timeout
+        try:
+            for offset in range(0, len(plans), first.dp_size):
+                members = plans[offset : offset + first.dp_size]
+                group_id = next(
+                    (member.dp_group_id for member in members if member.dp_group_id is not None),
+                    f"omni/s{stage_id}/dp{offset // first.dp_size}",
+                )
+                group = DiffusionCohort(stage_id, group_id=group_id)
+                groups.append(group)
+                remaining = deadline - time.monotonic() if stage_init_timeout > 0 else stage_init_timeout
+                if stage_init_timeout > 0 and remaining <= 0:
+                    raise TimeoutError("Diffusion cohort startup deadline expired")
+                diffusion_cfg = getattr(members[0].stage_cfg, "diffusion_config", members[0].stage_cfg)
+                dlo_enabled = bool(
+                    getattr(diffusion_cfg, "enable_distributed_layerwise_offload", False)
+                    or getattr(diffusion_cfg, "enable_submodule_offload", False)
+                    or getattr(diffusion_cfg, "host_weight_runtime_mode", "disabled") != "disabled"
+                )
+                recipes[(stage_id, group_id)] = _CohortLaunchRecipe(
+                    stage_id=stage_id,
+                    group_id=group_id,
+                    plans=tuple(members),
+                    stage_init_timeout=stage_init_timeout,
+                    dlo_enabled=dlo_enabled,
+                )
+                with host_memory_guard(
+                    self._model,
+                    len(members),
+                    effective_copies=1.0 if dlo_enabled else None,
+                ):
+                    clients.extend(group.start(members, spawn, self._init_cancelled, remaining))
+        except BaseException:
+            for group in groups:
+                group.shutdown()
+            raise
+        return clients
+
+    def recover_diffusion_cohort(
+        self,
+        stage_id: int,
+        failed_group: DiffusionCohort,
+        next_generation: int,
+    ) -> tuple[DiffusionCohort, list[StagePoolClient]]:
+        """Spawn a replacement cohort generation for a retired local diffusion group."""
+        recipes = getattr(self, "_diffusion_cohort_recipes", {})
+        recipe = recipes.get((stage_id, failed_group.group_id))
+        if recipe is None:
+            raise RuntimeError(f"No launch recipe registered for stage {stage_id} cohort {failed_group.group_id!r}")
+        rebuilt_plans = next_generation_plans(recipe.plans, next_generation)
+        new_group = DiffusionCohort(stage_id, group_id=recipe.group_id, generation=next_generation)
+
+        def spawn(plan: ReplicaInitPlan, spec: BootstrapSpec) -> Any:
+            return self._spawn_diffusion_cohort_member(stage_id, recipe.stage_init_timeout, plan, spec)
+
+        try:
+            with host_memory_guard(
+                self._model,
+                len(rebuilt_plans),
+                effective_copies=1.0 if recipe.dlo_enabled else None,
+            ):
+                raw_clients = new_group.start(rebuilt_plans, spawn, self._init_cancelled, recipe.stage_init_timeout)
+            new_clients = [client for client in raw_clients if client is not None]
+            if len(new_clients) != len(rebuilt_plans):
+                raise RuntimeError(f"Recovered stage {stage_id} cohort {recipe.group_id!r} missing clients")
+            return new_group, new_clients
+        except Exception as exc:
+            new_group.shutdown()
+            if new_group.has_pending_exits:
+                raise UnconfirmedCohortExitError(new_group) from exc
+            raise
+
     def _initialize_local_diffusion_replica(
         self,
         plan: ReplicaInitPlan,
@@ -1539,12 +1787,7 @@ class StageRuntime:
         try:
             physical_devices = self._resolve_replica_physical_devices(plan.metadata.stage_id, plan.metadata.runtime_cfg)
             with stage_runtime_env(plan.metadata.stage_id, plan.metadata.runtime_cfg):
-                omni_conn_cfg, omni_from, omni_to = plan.omni_kv_connector
-                if omni_conn_cfg:
-                    if omni_from is None or omni_to is None:
-                        raise RuntimeError("Omni KV connector requires source and destination stages")
-                    inject_omni_kv_config(plan.stage_cfg, omni_conn_cfg, omni_from, omni_to)
-                inject_kv_stage_info(plan.stage_cfg, plan.metadata.stage_id, self._stage_configs)
+                self._prepare_diffusion_kv_connectors(plan)
                 if isinstance(plan.stage_cfg, BaseVllmOmniStageConfig):
                     inline_diffusion = plan.stage_cfg.stage_pipeline_config.inline_diffusion
                     custom_pipeline_args = getattr(
@@ -1650,6 +1893,7 @@ class StageRuntime:
                             else None
                         )
                     ),
+                    prefer_idle_replica=bool(self._diffusion_cohorts.get(plan.stage_id)),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
                 )
             )

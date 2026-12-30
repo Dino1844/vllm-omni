@@ -387,6 +387,7 @@ class HunyuanImage3Pipeline(
     DiffusionPipelineProfilerMixin,
     DenoiseProgressMixin,
 ):
+    independent_dp_backends: ClassVar = frozenset({"ep"})
     supports_step_execution: ClassVar[bool] = True
     supports_weight_reload: ClassVar[bool] = True
     supports_request_batch = False
@@ -397,6 +398,7 @@ class HunyuanImage3Pipeline(
     _dit_modules: ClassVar[list[str]] = ["model"]
     _encoder_modules: ClassVar[list[str]] = ["vision_model"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    _resident_modules: ClassVar[list[str]] = ["model.embed_tokens"]
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={

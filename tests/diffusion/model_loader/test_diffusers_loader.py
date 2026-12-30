@@ -707,6 +707,39 @@ def test_safetensors_name_filter_yields_only_selected_tensors(tmp_path, monkeypa
     ]
 
 
+def test_safetensors_runtime_filter_skips_mmap_owned_tensor_before_materialization(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "diffusion_pytorch_model.safetensors"
+    save_file(
+        {
+            "mmap.weight": torch.ones(2, 2),
+            "ordinary.weight": torch.full((2, 2), 2.0),
+        },
+        checkpoint,
+    )
+    loader = DiffusersPipelineLoader(
+        LoadConfig(),
+        _loader_config(
+            parallel_config=SimpleNamespace(use_hsdp=False),
+            quantization_config=None,
+        ),
+    )
+    monkeypatch.setattr(
+        loader,
+        "_prepare_weights",
+        lambda *_args, **_kwargs: (tmp_path, [str(checkpoint)], True),
+    )
+    source = DiffusersPipelineLoader.ComponentSource(
+        model_or_path=str(tmp_path),
+        subfolder=None,
+        revision=None,
+        prefix="transformer.",
+    )
+
+    weights = list(loader._get_weights_iterator(source, weight_name_filter=lambda name: name.endswith("mmap.weight")))
+
+    assert [name for name, _tensor in weights] == ["transformer.ordinary.weight"]
+
+
 def test_safetensors_directory_source_selects_model_file_from_package_root(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,

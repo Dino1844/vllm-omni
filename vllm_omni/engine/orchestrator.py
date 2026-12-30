@@ -110,6 +110,7 @@ from vllm_omni.tracing import RequestTrace
 
 if TYPE_CHECKING:
     from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+    from vllm_omni.engine.cohort_controller import DiffusionCohortController
     from vllm_omni.engine.stage_client import StagePoolClient
 
 logger = init_logger(__name__)
@@ -490,6 +491,7 @@ class OrchestratorBase:
     # Class-level defaults so tests that bypass __init__ via object.__new__
     # don't AttributeError when transfer / counter emit paths access them.
     weight_sharing: SharingRuntime | None = None
+    _cohorts: DiffusionCohortController | None = None
     _shared_requests: SharedRequestQueue | None = None
     _running_counter: OmniRequestCounter | None = None
     _engines_waiting_counter: OmniRequestCounter | None = None
@@ -516,6 +518,7 @@ class OrchestratorBase:
         async_chunk: bool = False,
         pd_config: dict[str, Any] | None = None,
         membership_controller: MembershipController | None = None,
+        cohort_controller: DiffusionCohortController | None = None,
         running_counter: OmniRequestCounter | None = None,
         engines_waiting_counter: OmniRequestCounter | None = None,
         transfer_emitter: Any = None,
@@ -527,6 +530,7 @@ class OrchestratorBase:
         dit_load_aware_config: list[dict[str, Any]] | None = None,
     ) -> None:
         self.tracer = tracer
+        self._failing_coupled_requests: set[str] = set()
         self.request_async_queue = request_async_queue
         self.output_async_queue = output_async_queue
         self.rpc_async_queue = rpc_async_queue
@@ -588,6 +592,7 @@ class OrchestratorBase:
             self._dit_load_fail_count: dict[tuple[int, int], int] = {}
 
         self._membership = membership_controller
+        self._cohorts = cohort_controller
 
     def _init_metrics_state(
         self,
@@ -757,7 +762,7 @@ class OrchestratorBase:
                     # through to independent pool shutdown after a failed close.
                     self._stages_shutdown = True
             else:
-                self._shutdown_stages()
+                await self._shutdown_stages()
 
             loop = asyncio.get_running_loop()
             pending = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task() and not t.done()]
@@ -830,6 +835,32 @@ class OrchestratorBase:
     # ---- Request handling ----
 
     async def _request_handler(self) -> None:
+        if self._cohorts is None:
+            await self._read_request_messages()
+            return
+
+        health_checks: asyncio.Queue[CollectiveRPCRequestMessage] = asyncio.Queue()
+
+        async def process_health_checks() -> None:
+            while True:
+                await self._handle_collective_rpc(await health_checks.get())
+
+        tasks = (
+            asyncio.create_task(self._read_request_messages(health_checks), name="orchestrator-request-reader"),
+            asyncio.create_task(process_health_checks(), name="orchestrator-cohort-health"),
+        )
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _read_request_messages(
+        self, health_checks: asyncio.Queue[CollectiveRPCRequestMessage] | None = None
+    ) -> None:
         """Read messages from the main thread via request_async_queue."""
         while True:
             msg = await self.request_async_queue.get()
@@ -849,7 +880,15 @@ class OrchestratorBase:
             if msg_type == "abort":
                 await self._handle_abort(msg)
             elif msg_type == "collective_rpc":
-                await self._handle_collective_rpc(msg)
+                if (
+                    health_checks is not None
+                    and self._cohorts is not None
+                    and msg.method == "check_health"
+                    and self._cohorts.targets_cohort(msg.stage_ids)
+                ):
+                    health_checks.put_nowait(msg)
+                else:
+                    await self._handle_collective_rpc(msg)
             elif isinstance(msg, RegisterRemoteReplicaMessage):
                 if self._membership is not None:
                     await self._membership.handle_register(msg.stage_id, msg.replica_id)
@@ -972,7 +1011,9 @@ class OrchestratorBase:
             for output_msg in abort_outputs:
                 await self.output_async_queue.put(output_msg)
 
-    async def _abort_request_ids(self, request_ids: list[str]) -> list[OutputMessage]:
+    async def _abort_request_ids(
+        self, request_ids: list[str], *, ignore_dead_replicas: bool = False
+    ) -> list[OutputMessage]:
         """Forward abort requests to all stage pools.
 
         Collects final-stage AR abort outputs (partial tokens) while request
@@ -983,7 +1024,7 @@ class OrchestratorBase:
             return []
         abort_outputs: list[OutputMessage] = []
         for pool in self.stage_pools:
-            stage_outputs = await pool.abort_requests(request_ids) or []
+            stage_outputs = await pool.abort_requests(request_ids, ignore_dead_replicas=ignore_dead_replicas) or []
             if bool(getattr(pool, "final_output", False)) and getattr(pool, "stage_type", None) != "diffusion":
                 final_output_type = getattr(pool.stage_client, "final_output_type", None) or "text"
                 for orch_req_id, request_output in stage_outputs:
@@ -1079,6 +1120,21 @@ class OrchestratorBase:
                     continue
                 target_pools.append(self.stage_pools[lid])
 
+        try:
+            if self._cohorts is not None:
+                self._cohorts.validate_control(method, [pool.stage_id for pool in target_pools])
+        except NotImplementedError as exc:
+            rejected_ids = [pool.stage_id for pool in target_pools for _ in range(max(1, pool.num_replicas))]
+            await self.rpc_async_queue.put(
+                CollectiveRPCResultMessage(
+                    rpc_id=rpc_id,
+                    method=method,
+                    stage_ids=rejected_ids,
+                    results=[{"supported": False, "error": str(exc)} for _ in rejected_ids],
+                )
+            )
+            return
+
         if method in ("reload_weights", "reset_weights"):
             targets = {pool.stage_id for pool in target_pools}
             for pool in self.stage_pools:
@@ -1098,6 +1154,15 @@ class OrchestratorBase:
         results: list[Any] = []
         stage_ids: list[int] = []
         for pool in target_pools:
+            if pool.is_stage_unavailable:
+                stage_ids.append(pool.stage_id)
+                results.append(
+                    {
+                        "supported": False,
+                        "error": f"StageUnavailableError: Diffusion stage {pool.stage_id} is unavailable",
+                    }
+                )
+                continue
             clear_sender = pool.stage_type != "diffusion" and (
                 method in ("reset_mm_cache", "sleep", "release_kv_cache_memory")
                 or (method == "pause_scheduler" and kwargs.get("clear_cache", args[1] if len(args) > 1 else True))
@@ -1624,6 +1689,7 @@ class OrchestratorBase:
                         return
                     raw_terminal_request_ids: set[str] = set()
 
+                    source = pool.clients[replica_id]
                     # Shared catch so a dead replica on either poll path is
                     # evicted rather than tearing down every stage (#4285).
                     try:
@@ -1638,6 +1704,8 @@ class OrchestratorBase:
 
                             if not is_diffusion_request_started_output(diffusion_output):
                                 diffusion_output = await pool.process_diffusion_output(diffusion_output)
+                                if pool.clients[replica_id] is not source:
+                                    continue
                                 pool.record_output_timestamps([diffusion_output])
                             processed = [diffusion_output]
                         else:
@@ -1651,7 +1719,8 @@ class OrchestratorBase:
                     except asyncio.CancelledError:
                         raise
                     except EngineDeadError as e:
-                        await self._handle_dead_replica(stage_id, replica_id, e)
+                        if pool.clients[replica_id] is source:
+                            await self._handle_dead_replica(stage_id, replica_id, e)
                         continue
                     except Exception:
                         if self._shutdown_event.is_set():
@@ -1686,7 +1755,7 @@ class OrchestratorBase:
         task churn) is removed. Diffusion stages keep their nowait-poll contract
         via a per-pool poller task feeding the same queue.
         """
-        ready_q: asyncio.Queue[tuple[float, str, int, int, Any]] = asyncio.Queue()
+        ready_q: asyncio.Queue[tuple[float, str, int, int, Any, Any]] = asyncio.Queue()
         readers: dict[tuple[int, int], tuple[asyncio.Task, Any]] = {}
         pollers: dict[int, asyncio.Task] = {}
         reaped: list[asyncio.Task] = []
@@ -1705,33 +1774,34 @@ class OrchestratorBase:
                     if raw_outputs is None:
                         await asyncio.sleep(0.001)
                         continue
-                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs))
+                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, client, raw_outputs))
                     self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
 
         async def _diffusion_poller(stage_id: int, pool: StagePool) -> None:
             try:
                 while not self._shutdown_event.is_set():
                     got = False
                     for replica_id in pool.available_replica_ids():
+                        client = pool.clients[replica_id]
                         try:
                             output = pool.poll_diffusion_output(replica_id)
                         except EngineDeadError as e:
-                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
                             continue
                         if output is None:
                             continue
-                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, output))
+                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, client, output))
                         self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
                         got = True
                     await asyncio.sleep(0 if got else 0.001)
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, None, e))
 
         def _reconcile_readers() -> None:
             """Track available replicas: spawn/reap LLM readers and diffusion pollers.
@@ -1770,27 +1840,13 @@ class OrchestratorBase:
                     key = (stage_id, replica_id)
                     live.add(key)
                     existing = readers.get(key)
-                    if existing is None:
-                        readers[key] = (
-                            asyncio.create_task(
-                                _llm_replica_reader(stage_id, replica_id, client),
-                                name=f"orch-reader-s{stage_id}r{replica_id}",
-                            ),
-                            client,
-                        )
-                        continue
-                    if existing[0].done():
-                        # The reader exited, which means it already queued its
-                        # failure. Leave the slot alone until the dispatcher
-                        # handles that error and evicts the replica; respawning
-                        # now just re-raises the same error against the same
-                        # dead client and queues a duplicate eviction.
-                        continue
-                    if existing[1] is client:
-                        continue
-                    # Client swapped underneath us: retire the old reader.
-                    existing[0].cancel()
-                    reaped.append(existing[0])
+                    if existing is not None:
+                        # A finished reader already queued its failure. Wait for
+                        # dispatch only while the same client occupies the slot.
+                        if existing[1] is client:
+                            continue
+                        existing[0].cancel()
+                        reaped.append(existing[0])
                     readers[key] = (
                         asyncio.create_task(
                             _llm_replica_reader(stage_id, replica_id, client),
@@ -1865,13 +1921,18 @@ class OrchestratorBase:
                     if not done:
                         self._orch_monitor.note_loop(idle=True)
                     continue
-                enqueued_at, kind, stage_id, replica_id, payload = pending_get.result()
+                enqueued_at, kind, stage_id, replica_id, source, payload = pending_get.result()
                 pending_get = None
                 dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
                 # Record the queue after dequeue so the gauge reflects work
                 # still waiting for dispatch rather than producer-side depth.
                 self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
 
+                # A slot can be reused while an old output or death notice is
+                # queued. Only the client that produced it may affect that slot.
+                pool = self.stage_pools[stage_id]
+                if replica_id >= 0 and pool.clients[replica_id] is not source:
+                    continue
                 if kind == "error":
                     # replica_id < 0 means the failure was raised by a poller
                     # task itself rather than attributed to one replica, so
@@ -1902,12 +1963,13 @@ class OrchestratorBase:
                 raw_terminal_request_ids: set[str] = set()
                 try:
                     if kind == "diffusion":
-                        pool = self.stage_pools[stage_id]
                         if self._absorb_diffusion_metrics(stage_id, replica_id, payload):
                             self._orch_monitor.note_loop(idle=False)
                             continue
                         if not is_diffusion_request_started_output(payload):
                             payload = await pool.process_diffusion_output(payload)
+                            if pool.clients[replica_id] is not source:
+                                continue
                             pool.record_output_timestamps([payload])
                         processed = [payload]
                     else:
@@ -1917,7 +1979,7 @@ class OrchestratorBase:
                 except asyncio.CancelledError:
                     raise
                 except EngineDeadError as e:
-                    if replica_id in self.stage_pools[stage_id].live_replica_ids():
+                    if pool.clients[replica_id] is source:
                         await self._handle_dead_replica(stage_id, replica_id, e)
                     _reconcile_readers()
                     continue
@@ -1974,6 +2036,11 @@ class OrchestratorBase:
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
         for output in outputs:
+            if self._failing_coupled_requests and (
+                output.request_id in self._failing_coupled_requests
+                or self._cfg_tracker.get_parent_id(output.request_id) in self._failing_coupled_requests
+            ):
+                continue
             req_state = self.request_states.get(output.request_id)
             if req_state is None:
                 logger.warning(
@@ -2125,6 +2192,61 @@ class OrchestratorBase:
         )
         self._prom_metrics.set_stage_waiting_requests(stage_id, total)
 
+    async def _fail_coupled_requests(
+        self, stage_id: int, request_ids: list[str], reason: str, *, before_registration: bool = False
+    ) -> None:
+        parents = (self._cfg_tracker.get_parent_id(request_id) or request_id for request_id in request_ids)
+        claimed = [
+            request_id
+            for request_id in dict.fromkeys(parents)
+            if (before_registration or request_id in self.request_states)
+            and request_id not in self._failing_coupled_requests
+        ]
+        self._failing_coupled_requests.update(claimed)
+        try:
+            for request_id in claimed:
+                await self.output_async_queue.put(
+                    ErrorMessage(
+                        error=reason,
+                        fatal=False,
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+                        error_type="StageUnavailableError",
+                        request_id=request_id,
+                        stage_id=stage_id,
+                    )
+                )
+            await self._cleanup_request_ids(
+                claimed,
+                abort=True,
+                release_owners=True,
+                trace_error="engine_dead",
+                ignore_dead_replicas=True,
+            )
+        finally:
+            self._failing_coupled_requests.difference_update(claimed)
+
+    async def _fail_coupled_stage(
+        self, stage_id: int, reason: str, failed_request_id: str | None, *, replica_id: int
+    ) -> None:
+        assert self._cohorts is not None
+        pool = self.stage_pools[stage_id]
+        members, affected = self._cohorts.retire_member_group(stage_id, replica_id, reason)
+        request_ids = [failed_request_id] if failed_request_id is not None else []
+        if members:
+            if pool.is_stage_unavailable:
+                affected.extend(req for req, state in self.request_states.items() if stage_id in state.stage_submit_ts)
+            request_ids.extend(
+                req
+                for req in affected
+                if (state := self.request_states.get(req)) is not None and stage_id not in state.finished_stage_ids
+            )
+            logger.error("[Orchestrator] Stage %d lost diffusion replicas %s: %s", stage_id, members, reason)
+            for member in members:
+                self._remove_stage_replica_metrics(stage_id, member)
+        await self._fail_coupled_requests(stage_id, request_ids, reason)
+        for member in members:
+            await self._invalidate_dit_load(stage_id, member)
+
     async def _handle_dead_replica(
         self,
         stage_id: int,
@@ -2146,6 +2268,11 @@ class OrchestratorBase:
             self.weight_sharing.fail(f"stage {stage_id}, replica {replica_id}: {error}")
             raise RuntimeError("shared-weight stage failed; terminating the sharing group") from error
         pool = self.stage_pools[stage_id]
+        if self._cohorts is not None and self._cohorts.owns_stage(stage_id):
+            await self._fail_coupled_stage(
+                stage_id, str(error) or "Coupled diffusion worker died", failed_request_id, replica_id=replica_id
+            )
+            return
         logger.error(
             "[Orchestrator] Stage-%s replica-%s is dead; evicting it and failing its in-flight requests: %s",
             stage_id,
@@ -2196,7 +2323,7 @@ class OrchestratorBase:
                 trace_error="engine_dead",
             )
 
-    async def _fail_request_dead_stage(self, req_id: str, stage_id: int) -> None:
+    async def _fail_request_dead_stage(self, req_id: str, stage_id: int, *, before_registration: bool = False) -> None:
         """Fail one request whose target stage has no live replica (#4285).
 
         Used at dispatch sites so a fully dead stage fails just that request
@@ -2205,6 +2332,11 @@ class OrchestratorBase:
         and bindings across every stage pool; it is a no-op for a request that
         was never registered.
         """
+        if self._cohorts is not None and self._cohorts.owns_stage(stage_id):
+            await self._fail_coupled_requests(
+                stage_id, [req_id], f"Stage-{stage_id} has no live replica", before_registration=before_registration
+            )
+            return
         logger.error(
             "[Orchestrator] req=%s: stage-%d has no live replica; failing the request",
             req_id,
@@ -2323,6 +2455,13 @@ class OrchestratorBase:
             # poll catches up. Evict before failing this request, since its
             # cleanup may otherwise try to abort the already-dead engine.
             pool = self.stage_pools[stage_id]
+            if self._cohorts is not None and self._cohorts.owns_stage(stage_id):
+                dead_replica = pool.get_bound_replica_id(dispatch_req_id or req_id)
+                if dead_replica is None:
+                    await self._fail_coupled_requests(stage_id, [req_id], str(e))
+                else:
+                    await self._handle_dead_replica(stage_id, dead_replica, e, failed_request_id=req_id)
+                return False
             dead_replica = pool.get_bound_replica_id(dispatch_req_id or req_id)
             req_state = self.request_states.get(req_id)
             pinned_replica = None
@@ -2407,6 +2546,7 @@ class OrchestratorBase:
         abort: bool = False,
         release_owners: bool = False,
         trace_error: str | None = None,
+        ignore_dead_replicas: bool = False,
     ) -> list[OutputMessage]:
         """Release pool bindings and logical request state for the given ids.
 
@@ -2456,7 +2596,7 @@ class OrchestratorBase:
                     cleanup_ids.append(cid)
         abort_outputs: list[OutputMessage] = []
         if abort:
-            abort_outputs = await self._abort_request_ids(cleanup_ids)
+            abort_outputs = await self._abort_request_ids(cleanup_ids, ignore_dead_replicas=ignore_dead_replicas)
         self._release_request_bindings(cleanup_ids)
         self._release_stage_transfer_resources(cleanup_ids)
         for request_id in cleanup_ids:
@@ -4337,7 +4477,7 @@ class OrchestratorBase:
 
     # ---- Shutdown / lifecycle ----
 
-    def _shutdown_stages(self) -> None:
+    async def _shutdown_stages(self) -> None:
         """Shutdown all stage pools."""
         if self._stages_shutdown:
             return
@@ -4348,7 +4488,11 @@ class OrchestratorBase:
                 self._stat_logger.remove_stage_post_warmup_memory(engine_idx=engine_idx)
         total = sum(pool.live_num_replicas for pool in self.stage_pools)
         logger.info("[Orchestrator] Shutting down all %d client(s)", total)
+        if self._cohorts is not None:
+            await self._cohorts.shutdown_async()
         for pool in self.stage_pools:
+            if self._cohorts is not None and self._cohorts.owns_stage(pool.stage_id):
+                continue
             for replica_id in pool.live_replica_ids():
                 pool.shutdown_replica(replica_id)
 
@@ -4428,13 +4572,24 @@ class Orchestrator(OrchestratorBase):
             return False
         return True
 
-    async def _fail_if_cannot_submit(self, req_id: str, stage_id: int, *, is_run_request: bool) -> bool:
-        """Fail the request if it can't be submitted to `stage_id`; return whether it failed."""
-        if not self.stage_pools[stage_id].live_replica_ids():
+    async def _fail_if_cannot_submit(
+        self, req_id: str, stage_id: int, *, is_run_request: bool, requested_replica_id: int | None
+    ) -> bool:
+        """Validate stage admission and reserve a caller-selected replica before registration."""
+        pool = self.stage_pools[stage_id]
+        if requested_replica_id is not None and not pool.is_stage_unavailable:
+            try:
+                pool.reserve_requested_replica(req_id, requested_replica_id)
+            except OmniClientError as exc:
+                await self._fail_request_client_error(
+                    req_id, stage_id, str(exc), status_code=exc.status_code, error_type=exc.error_type
+                )
+                return True
+        if not pool.live_replica_ids():
             # The stage lost all replicas between the HTTP-layer errored check and
             # dispatch. Request-state cleanup is a no-op before registration,
             # but binding cleanup still releases any explicit-route reservation.
-            await self._fail_request_dead_stage(req_id, stage_id)
+            await self._fail_request_dead_stage(req_id, stage_id, before_registration=True)
             return True
         if is_run_request and self.async_chunk:
             await self._fail_request_client_error(
@@ -4452,19 +4607,9 @@ class Orchestrator(OrchestratorBase):
         except ValueError as exc:
             await self._fail_request_client_error(req_id, receiver_stage_id, str(exc))
             return
-        if msg.requested_replica_id is not None:
-            try:
-                self.stage_pools[receiver_stage_id].reserve_requested_replica(req_id, msg.requested_replica_id)
-            except OmniClientError as exc:
-                await self._fail_request_client_error(
-                    req_id,
-                    receiver_stage_id,
-                    str(exc),
-                    status_code=exc.status_code,
-                    error_type=exc.error_type,
-                )
-                return
-        if await self._fail_if_cannot_submit(req_id, receiver_stage_id, is_run_request=True):
+        if await self._fail_if_cannot_submit(
+            req_id, receiver_stage_id, is_run_request=True, requested_replica_id=msg.requested_replica_id
+        ):
             return
 
         # TODO (Alex): Current run requests always end at the last stage, but this should
@@ -4555,20 +4700,12 @@ class Orchestrator(OrchestratorBase):
         # Before registration, only the submission message owns the artifact
         # dirs; state-based failure cleanup cannot find them yet.
         artifact_dirs = msg.request_artifact_dirs or []
-        if msg.requested_replica_id is not None:
-            try:
-                self.stage_pools[stage_id].reserve_requested_replica(request_id, msg.requested_replica_id)
-            except OmniClientError as exc:
-                cleanup_request_artifact_dirs(artifact_dirs)
-                await self._fail_request_client_error(
-                    request_id,
-                    stage_id,
-                    str(exc),
-                    status_code=exc.status_code,
-                    error_type=exc.error_type,
-                )
-                return
-        if await self._fail_if_cannot_submit(request_id, stage_id, is_run_request=msg.yield_stage_id is not None):
+        if await self._fail_if_cannot_submit(
+            request_id,
+            stage_id,
+            is_run_request=msg.yield_stage_id is not None,
+            requested_replica_id=msg.requested_replica_id,
+        ):
             cleanup_request_artifact_dirs(artifact_dirs)
             return
 

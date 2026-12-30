@@ -34,8 +34,9 @@ from pydantic import ValidationError
 from pytest_mock import MockerFixture
 from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import GracefulHTTPError, VLLMValidationError
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import SamplingParams
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -5919,6 +5920,21 @@ def test_api_server_create_speech_engine_error_response_includes_request_and_sta
         '"code":500,"request_id":"speech-req-1","error_stage_id":1}}'
     )
     terminate_mock.assert_called_once()
+
+
+def test_diffusion_speech_stage_failure_keeps_status(mocker: MockerFixture):
+    engine = mocker.MagicMock(default_sampling_params_list=[OmniDiffusionSamplingParams()])
+    engine.generate.side_effect = GracefulHTTPError("coupled worker exited", HTTPStatus.SERVICE_UNAVAILABLE)
+    handler = OmniOpenAIServingSpeech.for_diffusion(
+        diffusion_engine=engine, model_name="test-model", stage_configs=omnivoice_diffusion_stage_configs()
+    )
+    app = _make_api_server_request(handler).app
+    app.state.args = SimpleNamespace(log_error_stack=False)
+    init_exception_handler(app)
+    app.add_api_route("/v1/audio/speech", api_server_module.create_speech, methods=["POST"])
+    response = TestClient(app).post("/v1/audio/speech", json={"input": "Hello"})
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["message"] == "coupled worker exited"
 
 
 def test_omni_engine_error_handler_includes_request_and_stage_id(mocker: MockerFixture):

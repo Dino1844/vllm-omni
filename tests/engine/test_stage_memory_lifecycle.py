@@ -326,7 +326,7 @@ async def test_shutdown_removes_memory_snapshots(lifecycle, monkeypatch, shutdow
 
         monkeypatch.setattr(env.clients[0], "shutdown", fail_shutdown)
 
-    env.orchestrator._shutdown_stages()
+    await env.orchestrator._shutdown_stages()
     assert env.values(0) == (None, None)
     assert env.values(1) == (None, None)
     # A recreated logger reuses these families in the same process. An
@@ -339,7 +339,7 @@ async def test_shutdown_removes_memory_snapshots(lifecycle, monkeypatch, shutdow
     )
     assert env.values(0) == (None, None)
     assert env.values(1) == (None, None)
-    env.orchestrator._shutdown_stages()
+    await env.orchestrator._shutdown_stages()
     await env.orchestrator.publish_stage_post_warmup_memory()
     assert [client.calls for client in env.clients] == [1, 1]
     assert env.values(0) == (None, None)
@@ -353,7 +353,7 @@ async def test_shutdown_discards_pending_memory_reply(lifecycle):
     task = asyncio.create_task(env.orchestrator._publish_replica_post_warmup_memory(0, 0, client))
     try:
         await asyncio.wait_for(client.started.wait(), timeout=2)
-        env.orchestrator._shutdown_stages()
+        await env.orchestrator._shutdown_stages()
     finally:
         client.release.set()
         await task

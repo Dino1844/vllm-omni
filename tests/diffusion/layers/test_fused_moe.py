@@ -83,6 +83,23 @@ class TestSetForwardContextDPMetadata:
         assert mock_ctx.dp_metadata is not None
         assert mock_ctx.dp_metadata.num_tokens_across_dp_cpu.tolist() == [1024, 1025]
 
+
+def test_empty_expert_warmup_creates_zero_token_dp_context(mocker):
+    """Independent EP warmup must initialize vLLM DP metadata for empty rows."""
+    import vllm_omni.diffusion.layers.fused_moe as fused_moe
+
+    order = SimpleNamespace(traverse=lambda: nullcontext())
+    runner = mocker.MagicMock()
+    hidden = torch.empty((0, 8), dtype=torch.bfloat16)
+    logits = torch.empty((0, 4), dtype=torch.float32)
+    config = object()
+    set_context = mocker.patch.object(fused_moe._vllm_fc, "set_forward_context", return_value=nullcontext())
+
+    fused_moe.run_empty_experts(order, {runner: (hidden, logits)}, config)
+
+    set_context.assert_called_once_with(None, config, num_tokens=0)
+    runner.assert_called_once_with(hidden_states=hidden, router_logits=logits)
+
     def test_keeps_existing_dp_metadata(self, mocker):
         import vllm_omni.diffusion.layers.fused_moe as fused_moe
 
@@ -97,6 +114,35 @@ class TestSetForwardContextDPMetadata:
 
         assert mock_ctx.dp_metadata is existing_metadata
         mock_all_gather.assert_not_called()
+
+    def test_uses_all_gather_into_tensor_when_single_is_unavailable(self, mocker, monkeypatch):
+        import vllm_omni.diffusion.layers.fused_moe as fused_moe
+
+        mock_ctx = mocker.MagicMock()
+        mock_ctx.dp_metadata = None
+        fake_group = mocker.MagicMock()
+        fake_group.world_size = 2
+        fake_group.cpu_group = object()
+
+        def _all_gather_into_tensor(output, local, group):
+            assert group is fake_group.cpu_group
+            output[0], output[1] = local[0], local[0] + 1
+
+        mocker.patch.object(fused_moe._vllm_fc, "is_forward_context_available", return_value=True)
+        mocker.patch.object(fused_moe._vllm_fc, "get_forward_context", return_value=mock_ctx)
+        mocker.patch.object(fused_moe._vllm_ps, "_DP", fake_group, create=True)
+        monkeypatch.delattr(fused_moe.torch.distributed, "all_gather_single", raising=False)
+        monkeypatch.setattr(
+            fused_moe.torch.distributed,
+            "all_gather_into_tensor",
+            _all_gather_into_tensor,
+            raising=False,
+        )
+
+        fused_moe._set_forward_context_dp_metadata(1024)
+
+        assert mock_ctx.dp_metadata is not None
+        assert mock_ctx.dp_metadata.num_tokens_across_dp_cpu.tolist() == [1024, 1025]
 
 
 class TestFusedMoEFactory:
@@ -242,7 +288,7 @@ def test_independent_ep_preserves_gate_dtype_and_rejects_changed_collectives(mon
     monkeypatch.setattr(moe._vllm_ps, "get_dp_group", lambda: group)
     monkeypatch.setattr(moe._vllm_ps, "get_ep_group", lambda: group)
     omni = SimpleNamespace(cpu_group=object(), ranks=[0, 1])
-    monkeypatch.setattr(moe._vllm_fc, "set_forward_context", lambda *args: nullcontext())
+    monkeypatch.setattr(moe._vllm_fc, "set_forward_context", lambda *args, **kwargs: nullcontext())
     calls = []
 
     class Runner(nn.Module):
@@ -312,6 +358,10 @@ def test_independent_ep_preserves_gate_dtype_and_rejects_changed_collectives(mon
             first(inputs["hidden_states"], inputs["router_logits"])
             last(inputs["hidden_states"], router_logits=inputs["router_logits"])
         assert len(calls) == 5
+        with moe.check_expert_forward(order, empty):
+            first(empty[first][0], empty[first][1])
+            last(empty[last][0], empty[last][1])
+        assert len(calls) == 7
     pipe.other = Runner()
     with pytest.raises(ValueError, match="each native MoE runner once"):
         moe.prepare_expert_inputs(pipe, pipe.decoder, omni)

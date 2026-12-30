@@ -223,7 +223,9 @@ def build_checkpoint_source_plan(
     if not callable(remap_fn):
         remap_fn = None
     component_remaps = _component_remaps(encoder_modules)
-    planned_source_prefixes = _planned_source_prefixes(sources, (*dit_modules, *encoder_modules))
+    planned_source_prefixes = _planned_source_prefixes(
+        sources, (*dit_modules, *encoder_modules), model_path=model_path
+    )
     source_maps: list[tuple[int | None, _SourceBindings]] = []
     indexed_keys = 0
 
@@ -311,6 +313,7 @@ def _collect_required_component_tensors(
 def _planned_source_prefixes(
     sources: Sequence[object],
     component_modules: Sequence[tuple[str, nn.Module]],
+    model_path: str | None = None,
 ) -> frozenset[str]:
     """Identify component sources that the checkpoint-mmap plan owns completely."""
     if not sources:
@@ -318,6 +321,21 @@ def _planned_source_prefixes(
 
     expected = frozenset(f"{component_name}." for component_name, _ in component_modules)
     available = {getattr(source, "prefix", "") for source in sources}
+    # A root checkpoint source can own a single runtime component when its
+    # keys retain the component name. The ordinary loader filters the planned
+    # runtime names before materializing tensors from that root source.
+    root_source_is_local = any(
+        os.path.isdir(os.fspath(getattr(source, "model_or_path", "")))
+        for source in sources
+        if getattr(source, "prefix", "") == ""
+    )
+    if (
+        "" in available
+        and len(sources) == 1
+        and len(component_modules) == 1
+        and (model_path is not None or root_source_is_local)
+    ):
+        return frozenset({""})
     missing = sorted(expected - available)
     if missing:
         raise _PlanIncompatibleError(

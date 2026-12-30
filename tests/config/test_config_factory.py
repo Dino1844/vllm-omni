@@ -488,6 +488,38 @@ class TestStageConfigFactory:
 
         assert configs[0]["runtime"]["devices"] == "0,1,2,3"
 
+    def test_diffusion_mode_preserves_positional_config_arguments(self):
+        from vllm_omni.engine.arg_utils import OrchestratorArgs
+
+        parallel = DiffusionParallelConfig(1, 1, 2)
+        assert parallel.tensor_parallel_size == 2
+        assert parallel.diffusion_dp_mode == "wave"
+        for config in (DiffusionParallelConfig, StageDeployConfig, OrchestratorArgs):
+            assert next(f for f in fields(config) if f.name == "diffusion_dp_mode").kw_only
+
+    @pytest.mark.parametrize("mode", [None, "wave"])
+    def test_generic_diffusion_nested_deploy_parallel_config(self, tmp_path, mode):
+        deploy = tmp_path / "deploy.yaml"
+        deploy.write_text(
+            """stages:
+  - stage_id: 0
+    parallel_config:
+      diffusion_dp_mode: cross_engine
+      data_parallel_size: 2
+      use_hsdp: true
+      hsdp_data_parallel: true
+      hsdp_shard_size: 2
+"""
+        )
+        overrides = {"diffusion_dp_mode": mode} if mode else {}
+        stage = StageConfigFactory.create_typed_default_diffusion(
+            "generic-diffusion", overrides, deploy_config_path=str(deploy)
+        ).stage_configs[0]
+        assert stage.parallel_config.diffusion_dp_mode == (mode or "cross_engine")
+        assert stage.parallel_config.use_hsdp and stage.parallel_config.hsdp_data_parallel
+        assert stage.parallel_config.hsdp_shard_size == stage.parallel_config.data_parallel_size == 2
+        assert stage.runtime_config.devices == "0,1"
+
     def test_per_stage_override_precedence(self):
         """Test that --stage-0-gpu-memory-utilization overrides global."""
         stage = StageConfig(stage_id=0, model_stage="thinker", input_sources=[])

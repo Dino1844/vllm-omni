@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -15,6 +16,34 @@ import torch.nn as nn
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.utils.torch_utils import record_tensors_on_stream
 from vllm_omni.platforms import current_omni_platform
+
+_NON_REQUEST_CONTEXT_FIELDS: frozenset[str] = frozenset(
+    {
+        "vllm_config",
+        "omni_diffusion_config",
+        "paged_kv_runtime",
+        "paged_kv_adapter",
+        "denoise_scope",
+        "attention_schedule",
+        "attention_sigma_schedule",
+        "attention_schedule_trace",
+    }
+)
+
+
+def _request_context_inputs(ctx: Any) -> tuple[Any, ...]:
+    """Collect request-scoped fields from ForwardContext, excluding config/runtime handles."""
+    if dataclasses.is_dataclass(ctx) and not isinstance(ctx, type):
+        return tuple(
+            getattr(ctx, field.name, None)
+            for field in dataclasses.fields(ctx)
+            if field.name not in _NON_REQUEST_CONTEXT_FIELDS
+        )
+    return (
+        getattr(ctx, "attn_metadata", None),
+        getattr(ctx, "ref_latent", None),
+        getattr(ctx, "direct_condition", None),
+    )
 
 
 def _is_compiled_module(module: nn.Module) -> bool:
@@ -79,8 +108,7 @@ def install_dp_forward_hooks(
             call.enter_context(current_omni_platform.stream(shared_stream))
             context_inputs = None
             if is_forward_context_available():
-                ctx = get_forward_context()
-                context_inputs = (ctx.attn_metadata, ctx.ref_latent, ctx.direct_condition)
+                context_inputs = _request_context_inputs(get_forward_context())
             record_tensors_on_stream((args, kwargs, context_inputs), shared_stream)
         call.enter_context(forward)
 
