@@ -20,6 +20,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.data_entry_keys import ASYNC_CHUNK_PREWARM_NS
 from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexStageRequestContext, DuplexStageSubmission
 from vllm_omni.engine.duplex.plugin import DuplexModelPlugin
@@ -58,6 +59,7 @@ class _FakePool:
     """Single-replica LLM pool that records the requests it is sent."""
 
     stage_type = "llm"
+    is_stage_unavailable = False
 
     def __init__(self, role: str, stage_client: Any = None) -> None:
         self.stage_client = stage_client if stage_client is not None else SimpleNamespace()
@@ -106,6 +108,7 @@ def _orchestrator(payload_func: Any = None, cls: type[Orchestrator] = Orchestrat
     code2wav_client = None if payload_func is None else _client(payload_func)
     orchestrator = object.__new__(cls)
     orchestrator.stage_pools = [_FakePool("sender"), _FakePool("receiver"), _FakePool("receiver", code2wav_client)]
+    orchestrator.stage_metadata = [make_stage_metadata(stage_id=i) for i in range(3)]
     orchestrator.async_chunk = True
     orchestrator.request_states = {}
     orchestrator._emit_tx_edge = lambda **_kwargs: None
@@ -266,6 +269,7 @@ async def test_prewarmed_native_stop_keeps_only_required_downstream_requests_ope
     orchestrator.replica_placement = None
     if stage_count == 4:
         orchestrator.stage_pools.append(_FakePool("receiver"))
+        orchestrator.stage_metadata.append(make_stage_metadata(stage_id=3))
     params = [SamplingParams(max_tokens=8, temperature=0, stop_token_ids=[7]) for _ in range(stage_count)]
     entry_request = build_engine_core_request_from_tokens(
         "req", {"prompt_token_ids": list(_TOKENS)}, params[0], resumable=entry_resumable

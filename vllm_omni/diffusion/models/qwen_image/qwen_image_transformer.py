@@ -1729,6 +1729,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
 
         return Transformer2DModelOutput(sample=output)
 
+    def map_checkpoint_weight_name(self, name: str) -> tuple[str, str | None]:
+        return _resolve_qwen_image_lookup_name(name.removeprefix("transformer."), self.stacked_params_mapping)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         stacked_params_mapping = list(self.stacked_params_mapping)
         # Expose packed shard mappings for LoRA handling of fused projections.
@@ -1744,10 +1747,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             original_name = name.removeprefix("transformer.")
-            lookup_name, shard_id = _resolve_qwen_image_lookup_name(
-                original_name,
-                stacked_params_mapping,
-            )
+            lookup_name, shard_id = self.map_checkpoint_weight_name(name)
 
             if lookup_name.endswith(".bias") and lookup_name not in params_dict:
                 continue

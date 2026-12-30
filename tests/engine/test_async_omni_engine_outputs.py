@@ -113,7 +113,7 @@ def test_fatal_error_message_surfaces_through_try_get_output(mocker: MockerFixtu
 
 
 def test_output_remains_on_shared_output_path(mocker: MockerFixture):
-    raw_queue = queue.Queue()
+    raw_queue: queue.Queue[OutputMessage] = queue.Queue()
     raw_queue.put_nowait(
         OutputMessage(
             request_id="shared-path-request",
@@ -142,7 +142,7 @@ def test_collective_rpc_preserves_request_queue_backpressure(mocker: MockerFixtu
     request_q = SignallingQueue()
     request_q.put("queue-is-full")
     request_q.put_attempted.clear()
-    rpc_q = queue.Queue()
+    rpc_q: queue.Queue[CollectiveRPCResultMessage] = queue.Queue()
     engine = object.__new__(AsyncOmniEngine)
     engine.request_queue = SimpleNamespace(sync_q=request_q)
     engine.rpc_output_queue = SimpleNamespace(sync_q=rpc_q)
@@ -194,7 +194,33 @@ def test_shutdown_does_not_race_runtime_cleanup_with_live_orchestrator(mocker: M
     engine._runtime.shutdown.assert_not_called()
 
 
-def test_shutdown_releases_runtime_after_orchestrator_stops(mocker: MockerFixture):
+@pytest.mark.parametrize(
+    ("coupled", "mp_replicas", "with_llm", "expected"),
+    [
+        (False, 1, False, 30.0),
+        (True, 0, False, 67.0),
+        (True, 1, False, 79.0),
+        (True, 2, False, 121.0),
+        (True, 1, True, 109.0),
+    ],
+)
+def test_shutdown_releases_runtime_after_orchestrator_stops(
+    mocker: MockerFixture, coupled, mp_replicas, with_llm, expected
+):
+    from vllm_omni.diffusion import stage_diffusion_client as client_module
+    from vllm_omni.engine.diffusion_cohort import DiffusionCohort
+    from vllm_omni.engine.stage_pool import StagePool
+    from vllm_omni.engine.stage_runtime import StageRuntime
+
+    mocker.patch.object(client_module.current_omni_platform, "is_npu", return_value=False)
+
+    def mp_client():
+        client = object.__new__(client_module.StageDiffusionClient)
+        client._proc_manager = SimpleNamespace(
+            distributed_executor_backend="mp", uses_multiproc=True, bootstrap_spec=None
+        )
+        return client
+
     engine = object.__new__(AsyncOmniEngine)
     engine._shutdown_called = False
     engine._weak_finalizer = None
@@ -204,12 +230,26 @@ def test_shutdown_releases_runtime_after_orchestrator_stops(mocker: MockerFixtur
     engine._correlated_rpc_client = mocker.MagicMock()
     engine.orchestrator_thread = mocker.MagicMock()
     engine.orchestrator_thread.is_alive.side_effect = [True, False]
-    engine._runtime = mocker.MagicMock()
+    runtime = engine._runtime = StageRuntime([], "test", None, stage_init_timeout=1, async_chunk=False)
+    runtime.stage_pools = [StagePool(0, [mp_client() for _ in range(mp_replicas)])]
+    shutdown = mocker.patch.object(runtime, "shutdown")
+    if coupled:
+        # Both cohort members drain in parallel. Ordinary MP replicas stop
+        # serially and each can take 30 + 10 + 2 seconds.
+        peers = [mp_client(), mp_client()]
+        runtime.stage_pools.append(StagePool(1, peers))
+        cohort = DiffusionCohort(1)
+        cohort._peers.update(enumerate(peers))
+        runtime._diffusion_cohorts[1] = [cohort]
+    if with_llm:
+        runtime.stage_pools.append(StagePool(2, SimpleNamespace(stage_type="llm")))
+    engine.cohort_controller = runtime.create_cohort_controller()
 
     engine.shutdown()
 
     engine.orchestrator_thread.join.assert_called_once()
-    engine._runtime.shutdown.assert_called_once_with()
+    assert engine.orchestrator_thread.join.call_args.kwargs["timeout"] == expected
+    shutdown.assert_called_once_with()
 
 
 def test_shutdown_defers_runtime_release_until_live_orchestrator_stops(mocker: MockerFixture):

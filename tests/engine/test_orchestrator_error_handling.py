@@ -26,6 +26,8 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.serial_utils import MsgpackEncoder
 
 from tests.helpers.stage_metadata import stage_metadata_for_client
+from vllm_omni.engine.cohort_controller import CohortState, DiffusionCohortController
+from vllm_omni.engine.diffusion_cohort import CohortRecoveryPolicy, DiffusionCohort
 from vllm_omni.engine.messages import (
     AddCompanionRequestMessage,
     CollectiveRPCRequestMessage,
@@ -39,7 +41,7 @@ from vllm_omni.engine.orchestrator import (
     OrchestratorRequestState,
     cleanup_request_artifact_dirs,
 )
-from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.inputs.preprocess import OmniRenderer
@@ -211,6 +213,9 @@ class _DieOnDemandDiffusionStageClient(FakeStageClient):
         if self.die:
             raise EngineDeadError(f"Stage-{self.stage_id} diffusion replica-{self.replica_id} is dead")
         return super().get_diffusion_output_nowait()
+
+    async def shutdown_async(self):
+        self.shutdown()
 
 
 class _UnavailableDiffusionStageClient(FakeStageClient):
@@ -452,6 +457,85 @@ async def test_diffusion_replica_death_on_poll_keeps_server(orchestrator_factory
         if orchestrator_fixture.thread.is_alive():
             orchestrator_fixture.request_sync_q.put_nowait(ShutdownRequestMessage())
             orchestrator_fixture.thread.join(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_async_chunk_prewarm_while_downstream_cohort_is_detached(orchestrator_factory) -> None:
+    stage0 = FakeStageClient(stage_type="llm", final_output=True)
+    processor = FakeOutputProcessor(request_outputs=[_build_request_output("healthy", finished=True)])
+    peers = [
+        _DieOnDemandDiffusionStageClient(stage_type="diffusion", final_output=True, final_output_type="image")
+        for _ in range(2)
+    ]
+    pools = _build_stage_pools([[stage0]], output_processors=[processor])
+    pools.append(StagePool(1, list(peers)))
+    cohort = DiffusionCohort(1)
+    for rank, peer in enumerate(peers):
+        peer.stage_id, peer.replica_id = 1, rank
+        cohort._peers[rank] = peer
+    controller = DiffusionCohortController(
+        pools,
+        {1: [cohort]},
+        recovery_fn=lambda *_: pytest.fail("recovery should still be in backoff"),
+        recovery_policy=CohortRecoveryPolicy(max_restarts=1, backoff_s=60, max_backoff_s=60),
+    )
+    fixture = orchestrator_factory([], stage_pools=pools, cohort_controller=controller, async_chunk=True)
+    peers[0].die = True
+    await _wait_for(lambda: controller.cohort_states(1)[cohort.group_id] is CohortState.RECOVERING)
+    assert pools[1].is_stage_unavailable and pools[1].stage_type is None
+
+    await _enqueue_add_request(
+        fixture,
+        request_id="offline",
+        prompt=SimpleNamespace(request_id="offline", prompt_token_ids=[1, 2]),
+        original_prompt={"prompt": "a cat"},
+        sampling_params_list=[_sampling_params(), OmniDiffusionSamplingParams()],
+        final_stage_id=1,
+    )
+    error = await _wait_for_error_message(fixture, request_id="offline")
+    assert error.stage_id == 1 and error.status_code == 503 and not error.fatal
+    assert error.error_type == "StageUnavailableError"
+    await _wait_for(lambda: "offline" not in fixture.orchestrator.request_states)
+    assert pools[0].get_bound_replica_id("offline") is None
+    assert stage0.abort_calls == [["offline"]]
+    assert all(not peer.add_request_calls for peer in peers)
+
+    # Requests that end at the healthy stage must still complete during backoff.
+    await _enqueue_add_request(
+        fixture,
+        request_id="healthy",
+        prompt=SimpleNamespace(request_id="healthy", prompt_token_ids=[3, 4]),
+        original_prompt={"prompt": "hello"},
+        sampling_params_list=[_sampling_params()],
+        final_stage_id=0,
+    )
+    await _wait_for(lambda: len(stage0.add_request_calls) == 2)
+    stage0.push_engine_core_outputs(_engine_core_outputs("healthy", 1.0))
+    output = await _get_output_message(fixture)
+    assert output.request_id == "healthy" and output.finished
+    assert fixture.thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_async_chunk_prewarm_missing_native_kv_fails_only_request(orchestrator_factory) -> None:
+    source = FakeStageClient(stage_type="llm")
+    target = FakeStageClient(stage_type="diffusion", final_output=True, final_output_type="image")
+    config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_role="kv_producer"))
+    fixture = orchestrator_factory([source, target], stage_vllm_configs=[config, None], async_chunk=True)
+    await _enqueue_add_request(
+        fixture,
+        request_id="no-kv",
+        prompt=SimpleNamespace(request_id="no-kv", prompt_token_ids=[1, 2], sampling_params=_sampling_params()),
+        original_prompt={"prompt": "a cat"},
+        sampling_params_list=[_sampling_params(), OmniDiffusionSamplingParams()],
+        final_stage_id=1,
+    )
+    error = await _wait_for_error_message(fixture, request_id="no-kv")
+    assert error.stage_id == 1 and error.status_code == 502 and not error.fatal
+    assert error.error_type == "NativeKVHandoffError"
+    await _wait_for(lambda: "no-kv" not in fixture.orchestrator.request_states)
+    assert not target.add_request_calls
+    assert fixture.thread.is_alive()
 
 
 @pytest.mark.asyncio
@@ -1041,6 +1125,7 @@ async def test_joyai_asr_invalid_context_fails_only_its_request(orchestrator_fac
         else:
             await _wait_for(lambda: bool(stage1.add_request_calls) or fixture.result_future.done())
             assert not fixture.result_future.done()
+            assert last_bridge_output is not None
             assert "Hello." in last_bridge_output[0]["prompt"]
             proc1.request_outputs = [_build_request_output(request_id, text="Completed.")]
             stage1.push_engine_core_outputs(_engine_core_outputs(f"{request_id}-joyai", float(index)))
@@ -1127,6 +1212,7 @@ async def test_joyai_tts_request_validation_keeps_orchestrator_running(
             await _wait_for(lambda: len(stage1.add_request_calls) == talker_submissions or fixture.result_future.done())
             assert not fixture.result_future.done()
             assert stage1.add_request_calls[-1][0].request_id == request_id
+            assert last_bridge_output is not None
             metadata = last_bridge_output[0]["additional_information"]
             assert metadata["task_type"] == ["CustomVoice"]
             assert metadata["speaker"] == [first_speaker if request_id == "first" else "Vivian"]
@@ -1378,7 +1464,7 @@ async def test_diffusion_client_error_output_propagates_non_400_status(
 
 
 @pytest.mark.asyncio
-async def test_control_rpc_failure_is_reported_to_the_caller_not_fatal() -> None:
+async def test_control_rpc_failure_is_reported_to_the_caller_not_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
     """A control RPC that fails on one replica must come back as that
     replica's error result instead of raising out of _request_handler.
     """
@@ -1388,7 +1474,7 @@ async def test_control_rpc_failure_is_reported_to_the_caller_not_fatal() -> None
             raise TimeoutError("outputs did not drain")
 
     ok = FakeStageClient(stage_type="diffusion")
-    ok.collective_rpc_async = AsyncMock(return_value=None)
+    monkeypatch.setattr(ok, "collective_rpc_async", AsyncMock(return_value=None))
     orchestrator, queues = _build_bare_orchestrator(
         _build_stage_pools([[ok], [_FailingClient(stage_type="diffusion")]])
     )

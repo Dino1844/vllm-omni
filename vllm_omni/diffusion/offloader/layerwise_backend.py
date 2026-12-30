@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from itertools import chain
 from typing import Any
 
@@ -23,6 +24,7 @@ from .component_utils import (
 )
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
+    OffloadTensorInventory,
     clear_block_storage,
     clear_tensor_storage,
     describe_tensor_storage,
@@ -59,9 +61,10 @@ class LayerwiseOffloadHook(ModelHook):
         self,
         next_block: nn.Module,
         device: torch.device,
-        stream: current_omni_platform.Stream | None = None,
+        stream: torch.Stream | None = None,
         pin_memory: bool = True,
         materialization_probe_tensor: torch.Tensor | None = None,
+        tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
 
@@ -71,7 +74,7 @@ class LayerwiseOffloadHook(ModelHook):
         self.pin_memory = pin_memory
 
         # Per-block synchronization primitive: set after H2D copy completes.
-        self._prefetch_done: current_omni_platform.Event | None = None
+        self._prefetch_done: torch.Event | None = None
 
         # Backward link to the hook that is responsible for prefetching *this* block's weights
         self._prev_hook: LayerwiseOffloadHook | None = None
@@ -81,19 +84,22 @@ class LayerwiseOffloadHook(ModelHook):
         self.dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
         self.dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         self._materialization_probe = materialization_probe_tensor
+        self._tensor_inventory = tensor_inventory
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         # This all happen during the hook instance being registered to hook registry;
         # the input module is kept intact
         module = super().initialize_hook(module)
 
-        self.block_parameters: dict[str, nn.Parameter] = dict(module.named_parameters())
-        self.block_buffers: dict[str, torch.Tensor] = dict(module.named_buffers())
+        current = self._tensor_inventory.owned(module)
+        self.block_parameters = current.parameters
+        self.block_buffers = current.buffers
         if self._materialization_probe is None:
             self._materialization_probe = materialization_probe(self.block_parameters, self.block_buffers)
 
-        self.next_block_parameters: dict[str, nn.Parameter] = dict(self.next_block.named_parameters())
-        self.next_block_buffers: dict[str, torch.Tensor] = dict(self.next_block.named_buffers())
+        following = self._tensor_inventory.owned(self.next_block)
+        self.next_block_parameters = following.parameters
+        self.next_block_buffers = following.buffers
 
         # Pre-allocate gpu tensors in a flattened way
         self.dtype_cpu_flattened_weights, self.dtype_metadata = LayerwiseOffloadHook._to_cpu(
@@ -246,10 +252,11 @@ def apply_block_hook(
     module: nn.Module,
     next_block: nn.Module,
     device: torch.device,
-    stream: current_omni_platform.Stream | None = None,
+    stream: torch.Stream | None = None,
     pin_memory: bool = True,
     *,
     materialization_probe_tensor: torch.Tensor | None = None,
+    tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
 ) -> LayerwiseOffloadHook:
     registry = HookRegistry.get_or_create(module)
     hook = LayerwiseOffloadHook(
@@ -258,6 +265,7 @@ def apply_block_hook(
         stream,
         pin_memory,
         materialization_probe_tensor,
+        tensor_inventory,
     )
     registry.register_hook(LayerwiseOffloadHook._HOOK_NAME, hook)
 
@@ -276,6 +284,7 @@ def _install_layerwise_hook_group(
     device: torch.device,
     stream: Any,
     pin_memory: bool,
+    tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
 ) -> list[LayerwiseOffloadHook]:
     """Install one circular hook ring and roll it back transactionally."""
     block_list = list(blocks)
@@ -284,7 +293,7 @@ def _install_layerwise_hook_group(
 
     hooks: list[LayerwiseOffloadHook] = []
     hooked_blocks: list[nn.Module] = []
-    probes = {id(block): module_materialization_probe(block) for block in block_list}
+    probes = {id(block): module_materialization_probe(block, tensor_inventory) for block in block_list}
     try:
         for block, next_block in zip(
             chain((block_list[-1],), block_list[:-1]),
@@ -299,6 +308,7 @@ def _install_layerwise_hook_group(
                     stream,
                     pin_memory,
                     materialization_probe_tensor=probes[id(block)],
+                    tensor_inventory=tensor_inventory,
                 )
             )
             hooked_blocks.append(block)
@@ -323,7 +333,7 @@ def enable_plan_encoder_layerwise_offload(
     component: ResolvedComponent,
     *,
     device: torch.device,
-    stream: current_omni_platform.Stream,
+    stream: torch.Stream,
     pin_memory: bool,
 ) -> bool:
     """Apply rank-local layerwise hooks to the encoder's resolved stacks."""
@@ -379,13 +389,11 @@ def disable_plan_encoder_layerwise_offload(
         return
     hooks = getattr(module, "_omni_layerwise_hooks", [])
     block_groups = getattr(module, "_omni_layerwise_block_groups", [])
-    steps = []
+    steps: list[tuple[str, Callable[[], None]]] = []
     if restore_weights:
         steps.extend(("restoring an encoder block", hook.restore_next_block) for hook in hooks)
     steps.extend(
-        ("removing an encoder hook", lambda block=block: remove_block_hook(block))
-        for blocks in block_groups
-        for block in blocks
+        ("removing an encoder hook", partial(remove_block_hook, block)) for blocks in block_groups for block in blocks
     )
     cleanup_error = run_cleanup_steps(steps)
     if cleanup_error is not None:
@@ -410,6 +418,7 @@ class LayerWiseOffloadBackend(OffloadBackend):
         self._hooked_dit_blocks: list[nn.Module] = []
         self._encoder_modules: list[nn.Module] = []
         self._staged_components: list[nn.Module] = []
+        self._tensor_inventory = OffloadTensorInventory()
 
     def enable(self, pipeline: nn.Module) -> None:
         try:
@@ -430,6 +439,9 @@ class LayerWiseOffloadBackend(OffloadBackend):
         if resolved.skip_reason is not None:
             logger.warning("%s", resolved.skip_reason)
             return
+
+        self._tensor_inventory = resolved.tensor_inventory
+        self._tensor_inventory.place_shared_buffers(self.device)
 
         def enable_encoder_blocks(component: ResolvedComponent) -> bool:
             enabled = enable_plan_encoder_layerwise_offload(
@@ -461,13 +473,14 @@ class LayerWiseOffloadBackend(OffloadBackend):
 
             # Place the remainder by resolved block tensor identity, just as
             # for encoders. Attribute aliases must not move streamed weights.
-            move_non_block_state_to_device(dit_module, (stack.blocks,), self.device)
+            move_non_block_state_to_device(dit_module, (stack.blocks,), self.device, self._tensor_inventory)
 
             block_hooks = _install_layerwise_hook_group(
                 blocks,
                 self.device,
                 self.copy_stream,
                 self.config.pin_cpu_memory,
+                self._tensor_inventory,
             )
             self._dit_hooks.extend(block_hooks)
             self._hooked_dit_blocks.extend(blocks)
@@ -485,24 +498,28 @@ class LayerWiseOffloadBackend(OffloadBackend):
 
     def _disable(self, *, restore_weights: bool) -> None:
         if not self.enabled and not (
-            self._dit_hooks or self._hooked_dit_blocks or self._encoder_modules or self._staged_components
+            self._dit_hooks
+            or self._hooked_dit_blocks
+            or self._encoder_modules
+            or self._staged_components
+            or self._tensor_inventory.shared_buffers
         ):
             return
 
-        steps = []
+        if self._tensor_inventory.shared_buffers and self.device.type != "cpu":
+            # The shared cache can outlive every per-block transfer event.
+            current_omni_platform.synchronize()
+
+        steps: list[tuple[str, Callable[[], None]]] = []
         if restore_weights:
             steps.extend(("restoring a DiT block", hook.restore_next_block) for hook in self._dit_hooks)
         steps.extend(
-            ("removing a DiT block hook", lambda block=block: remove_block_hook(block))
-            for block in self._hooked_dit_blocks
+            ("removing a DiT block hook", partial(remove_block_hook, block)) for block in self._hooked_dit_blocks
         )
         steps.extend(
             (
                 "disabling encoder layerwise offload",
-                lambda module=module: disable_plan_encoder_layerwise_offload(
-                    module,
-                    restore_weights=restore_weights,
-                ),
+                partial(disable_plan_encoder_layerwise_offload, module, restore_weights=restore_weights),
             )
             for module in self._encoder_modules
         )
@@ -511,11 +528,13 @@ class LayerWiseOffloadBackend(OffloadBackend):
             # Keep every host-master reference so a transient teardown error
             # can be retried without losing weights behind placeholders.
             raise RuntimeError("Failed to fully disable layerwise offload") from cleanup_error
+        self._tensor_inventory.restore_shared_buffers()
         self._blocks.clear()
         self._dit_hooks.clear()
         self._hooked_dit_blocks.clear()
         self._encoder_modules.clear()
         self._staged_components.clear()
+        self._tensor_inventory = OffloadTensorInventory()
         self.enabled = False
         logger.info("Layer-wise offloading disabled")
 

@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing as mp
 import threading
 import time
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from itertools import chain, repeat
 from types import SimpleNamespace
@@ -16,12 +18,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.utils import EngineZmqAddresses
 
 from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
 from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
 from vllm_omni.engine import stage_runtime
+from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.cohort_controller import CohortState, DiffusionCohortController
 from vllm_omni.engine.diffusion_cohort import (
     CohortRecoveryPolicy,
@@ -70,20 +74,27 @@ def _cohort(stage_id: int, group_id: str, clients: dict[int, Any], *, generation
     return group
 
 
-def test_next_generation_plans_advances_generation_resets_port_and_rewrites_prefix():
-    plans = [
+def _two_groups(clients: list[Mock]) -> list[DiffusionCohort]:
+    return [
+        _cohort(0, "dp0", {0: clients[0], 1: clients[1]}),
+        _cohort(0, "dp1", {2: clients[2], 3: clients[3]}),
+    ]
+
+
+def _cohort_plans(*, master_port: int = 0):
+    return [
         ReplicaInitPlan(
             replica_id=rank,
             num_replicas=2,
             launch_mode="local",
-            stage_cfg=object(),
+            stage_cfg=SimpleNamespace(enable_distributed_layerwise_offload=True),
             metadata=make_stage_metadata(stage_id=0, stage_type="diffusion", replica_id=rank),
             stage_connector_spec={},
             omni_kv_connector=(None, None, None),
             bootstrap_spec=replace(
                 BOOTSTRAP,
                 generation=0,
-                master_port=41234,
+                master_port=master_port,
                 dp_rank=rank,
                 visible_device=str(rank),
                 store_prefix="omni/s0/c0/g0",
@@ -92,7 +103,10 @@ def test_next_generation_plans_advances_generation_resets_port_and_rewrites_pref
         )
         for rank in range(2)
     ]
-    rebuilt = next_generation_plans(plans, 2)
+
+
+def test_next_generation_plans_advances_generation_resets_port_and_rewrites_prefix():
+    rebuilt = next_generation_plans(_cohort_plans(master_port=41234), 2)
     assert [p.replica_id for p in rebuilt] == [0, 1]
     assert [p.bootstrap_spec.generation for p in rebuilt] == [2, 2]
     assert [p.bootstrap_spec.master_port for p in rebuilt] == [0, 0]
@@ -110,6 +124,28 @@ def test_cohort_recovery_policy_parses_env(monkeypatch):
     assert policy.delay_for_attempt(1) == 0.5
     assert policy.delay_for_attempt(2) == 1.0
     assert policy.delay_for_attempt(4) == 3.0
+
+
+@pytest.mark.parametrize("invalid", ["nan", "inf", "-inf", "1e9999"])
+@pytest.mark.parametrize(
+    "field,env",
+    [
+        ("max_restarts", "VLLM_OMNI_COHORT_MAX_RESTARTS"),
+        ("backoff_s", "VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S"),
+        ("max_backoff_s", "VLLM_OMNI_COHORT_RECOVERY_MAX_BACKOFF_S"),
+        ("healthy_reset_s", "VLLM_OMNI_COHORT_HEALTHY_RESET_S"),
+    ],
+)
+def test_nonfinite_recovery_values_are_rejected_or_ignored(monkeypatch, field, env, invalid):
+    with pytest.raises(ValueError, match=field):
+        CohortRecoveryPolicy(**{field: float(invalid)})
+    monkeypatch.setenv(env, invalid)
+    assert getattr(CohortRecoveryPolicy.from_env(), field) == getattr(CohortRecoveryPolicy(), field)
+
+
+def test_recovery_delay_remains_capped_for_large_restart_budgets():
+    policy = CohortRecoveryPolicy(max_restarts=2048, backoff_s=0.125)
+    assert policy.delay_for_attempt(2048) == policy.max_backoff_s
 
 
 @pytest.mark.asyncio
@@ -262,6 +298,114 @@ async def test_two_cohorts_recover_failed_group_while_healthy_group_keeps_servin
     await controller.shutdown_async()
 
 
+def test_health_requires_a_complete_active_group_even_before_eviction():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm_omni.entrypoints.openai.api_server import router
+
+    clients = [_client(i) for i in range(4)]
+    pool = StagePool(0, clients, prefer_idle_replica=True)
+    ordinary = StagePool(1, [_client(0), _client(1)])
+    ordinary.clients[0].check_health.side_effect = EngineDeadError()
+    engine = object.__new__(AsyncOmniEngine)
+    engine.orchestrator_thread = Mock(is_alive=Mock(return_value=True))
+    engine.stage_pools = [pool, ordinary]
+    engine.cohort_controller = DiffusionCohortController(engine.stage_pools, {0: _two_groups(clients)})
+    omni = object.__new__(AsyncOmni)
+    omni.engine = engine
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = omni
+
+    with TestClient(app) as api:
+        # Neither dead client has been detached by the orchestrator yet.
+        clients[0].check_health.side_effect = EngineDeadError()
+        clients[2].check_health.side_effect = EngineDeadError()
+        assert api.get("/health").status_code == 503
+        assert not omni.errored
+        assert pool.live_replica_ids() == [0, 1, 2, 3]
+        clients[2].check_health.side_effect = None
+        assert api.get("/health").status_code == 200
+        pool.set_stage_unavailable("not admitting")
+        assert api.get("/health").status_code == 503
+        pool.clear_stage_unavailable()
+        pool.mark_replica_unavailable(3)
+        assert api.get("/health").status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["live", "candidate"])
+async def test_recovery_rejects_address_conflicts_before_publishing_any_slot(monkeypatch, conflict):
+    clients = [_client(i) for i in range(4)]
+    pool = StagePool(0, clients, prefer_idle_replica=True)
+    new = [_client(i, 1) for i in range(2)]
+    new[1].request_address = (clients[2] if conflict == "live" else new[0]).request_address
+    candidate = _cohort(0, "dp0", dict(enumerate(new)), generation=1)
+    controller = DiffusionCohortController(
+        [pool],
+        {0: _two_groups(clients)},
+        recovery_fn=Mock(return_value=(candidate, new)),
+        recovery_policy=CohortRecoveryPolicy(max_restarts=1, backoff_s=0.0),
+    )
+    attach = Mock(wraps=pool.attach_replica_slot)
+    monkeypatch.setattr(pool, "attach_replica_slot", attach)
+    pool.bind_request_to_replica("serving", 2)
+    try:
+        controller.retire_member_group(0, 0, "failed")
+        await _wait_for_retirement(controller)
+        assert controller.cohort_states(0) == {"dp0": CohortState.FAILED, "dp1": CohortState.ACTIVE}
+        attach.assert_not_called()
+        assert not pool.is_stage_unavailable
+        assert pool.live_replica_ids() == [2, 3]
+        assert pool.get_bound_client("serving") is clients[2]
+        assert pool._replica_id_to_addr == {i: clients[i].request_address for i in (2, 3)}
+        assert pool._addr_to_replica_id == {clients[i].request_address: i for i in (2, 3)}
+        for client in clients[2:]:
+            assert pool.get_client_by_addr(client.request_address) is client
+            client.shutdown_async.assert_not_awaited()
+        for client in new:
+            client.shutdown_async.assert_awaited_once()
+    finally:
+        await controller.shutdown_async()
+
+
+@pytest.mark.parametrize("recovery", [True, False])
+def test_registration_rejects_address_collision_without_mutation(recovery):
+    owner = _client(1)
+    pool = StagePool(0, [None, owner])
+    candidate = _client(0, 1)
+    candidate.request_address = owner.request_address
+    with pytest.raises(ValueError, match="already assigned"):
+        if recovery:
+            pool.attach_replica_slot(0, candidate)
+        else:
+            pool.add_client(candidate.request_address, candidate, replica_id=0)
+    assert pool.clients == [None, owner]
+    assert pool.get_replica_id_by_addr(owner.request_address) == 1
+    assert pool._replica_id_to_addr == {1: owner.request_address}
+
+
+@pytest.mark.asyncio
+async def test_replacement_can_reuse_a_retired_address():
+    pool, controller, _, old, new = _recoverable_pair()
+    new[1].request_address = old[1].request_address
+    probed = dict(enumerate(old))
+    try:
+        assert controller.has_healthy_group(0, probed)
+        controller.retire_member_group(0, 0, "fault")
+        await _wait_for_retirement(controller)
+        assert controller.cohort_states(0) == {"dp": CohortState.ACTIVE}
+        assert pool.get_client_by_addr(old[1].request_address) is new[1]
+        # A probe spanning the replacement must not credit an old client
+        # to a new generation, even if its slot and address are identical.
+        assert not controller.has_healthy_group(0, probed)
+        assert not controller.has_healthy_group(0, {0: new[0], 1: old[1]})
+        assert controller.has_healthy_group(0, dict(enumerate(new)))
+    finally:
+        await controller.shutdown_async()
+
+
 @pytest.mark.asyncio
 async def test_cohort_recovery_exhausts_budget_and_fails_closed():
     old_clients = [_client(0, 0), _client(1, 0)]
@@ -333,21 +477,170 @@ async def test_shutdown_during_recovery_cancels_and_cleans_up_new_cohort():
         client.shutdown.assert_called_once()
 
 
-def test_async_omni_validate_cohort_control_delegates_to_controller():
+@pytest.mark.asyncio
+async def test_engine_preflights_target_stages_before_frontend_pause():
     clients = [_client(0, 0), _client(1, 0)]
     group0 = _cohort(0, "omni/s0/dp0", {0: clients[0], 1: clients[1]}, generation=0)
     pool0 = StagePool(0, list(clients), prefer_idle_replica=True)
     pool1 = StagePool(1, [_client(0, 0)])
     controller = DiffusionCohortController([pool0, pool1], {0: [group0]})
 
-    omni = object.__new__(AsyncOmni)
-    omni.engine = SimpleNamespace(stage_pools=[pool0, pool1], cohort_controller=controller)
+    engine = object.__new__(AsyncOmniEngine)
+    engine.stage_configs = [SimpleNamespace(stage_type="diffusion") for _ in range(2)]
+    engine.cohort_controller = controller
+    engine.validate_control("sleep", stage_ids=[1])
+    with pytest.raises(NotImplementedError, match="sleep"):
+        engine.validate_control("sleep", stage_ids=[0])
+    with pytest.raises(NotImplementedError, match="sleep"):
+        engine.validate_control("sleep")
 
-    omni._validate_cohort_control("sleep", stage_ids=[1])
-    with pytest.raises(NotImplementedError, match="sleep"):
-        omni._validate_cohort_control("sleep", stage_ids=[0])
-    with pytest.raises(NotImplementedError, match="sleep"):
-        omni._validate_cohort_control("sleep", stage_ids=None)
+    omni = object.__new__(AsyncOmni)
+    omni.engine = engine
+    omni._paused = False
+    omni._paused_stage_ids = set()
+    with pytest.raises(NotImplementedError, match="pause_scheduler"):
+        await omni.pause_generation(mode="keep")
+    assert not omni._paused and not omni._paused_stage_ids
+
+
+def test_cohort_address_conflict_prevents_a_backend_connecting_to_the_live_client(tmp_path, monkeypatch):
+    import zmq
+
+    from vllm_omni.diffusion import stage_diffusion_proc
+
+    context = Mock()
+    context.Pipe.return_value = (Mock(), Mock())
+    monkeypatch.setattr(stage_diffusion_proc, "get_mp_context", lambda: context)
+    monkeypatch.setattr(stage_diffusion_proc.DiffusionExecutor, "get_class", Mock())
+    manager = stage_diffusion_proc.StageDiffusionProcManager
+    monkeypatch.setattr(manager, "_wait_until_started", Mock())
+    live = f"ipc://{tmp_path}/serving"
+    kwargs = dict(
+        model="test",
+        od_config=SimpleNamespace(distributed_executor_backend="mp", additional_config={}),
+        stage_init_timeout=10,
+        addresses=EngineZmqAddresses(inputs=[live], outputs=["ipc://@abstract"]),
+    )
+    with zmq.Context() as sockets, sockets.socket(zmq.PUSH) as owner:
+        owner.bind(live)
+        with pytest.raises(ValueError, match="address"):
+            manager(**kwargs, bootstrap_spec=BOOTSTRAP)
+        context.Process.assert_not_called()
+        # Ordinary stages may receive endpoints from an already-bound external frontend.
+        manager(**kwargs)
+        context.Process.return_value.start.assert_called_once()
+
+
+@pytest.mark.parametrize("conflict", ["response_to_live_request", "response_to_peer_request"])
+def test_cohort_rejects_conflicting_endpoints_before_first_bind(tmp_path, monkeypatch, conflict):
+    import zmq
+
+    from vllm_omni.diffusion import stage_diffusion_proc
+
+    live = f"ipc://{tmp_path}/live"
+    incoming = f"ipc://{tmp_path}/new"
+    conflict_address = live if conflict == "response_to_live_request" else incoming
+    addresses = [
+        EngineZmqAddresses(inputs=[incoming], outputs=["tcp://127.0.0.1:10100"]),
+        EngineZmqAddresses(inputs=["ipc://@abstract"], outputs=[conflict_address]),
+    ]
+    managers = []
+
+    def spawn(plan, spec, addresses):
+        manager = Mock(addresses=addresses)
+        managers.append(manager)
+        return manager
+
+    attach = Mock()
+    monkeypatch.setattr(StageDiffusionClient, "from_addresses", attach)
+    group = DiffusionCohort(0, generation=1)
+    with zmq.Context() as context, context.socket(zmq.PUSH) as owner:
+        # Simulate a different process binding during model loading.
+        ready = Mock(side_effect=lambda *_: owner.bind(live))
+        monkeypatch.setattr(stage_diffusion_proc.StageDiffusionProcManager, "wait_for_cohort_startup", ready)
+        with pytest.raises(ValueError, match="address"):
+            group.start(_cohort_plans(master_port=49152), spawn, addresses, threading.Event(), 10)
+    attach.assert_not_called()
+    assert not group.has_pending_exits
+    assert len(managers) == (2 if conflict == "response_to_live_request" else 0)
+    for manager in managers:
+        manager.shutdown.assert_called_once()
+
+
+def _group_addresses(tmp_path, name):
+    return [
+        EngineZmqAddresses(inputs=[f"ipc://{tmp_path}/{name}{rank}-in"], outputs=[f"ipc://{tmp_path}/{name}{rank}-out"])
+        for rank in range(2)
+    ]
+
+
+def test_concurrent_recovery_reserves_the_whole_group_before_spawning(tmp_path):
+    # The second candidate's last response aliases a request on the
+    # first candidate's second rank, which has not even spawned yet.
+    owner = _group_addresses(tmp_path, "owner")
+    conflict = _group_addresses(tmp_path, "conflict")
+    conflict[1].outputs[0] = owner[1].inputs[0]
+    entered, release = threading.Event(), threading.Event()
+    plans = _cohort_plans(master_port=49152)
+
+    def start(group_id, spawn, pairs):
+        return DiffusionCohort(0, group_id).start(plans, spawn, pairs, threading.Event(), 10)
+
+    def hold_first(plan, spec, addresses):
+        assert addresses is owner[0]
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("cancelled before first peer")
+
+    spawn = Mock(side_effect=RuntimeError("admitted"))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(start, "owner", hold_first, owner)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(ValueError, match="reserved"):
+                start("collision", spawn, conflict)
+            spawn.assert_not_called()
+            # An unrelated group must not wait for the owner's model load.
+            with pytest.raises(RuntimeError, match="admitted"):
+                start("unrelated", spawn, _group_addresses(tmp_path, "unrelated"))
+            assert not pending.done()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="cancelled before first peer"):
+            pending.result(timeout=5)
+
+    # No peer was created. The failed startup must have released all reservations.
+    with pytest.raises(RuntimeError, match="admitted"):
+        start("retry", spawn, conflict)
+
+
+def test_unconfirmed_exit_keeps_startup_reservations_until_cleanup(tmp_path):
+    addresses = _group_addresses(tmp_path, "owner")
+    manager = Mock()
+    manager.shutdown.side_effect = [RuntimeError("still alive"), None]
+    plans = _cohort_plans(master_port=49152)
+    group = DiffusionCohort(0, "owner")
+
+    def fail_second(plan, spec, addresses):
+        if plan.replica_id == 1:
+            raise RuntimeError("second failed")
+        manager.addresses = addresses
+        return manager
+
+    with pytest.raises(RuntimeError, match="second failed"):
+        group.start(plans, fail_second, addresses, threading.Event(), 10)
+    assert group.has_pending_exits
+
+    spawn = Mock(side_effect=RuntimeError("admitted"))
+    try:
+        with pytest.raises(ValueError, match="reserved"):
+            DiffusionCohort(0, "collision").start(plans, spawn, addresses, threading.Event(), 10)
+        spawn.assert_not_called()
+    finally:
+        group.shutdown()
+    assert not group.has_pending_exits
+    with pytest.raises(RuntimeError, match="admitted"):
+        DiffusionCohort(0, "retry").start(plans, spawn, addresses, threading.Event(), 10)
 
 
 def test_stage_runtime_creates_cohort_controller_and_recovers_next_generation(monkeypatch):
@@ -358,27 +651,7 @@ def test_stage_runtime_creates_cohort_controller_and_recovers_next_generation(mo
     runtime._get_omni_master_server = lambda: None
     runtime._spawn_diffusion_cohort_member = Mock()
 
-    plans = [
-        ReplicaInitPlan(
-            replica_id=rank,
-            num_replicas=2,
-            launch_mode="local",
-            stage_cfg=SimpleNamespace(enable_distributed_layerwise_offload=True),
-            metadata=make_stage_metadata(stage_id=0, stage_type="diffusion", replica_id=rank),
-            stage_connector_spec={},
-            omni_kv_connector=(None, None, None),
-            bootstrap_spec=replace(
-                BOOTSTRAP,
-                generation=0,
-                master_port=0,
-                dp_rank=rank,
-                visible_device=str(rank),
-                store_prefix="omni/s0/c0/g0",
-            ),
-            dp_group_id="omni/s0/dp0",
-        )
-        for rank in range(2)
-    ]
+    plans = _cohort_plans()
 
     started_generations: list[tuple[int, list[str], list[int]]] = []
 
@@ -454,6 +727,105 @@ async def _wait_for_retirement(controller):
     task = controller._stage_records[0][0].task
     assert task is not None
     await asyncio.wait_for(task, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_internal_shutdown_interrupts_runtime_recovery(monkeypatch):
+    runtime = stage_runtime.StageRuntime(
+        stage_configs=[], model="test", config_path=None, stage_init_timeout=30, async_chunk=False
+    )
+    started = threading.Event()
+    pending: list[Mock] = []
+
+    def spawn(stage_id, deadline, plan, spec, budget, addresses):
+        # Keep the replacement's readiness pipes open without sending READY.
+        # The production startup wait must observe cancellation on its own.
+        reader, writer = map(stack.enter_context, mp.Pipe(duplex=False))
+        sentinel, _ = map(stack.enter_context, mp.Pipe(duplex=False))
+        manager = Mock(
+            _startup_pipe=reader,
+            proc=SimpleNamespace(sentinel=sentinel, exitcode=None),
+            addresses=addresses,
+        )
+        if spec.generation == 0:
+            writer.send("READY")
+        else:
+            pending.append(manager)
+            if len(pending) == 2:
+                started.set()
+        return manager
+
+    monkeypatch.setattr(runtime, "_spawn_diffusion_cohort_member", spawn)
+    monkeypatch.setattr(StageDiffusionClient, "from_addresses", Mock(side_effect=[_client(0), _client(1)]))
+    monkeypatch.setenv("VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S", "0")
+    monkeypatch.setenv("VLLM_OMNI_COHORT_MAX_RESTARTS", "2")
+    with ExitStack() as stack:
+        clients = runtime._initialize_local_diffusion_cohort(_cohort_plans(), 30)
+        pool = StagePool(0, clients)
+        runtime.stage_pools = [pool]
+        controller = runtime.create_cohort_controller()
+        assert controller is not None
+        orch = Orchestrator(
+            asyncio.Queue(),
+            asyncio.Queue(),
+            asyncio.Queue(),
+            [pool],
+            stage_metadata=[_metadata()],
+            cohort_controller=controller,
+        )
+        controller.retire_member_group(0, 0, "peer failed")
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            await asyncio.wait_for(orch._shutdown_stages(), timeout=2)
+            assert runtime._init_cancelled.is_set()
+            assert not pool.live_replica_ids()
+            assert len(pending) == 2
+            for manager in pending:
+                manager.shutdown.assert_called_once()
+        finally:
+            runtime.cancel_initialization()
+            await asyncio.wait_for(controller.shutdown_async(), timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_orchestrator", [False, True])
+async def test_cancelled_shutdown_waiter_can_rejoin_cleanup(through_orchestrator):
+    pool, controller, rebuild, old, _ = _recoverable_pair()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stop():
+        started.set()
+        await release.wait()
+
+    old[0].shutdown_async.side_effect = stop
+    ordinary = _client(0)
+    orch = Orchestrator(
+        asyncio.Queue(),
+        asyncio.Queue(),
+        asyncio.Queue(),
+        [pool, StagePool(1, [ordinary])],
+        stage_metadata=[_metadata(0), _metadata(1)],
+        cohort_controller=controller,
+    )
+    shutdown = orch._shutdown_stages if through_orchestrator else controller.shutdown_async
+    waiter = asyncio.ensure_future(shutdown())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        retry = asyncio.ensure_future(shutdown())
+        await asyncio.sleep(0)
+        assert not retry.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(retry, timeout=2)
+    assert not controller.cohorts_for_stage(0)[0].has_pending_exits
+    rebuild.assert_not_called()
+    for client in old:
+        client.shutdown_async.assert_awaited_once()
+    if through_orchestrator:
+        ordinary.shutdown.assert_called_once()
 
 
 @pytest.mark.asyncio

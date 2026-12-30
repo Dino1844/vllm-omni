@@ -7,7 +7,8 @@ import json
 import logging
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 import PIL.Image
@@ -475,6 +476,7 @@ class Wan22Pipeline(
     ):
         super().__init__()
         self.od_config = od_config
+        self.has_gate_compress_weights = False
 
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
@@ -861,6 +863,65 @@ class Wan22Pipeline(
         if self.stage_role == DiffusionStageRole.DECODE:
             return self.decode_batch(batch)
         return self.forward(batch)
+
+    def _prepare_dual_dit_warmup(self, request: OmniDiffusionRequest) -> None:
+        sampling = request.sampling_params
+        ratio = resolve_wan_boundary_ratio(self.boundary_ratio, sampling)
+        if not 0 < ratio < 1:
+            raise ValueError(f"Cannot warm both Wan experts with boundary_ratio={ratio}")
+        train_steps = self.scheduler.config.num_train_timesteps
+        boundary = ratio * train_steps
+        if self.is_dmd:
+            # DMD's three trained timesteps cannot be rescheduled. A serving
+            # split at or below the last one would exercise only the high DiT.
+            first, last = FASTWAN_DMD_TIMESTEPS[0], FASTWAN_DMD_TIMESTEPS[-1]
+            # Match the float32 comparison used by the real denoising loop.
+            if not last < torch.tensor(boundary, dtype=torch.float32) <= first:
+                self.boundary_ratio = (first + last) / (2 * train_steps)
+            return
+        solver = resolve_wan_sample_solver(request, default=self._sample_solver)
+        shift = resolve_wan_flow_shift(request, self.od_config)
+        # Keep the requested solver and shift up to a normal generation's
+        # step count. For extreme splits, shifted UniPC can reach timestep
+        # zero and unshifted Euler starts at the full training endpoint.
+        candidates = (
+            (solver, shift, range(sampling.num_inference_steps or 2, self.default_num_inference_steps + 1)),
+            ("unipc", max(ratio, 1.0 / train_steps), (2,)),
+            ("euler", 1.0, (2,)),
+        )
+        for sample_solver, flow_shift, counts in candidates:
+            probe = build_wan_scheduler(sample_solver, flow_shift)
+            for steps in counts:
+                probe.set_timesteps(steps, device="cpu", shift=flow_shift)
+                if not 0 <= probe.timesteps[-1] < boundary <= probe.timesteps[0] <= train_steps:
+                    continue
+                # A repeated first timestep can start the solver at index
+                # one, leaving no transition for the last denoise step.
+                if probe.index_for_timestep(probe.timesteps[0]) != 0:
+                    continue
+                sampling.num_inference_steps = steps
+                if (sample_solver, flow_shift) != (solver, shift):
+                    sampling.extra_args = {
+                        **(sampling.extra_args or {}),
+                        "sample_solver": sample_solver,
+                        "flow_shift": flow_shift,
+                    }
+                return
+        raise ValueError(f"Cannot warm both Wan experts with boundary_ratio={ratio}")
+
+    @contextmanager
+    def replica_warmup_context(self, request: OmniDiffusionRequest) -> Iterator[None]:
+        """Visit both loaded experts on startup without changing the serving solver."""
+        if self.transformer is None or self.transformer_2 is None:
+            yield
+            return
+        # The pipeline caches its last solver as the next request's default.
+        original = self.scheduler, self._sample_solver, self._flow_shift, self.boundary_ratio
+        try:
+            self._prepare_dual_dit_warmup(request)
+            yield
+        finally:
+            self.scheduler, self._sample_solver, self._flow_shift, self.boundary_ratio = original
 
     def _prepare_dummy_stage_payload(self, batch: DiffusionRequestBatch) -> None:
         """Supply the upstream payload omitted by the engine's local warmup."""

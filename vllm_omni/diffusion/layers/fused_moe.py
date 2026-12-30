@@ -142,15 +142,12 @@ def prepare_expert_inputs(
     if list(dp.ranks) != list(ep.ranks) or list(dp.ranks) != list(group.ranks):
         raise ValueError("Independent EP requires identical Omni DP, vLLM DP and EP rank order")
     inputs: dict[nn.Module, tuple[torch.Tensor, torch.Tensor]] = {}
-    if "get_expert_layers" in vars(type(pipeline)):
-        layers = pipeline.get_expert_layers()
-    else:
-        layers = [
-            (block.experts, block.gate.weight.dtype)
-            for block in decoder.modules()
-            if isinstance(getattr(block, "experts", None), MoERunner)
-            and isinstance(getattr(getattr(block, "gate", None), "weight", None), torch.Tensor)
-        ]
+    layers = [
+        (block.experts, block.gate.weight.dtype)
+        for block in decoder.modules()
+        if isinstance(getattr(block, "experts", None), MoERunner)
+        and isinstance(getattr(getattr(block, "gate", None), "weight", None), torch.Tensor)
+    ]
     paths = {module: name for name, module in decoder.named_modules()}
     installed = {m for m in pipeline.modules() if isinstance(m, MoERunner)}
     if (
@@ -238,11 +235,8 @@ def run_empty_experts(
     order: "ForwardOrder", inputs: dict[nn.Module, tuple[torch.Tensor, torch.Tensor]], config: VllmConfig
 ) -> None:
     """Dispatch peer tokens to local experts and combine results through vLLM."""
-    # The independent-EP warmup deliberately sends zero rows to every rank.
-    # Passing the token count still matters because vLLM's native MoE runner
-    # requires DPMetadata before its all-to-all dispatch.  Without it the
-    # startup warmup reaches ``all2all._get_sizes`` with no metadata and the
-    # whole cohort is torn down before the first real request.
-    with order.traverse(), _vllm_fc.set_forward_context(None, config, num_tokens=0):
+    # Both roles gather row counts in the first runner's pre-hook. Passing
+    # num_tokens=0 here would start vLLM's DP padding reduction before that gather.
+    with order.traverse(), _vllm_fc.set_forward_context(None, config):
         for runner, (hidden, logits) in inputs.items():
             runner(hidden_states=hidden, router_logits=logits)

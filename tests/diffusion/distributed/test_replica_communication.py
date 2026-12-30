@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -15,6 +16,7 @@ import torch.distributed as dist
 from vllm.platforms import current_platform
 
 from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, run_ranks
+from tests.diffusion.offloader.dlo_helpers import dlo_config
 from tests.helpers.runtime import get_open_port
 from vllm_omni.diffusion.cancellation import (
     RequestCancellationRegistry,
@@ -283,7 +285,8 @@ def test_dp_work_precedes_barriers_and_idle_keys_are_reclaimed(dp_group, monkeyp
 def test_one_dp_role_per_exchange(dp_group, monkeypatch, arrival):
     """Force the publication race on either side of the worker's role decision."""
     worker = object.__new__(DiffusionWorker)
-    worker.od_config = SimpleNamespace(dp_wave_timeout_s=90)
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "90")
+    worker.od_config = dlo_config()
     worker.device = torch.device("cpu")
     worker.model_runner = Mock()
     monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_worker.get_dp_group", lambda: dp_group)
@@ -375,6 +378,136 @@ def test_idle_wake_and_abort_have_one_winner(dp_group, abort_first):
     assert dp_group.wait_for_work() is not abort_first
 
 
+@pytest.mark.parametrize("source", ["forward", "barrier", "late_publication", "close"])
+def test_idle_store_write_does_not_hold_publication_lock(dp_group, source):
+    progress = DPProgress(dp_group, BOOTSTRAP, torch.device("cpu"), Mock(), wave_timeout_s=30)
+    dp_group.init_request_sync(37)
+    dp_group._wake_key = "wake/1"
+    entered, release = Event(), Event()
+    writes = []
+
+    def delayed_write(key, expected, value):
+        writes.append((key, expected, value))
+        entered.set()
+        assert release.wait(5)
+
+    dp_group._writer = Mock(compare_set=delayed_write)
+    progress._waiting = True
+
+    def notify():
+        if source == "close":
+            progress.close()
+        elif source == "late_publication":
+            progress._waiting = False
+
+            def vote(pending, phase):
+                with progress._cv:
+                    progress._pending = 1
+                return 0, False
+
+            dp_group.sync_dp_state = vote
+            dp_group.wait_for_work = lambda: False
+            progress._progress()
+        elif source == "barrier":
+            with pytest.raises(RuntimeError, match="stopped"):
+                progress.wait_for_shutdown()
+        else:
+            with pytest.raises(RuntimeError, match="stopped"), progress._participate():
+                pytest.fail("unexpected grant")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(notify)
+        try:
+            assert entered.wait(5)
+            assert progress._cv.acquire(timeout=1), "TCPStore write blocked the watchdog"
+            try:
+                assert writes == [("wake/1", b"", b"abort" if source == "close" else b"wake")]
+            finally:
+                progress._cv.release()
+        finally:
+            release.set()
+            with progress._cv:
+                progress._stopped.set()
+                progress._cv.notify_all()
+        future.result(timeout=5)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_failed_barrier_wake_fails_the_generation(dp_group, late):
+    progress = DPProgress(dp_group, BOOTSTRAP, torch.device("cpu"), Mock(), wave_timeout_s=30)
+    dp_group.init_request_sync(37)
+    dp_group._wake_key = "wake/1"
+    dp_group._writer = Mock()
+    dp_group._writer.compare_set.side_effect = [dist.DistNetworkError("disconnected"), b"abort"]
+    if late:
+
+        def vote(pending, phase):
+            progress._barrier_phase = DPPhase.SHUTDOWN
+            return 0, False
+
+        dp_group.sync_dp_state = vote
+        progress._progress()
+    else:
+        progress._waiting = True
+        with pytest.raises(dist.DistNetworkError, match="disconnected"):
+            progress.wait_for_shutdown()
+    assert progress._stopped.is_set() and progress._barrier_phase == DPPhase.IDLE
+    assert isinstance(progress.fault, GenerationFault)
+    dp_group._writer.compare_set.assert_called_with("wake/1", b"", b"abort")
+
+
+def test_peer_wake_cannot_reclaim_an_epoch_during_local_write(dp_group, monkeypatch):
+    """A delayed compare_set against an already deleted key would recreate it."""
+    asleep, writing, release, woke, voted = (Event() for _ in range(5))
+    progress = DPProgress(dp_group, BOOTSTRAP, torch.device("cpu"), Mock(), wave_timeout_s=30)
+    dp_group.init_request_sync(37)
+    writer = dp_group._writer
+    read = dp_group.wait_for_work
+    store = dp_group.cpu_group.get_group_store()
+    before = store.num_keys()
+
+    def delayed_write(key, expected, value):
+        if key == "wake/1" and value == b"wake":
+            writing.set()
+            assert release.wait(5)
+        return writer.compare_set(key, expected, value)
+
+    def wait():
+        asleep.set()
+        result = read()
+        woke.set()
+        return result
+
+    def reduce(state, op, group):
+        if state[0]:
+            voted.set()
+
+    def publish():
+        with progress._participate():
+            pass
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    dp_group.wait_for_work = wait
+    dp_group._writer = Mock(wraps=writer, compare_set=delayed_write)
+    progress._threads[0].start()
+    try:
+        assert asleep.wait(5)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            forward = executor.submit(publish)
+            try:
+                assert writing.wait(5)
+                writer.compare_set("wake/1", b"", b"wake")
+                assert woke.wait(5)
+                assert not voted.wait(0.1)
+            finally:
+                release.set()
+            forward.result(timeout=5)
+        progress.wait_for_shutdown()
+        assert voted.is_set() and store.num_keys() == before
+    finally:
+        progress.close()
+
+
 def _run_early_shutdown(rank: int, port: int) -> None:
     store = dist.TCPStore("127.0.0.1", port, 2, rank == 0, timeout=timedelta(seconds=15))
     dist.init_process_group("gloo", store=store, rank=rank, world_size=2)
@@ -461,6 +594,36 @@ def test_watchdog_uses_configured_phase_budget(monkeypatch, warmup_done, age, ex
     progress._local_since = 0
     progress._monitor()
     assert bool(progress.fault) is expired
+
+
+@pytest.mark.parametrize("use_stream", [False, True])
+def test_watchdog_selects_worker_device_once_before_event_cleanup(monkeypatch, use_stream):
+    device = torch.device("cuda:1" if use_stream else "cpu")
+    stream = Mock() if use_stream else None
+    progress = DPProgress(Mock(), BOOTSTRAP, device, Mock(), stream, wave_timeout_s=30)
+    calls = Mock()
+    monkeypatch.setattr(current_omni_platform, "set_device", calls.select)
+    progress._stopped.wait = Mock(side_effect=[False, False, True])
+    if use_stream:
+        calls.event.query.return_value = True
+        progress._events.append((calls.event, time.monotonic()))
+
+    progress._monitor()
+
+    assert progress.fault is None
+    assert calls.mock_calls == ([call.select(device), call.event.query()] if use_stream else [])
+
+
+def test_watchdog_device_selection_failure_stops_generation(monkeypatch):
+    progress = DPProgress(Mock(), BOOTSTRAP, torch.device("cuda:1"), Mock(), Mock(), wave_timeout_s=30)
+    monkeypatch.setattr(current_omni_platform, "set_device", Mock(side_effect=RuntimeError("device unavailable")))
+    progress._stopped.wait = Mock(return_value=True)
+
+    progress._monitor()
+
+    assert progress._stopped.is_set()
+    with pytest.raises(GenerationFault, match="device unavailable"):
+        progress._check()
 
 
 def test_warmup_requires_a_real_forward():

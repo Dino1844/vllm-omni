@@ -31,12 +31,13 @@ import torch.distributed as dist
 import zmq
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.logging import LoggingConfig
-from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue, ShmRingBuffer, SpinCondition
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import configure_logging, init_logger
 from vllm.profiler.wrapper import CudaProfilerWrapper, WorkerProfiler
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.mem_utils import GiB_bytes, MemorySnapshot, format_gib, memory_profiling
+from vllm.utils.network_utils import get_open_zmq_ipc_path
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.utils import request_memory
@@ -51,6 +52,7 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
+    shared_dp_backend,
     validate_cohort_capabilities,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -107,6 +109,7 @@ from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.inputs.data import OmniInteractionPrompt
 from vllm_omni.lora.request import LoRARequest
+from vllm_omni.metrics.prometheus import DiffusionDPMetrics
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.profiler import OmniTorchProfilerWrapper, create_omni_profiler
 from vllm_omni.worker.gpu_memory_utils import get_process_gpu_memory
@@ -1815,6 +1818,8 @@ class DiffusionWorker:
         with torch.inference_mode(False):
             binding = self.model_runner.bind_dp_forward(group, self.bootstrap_spec.generation, stream)
         try:
+            backend = shared_dp_backend(self.od_config)
+            assert backend is not None
             self._dp = DPProgress(
                 group,
                 self.bootstrap_spec,
@@ -1822,6 +1827,12 @@ class DiffusionWorker:
                 binding,
                 stream,
                 wave_timeout_s=self.od_config.dp_wave_timeout_s,
+                metrics=tuple(
+                    DiffusionDPMetrics(
+                        self.od_config.model or "", self.od_config.stage_id, backend, self.bootstrap_spec.dp_rank, root
+                    )
+                    for root in range(1, len(binding.roots) + 1)
+                ),
             )
             self._dp.start()
         except BaseException:
@@ -1845,16 +1856,19 @@ class DiffusionWorker:
         *,
         timeout_s: float = 60.0,
     ) -> None:
+        if self._dp is None or self.model_runner is None:
+            raise RuntimeError("Cross-engine warmup requires initialized DP workers")
+        warmup_context = getattr(self.model_runner.pipeline, "replica_warmup_context", None)
+
         def _run_warmup_forward() -> None:
-            output = self._execute_model_body(dummy_request)
+            with warmup_context(dummy_request) if warmup_context is not None else nullcontext():
+                output = self._execute_model_body(dummy_request)
             if isinstance(output, DiffusionOutput):
                 if output.error:
                     raise RuntimeError(f"Replica warmup forward failed: {output.error}")
                 if output.aborted:
                     raise RuntimeError(f"Replica warmup forward aborted: {output.abort_message or 'aborted'}")
 
-        if self._dp is None:
-            raise RuntimeError("Cross-engine warmup requires initialized DP workers")
         self._dp.warmup(_run_warmup_forward, timeout_s)
 
     def shutdown(self) -> None:
@@ -2053,6 +2067,49 @@ class CustomPipelineWorkerExtension:
         worker._start_dp()
 
 
+class _ReplyQueue(MessageQueue):
+    """vLLM local writer for a ring already owned by the executor.
+
+    MessageQueue.__init__ always allocates its own local ring and
+    create_from_handle only builds readers. Keep the single-reader writer
+    setup here and use vLLM's normal publication, overflow and teardown.
+    """
+
+    def __init__(self, buffer_handle: tuple[int, int, int, str]):
+        self.buffer = ShmRingBuffer(*buffer_handle)
+        # vLLM tolerates a missing segment for remote readers. This writer
+        # is always local, so fail during bootstrap if the owner has gone.
+        if not hasattr(self.buffer, "shared_memory"):
+            raise FileNotFoundError(f"Missing executor reply ring {buffer_handle[-1]}")
+        self.n_local_reader = 1
+        self.n_remote_reader = 0
+        self._is_writer = True
+        self._is_local_reader = self._is_remote_reader = False
+        self.local_reader_rank = -1
+        self.current_idx = 0
+        self.shutting_down = False
+        self.tensor_arena = None
+        self.remote_socket = None
+        subscribe = get_open_zmq_ipc_path()
+        notify = get_open_zmq_ipc_path()
+        self.handle = Handle(
+            local_reader_ranks=[0],
+            buffer_handle=buffer_handle,
+            local_subscribe_addr=subscribe,
+            local_notify_addr=notify,
+        )
+        context = zmq.Context()
+        try:
+            self.local_socket = context.socket(zmq.XPUB)
+            self.local_socket.setsockopt(zmq.XPUB_VERBOSE, True)
+            self.local_socket.bind(subscribe)
+            self._spin_condition = SpinCondition(is_reader=False, context=context, notify_address=notify)
+            self._close_zmq_on_collect(context)
+        except BaseException:
+            context.destroy(linger=0)
+            raise
+
+
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
@@ -2073,6 +2130,9 @@ class WorkerProc:
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
         bootstrap_spec: BootstrapSpec | None = None,
+        *,
+        result_buffer: tuple[int, int, int, str],
+        control_buffer: tuple[int, int, int, str] | None = None,
     ):
         self.od_config = od_config
         self.gpu_id = gpu_id
@@ -2085,13 +2145,8 @@ class WorkerProc:
         # Initialize MessageQueue reader from handle
         self.mq = MessageQueue.create_from_handle(broadcast_handle, gpu_id)
 
-        self.result_mq = None
-        self.result_mq_handle = None
-
-        # Each worker creates its own result MessageQueue (as writer).
-        # The executor creates one reader per worker to collect responses.
-        # This supports DP multi-concurrency where all ranks reply independently.
-        self.result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+        # The executor creates one reader per worker so ranks can reply independently.
+        self.result_mq: MessageQueue | None = _ReplyQueue(result_buffer)
         self.result_mq_handle = self.result_mq.export_handle()
         logger.info(f"Worker {gpu_id} created result MessageQueue")
 
@@ -2099,7 +2154,9 @@ class WorkerProc:
         self._control_mq_lock = threading.Lock()
         self._fault_published = False
         if self.bootstrap_spec is not None:
-            self.control_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+            if control_buffer is None:
+                raise RuntimeError("Missing cross-engine control ring")
+            self.control_mq = _ReplyQueue(control_buffer)
 
         assert bootstrap_spec is not None or od_config.master_port is not None
 
@@ -2434,10 +2491,7 @@ class WorkerProc:
                     control_mq.shutdown()
                 del control_mq
 
-            # The worker creates this queue's shared-memory ring buffer.
-            # Dropping the final creator reference invokes
-            # ShmRingBuffer.__del__, which closes and unlinks it before
-            # multiprocessing.resource_tracker exits.
+            # Release the worker's mapping. The executor owns the ring.
             if self.result_mq is not None and (
                 self._async_output_thread is None or not self._async_output_thread.is_alive()
             ):
@@ -2714,6 +2768,8 @@ class WorkerProc:
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
         *,
+        result_buffer: tuple[int, int, int, str],
+        control_buffer: tuple[int, int, int, str] | None = None,
         sharing_registry: ConsumerWorkerRegistry | None = None,
         parent_pid: int | None = None,
         bootstrap_spec: BootstrapSpec | None = None,
@@ -2771,6 +2827,8 @@ class WorkerProc:
                 gpu_id=rank,
                 broadcast_handle=broadcast_handle,
                 wake_event=wake_event,
+                result_buffer=result_buffer,
+                control_buffer=control_buffer,
                 worker_extension_cls=worker_extension_cls,
                 custom_pipeline_args=custom_pipeline_args,
                 **({"bootstrap_spec": bootstrap_spec} if bootstrap_spec is not None else {}),
@@ -2785,6 +2843,7 @@ class WorkerProc:
             if worker_proc.control_mq is not None:
                 ready_payload["control_handle"] = worker_proc.control_mq.export_handle()
             pipe_writer.send(ready_payload)
+            pipe_writer.close()
             worker_proc._worker_busy_loop()
         except SystemExit:
             logger.info("Worker %d: Shutdown signal received, starting cleanup.", rank)

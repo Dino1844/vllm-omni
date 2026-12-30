@@ -6,7 +6,6 @@ import concurrent.futures
 import queue
 import threading
 import time
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -14,49 +13,15 @@ import pytest
 import torch
 
 import vllm_omni.diffusion.executor.multiproc_executor as executor_module
-from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
+from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, make_mp_executor
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
 from vllm_omni.diffusion.distributed.cohort_control import GenerationFault
-from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-def _make_executor(step_execution=False):
-    """Create a minimal MultiprocDiffusionExecutor-like object with pump state."""
-    od_config = MagicMock()
-    od_config.step_execution = step_execution
-    # OmniDiffusionConfig defaults this to None; a MagicMock attribute would be parsed as a schedule.
-    od_config.diffusion_attention_schedule = None
-
-    executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = od_config
-    executor._rpc_id_counter = 0
-    executor._rpc_id_lock = threading.Lock()
-    executor._rpc_futures = {}
-    executor._output_futures = {}
-    executor._completed_outputs = {}
-    executor._dropped_output_ids = OrderedDict()
-    executor._batch_split_map = {}
-    executor._futures_lock = threading.RLock()
-    executor._chunk_ready_handler = None
-    executor._pump_stop = threading.Event()
-    executor._sync_result_buffer = queue.Queue()
-    executor._result_mq = MagicMock()
-    executor._result_mqs = []
-    executor._broadcast_mq = MagicMock()
-    executor._broadcast_mq_lock = threading.Lock()
-    executor._shutdown_lock = threading.Lock()
-    executor._closed = False
-    executor._is_failed = False
-    executor._finalizer = MagicMock()  # no-op in tests
-    executor._shutdown_cleaner = None
-    executor._processes = []
-    return executor
 
 
 def _feed_one_msg_to_pump(executor, msg):
@@ -89,7 +54,7 @@ class TestNextRpcId:
     """Test _next_rpc_id counter."""
 
     def test_counter_increments(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         id1 = executor._next_rpc_id()
         id2 = executor._next_rpc_id()
         id3 = executor._next_rpc_id()
@@ -98,7 +63,7 @@ class TestNextRpcId:
         assert id3 == "3"
 
     def test_counter_is_threadsafe(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         ids = []
 
         def get_id():
@@ -118,13 +83,13 @@ class TestWaitOutputReady:
     """Test wait_output_ready future creation and caching."""
 
     def test_returns_new_future_when_not_cached(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut = executor.wait_output_ready("abc123")
         assert isinstance(fut, concurrent.futures.Future)
         assert not fut.done()
 
     def test_future_resolves_when_output_arrives(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut = executor.wait_output_ready("abc123")
         output = DiffusionOutput(output="data")
 
@@ -137,7 +102,7 @@ class TestWaitOutputReady:
         assert fut.result(timeout=1.0) is output
 
     def test_returns_cached_future_when_already_completed(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         output = DiffusionOutput(output="cached_data")
         fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(output)
@@ -149,7 +114,7 @@ class TestWaitOutputReady:
         assert fut.result(timeout=1.0) is output
 
     def test_removes_from_cache_after_retrieval(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         output = DiffusionOutput(output="cached_data")
         with executor._futures_lock:
             executor._completed_outputs["abc123"] = output
@@ -164,7 +129,7 @@ class TestResultPumpDispatch:
     """Test _result_pump message routing (running the real pump in a thread)."""
 
     def test_non_async_message_placed_in_sync_buffer(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         msg = DiffusionOutput(output="sync_result")
         _feed_one_msg_to_pump(executor, msg)
 
@@ -173,7 +138,7 @@ class TestResultPumpDispatch:
         assert isinstance(retrieved, DiffusionOutput)
 
     def test_start_result_pump_reads_every_worker_queue(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         messages = [DiffusionOutput(output="rank0"), DiffusionOutput(output="rank1")]
         result_mqs = [MagicMock(), MagicMock()]
 
@@ -208,7 +173,7 @@ class TestResultPumpDispatch:
         assert sorted(received) == ["rank0", "rank1"]
 
     def test_compute_done_routes_to_rpc_future(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         rpc_id = "42"
         fut: concurrent.futures.Future[AsyncDiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
@@ -226,7 +191,7 @@ class TestResultPumpDispatch:
         assert result.kind == AsyncOutputKind.COMPUTE_DONE
 
     def test_output_ready_routes_to_output_future(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         async_output_id = "abc123"
         output = DiffusionOutput(output="final")
         fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
@@ -244,7 +209,7 @@ class TestResultPumpDispatch:
         assert fut.result(timeout=1.0) is output
 
     def test_output_ready_with_error_routes_to_future_as_exception(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         async_output_id = "abc123"
         fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
@@ -263,7 +228,7 @@ class TestResultPumpDispatch:
 
     def test_output_ready_caches_when_no_future_waiting(self):
         """When OUTPUT_READY arrives but no future is waiting, result is cached."""
-        executor = _make_executor()
+        executor = make_mp_executor()
         async_output_id = "abc123"
         output = DiffusionOutput(output="orphan")
 
@@ -282,7 +247,7 @@ class TestResultPumpDispatch:
 
     def test_output_ready_atomic_resolution_when_future_already_waiting(self):
         """When OUTPUT_READY arrives and a future is already waiting, resolve it directly."""
-        executor = _make_executor()
+        executor = make_mp_executor()
         async_output_id = "abc123"
         output = DiffusionOutput(output="waiting")
         fut = executor.wait_output_ready(async_output_id)
@@ -355,7 +320,7 @@ class TestBatchSplitDelivery:
         return batch, outputs
 
     def test_output_ready_after_split_map(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         req_ids = ["r0", "r1", "r2"]
         _, outputs = self._run(executor, req_ids, "batch-1", deliver_early=False)
 
@@ -366,7 +331,7 @@ class TestBatchSplitDelivery:
 
     def test_output_ready_before_split_map(self):
         """Regression: the whole batch used to be lost, hanging every request."""
-        executor = _make_executor()
+        executor = make_mp_executor()
         req_ids = ["r0", "r1", "r2"]
         _, outputs = self._run(executor, req_ids, "batch-1", deliver_early=True)
 
@@ -381,7 +346,7 @@ class TestBatchSplitDelivery:
 
     def test_engine_waiter_before_output_is_resolved(self):
         """Consumers already blocked in wait_output_ready must be woken."""
-        executor = _make_executor()
+        executor = make_mp_executor()
         req_ids = ["r0", "r1"]
         batch_id = "batch-2"
         futures = {rid: executor.wait_output_ready(f"{batch_id}/{rid}") for rid in req_ids}
@@ -398,7 +363,7 @@ class TestShutdownCleansUpFutures:
 
     @pytest.mark.parametrize("control_started", [False, True])
     def test_shutdown_joins_started_pumps(self, control_started):
-        executor = _make_executor()
+        executor = make_mp_executor()
         result = threading.Thread(target=executor._pump_stop.wait)
         control = threading.Thread(target=executor._pump_stop.wait)
         executor._result_pump_threads = [result]
@@ -414,7 +379,7 @@ class TestShutdownCleansUpFutures:
         assert executor._control_pump_thread is None
 
     def test_shutdown_sets_exception_on_pending_futures(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         rpc_fut: concurrent.futures.Future[AsyncDiffusionOutput] = concurrent.futures.Future()
         output_fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
@@ -457,7 +422,7 @@ class TestResultPumpCancelledFutureRace:
     """
 
     def test_compute_done_racing_cancel_does_not_crash_pump(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut = _racy_cancelled_future()
         with executor._futures_lock:
             executor._rpc_futures["1"] = fut
@@ -468,7 +433,7 @@ class TestResultPumpCancelledFutureRace:
         assert fut.cancelled()
 
     def test_output_ready_racing_cancel_does_not_crash_pump(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut = _racy_cancelled_future()
         with executor._futures_lock:
             executor._output_futures["abc123"] = fut
@@ -484,7 +449,7 @@ class TestResultPumpCancelledFutureRace:
         assert executor._completed_outputs == {}
 
     def test_batch_split_racing_cancel_does_not_crash_pump(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         cancelled_fut = _racy_cancelled_future()
         healthy_fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         with executor._futures_lock:
@@ -524,7 +489,7 @@ class TestResultPumpDiscardsDoneFuture:
     """
 
     def test_single_output_discards_for_cancelled_future(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.cancel()
         assert fut.cancelled() and fut.done()
@@ -542,7 +507,7 @@ class TestResultPumpDiscardsDoneFuture:
         assert "aid-x" not in executor._output_futures
 
     def test_batch_split_discards_for_cancelled_member(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         cancelled_fut: concurrent.futures.Future = concurrent.futures.Future()
         cancelled_fut.cancel()
         assert cancelled_fut.cancelled() and cancelled_fut.done()
@@ -581,7 +546,7 @@ class TestDropOutput:
     """
 
     def test_drops_already_cached_output(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="leaked"))
         with executor._futures_lock:
@@ -593,7 +558,7 @@ class TestDropOutput:
             assert "aid-1" not in executor._completed_outputs
 
     def test_prevents_caching_when_output_not_yet_arrived(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         # Abort finalized before OUTPUT_READY: register a placeholder waiter.
         executor.drop_output("aid-2")
@@ -612,7 +577,7 @@ class TestDropOutput:
             assert "aid-2" not in executor._output_futures
 
     def test_leaves_real_waiter_untouched(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         real = executor.wait_output_ready("aid-3")
 
         executor.drop_output("aid-3")
@@ -628,7 +593,7 @@ class TestDropOutput:
         late waiter must get a completed (failed) Future rather than a fresh
         one that never resolves — the verl-omni fully-async abort ordering.
         """
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         executor.drop_output("aid-dpw")
         msg = AsyncDiffusionOutput(
@@ -658,7 +623,7 @@ class TestDropOutput:
     def test_drop_then_wait_share_placeholder_and_fail_on_delivery(self):
         """drop_output → wait_output_ready (before pump) share one Future, and
         delivery terminates it with the dropped error instead of the tensors."""
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         executor.drop_output("aid-dw")
         fut = executor.wait_output_ready("aid-dw")
@@ -682,7 +647,7 @@ class TestDropOutput:
 
     def test_drop_after_cached_then_late_wait_fails_fast(self):
         """Result already cached → drop_output → late wait must not hang."""
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
@@ -700,7 +665,7 @@ class TestDropOutput:
             "vllm_omni.diffusion.executor.async_output_cache._DROPPED_OUTPUT_IDS_MAX",
             cap,
         )
-        executor = _make_executor()
+        executor = make_mp_executor()
         n = cap + 5
         for i in range(n):
             executor.drop_output(f"aid-b{i}")
@@ -736,7 +701,7 @@ class TestDropOutput:
             failed wait → a second late wait on the same id missed the record
             and hung.
         """
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         # step_streaming registers a real waiter.
         real = executor.wait_output_ready("aid-cx")
@@ -788,7 +753,7 @@ class TestDropOutput:
         abort-after-cancel skips _remember_dropped entirely and downstream
         pump delivery falls into the discard branch that used to lose the id.
         """
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         stale = executor.wait_output_ready("aid-stale")
         assert stale.cancel()
@@ -815,7 +780,7 @@ class TestDropOutput:
         successful Future — violating the "every late wait on a dropped id
         fails the same way" contract from wait_output_ready.
         """
-        executor = _make_executor()
+        executor = make_mp_executor()
 
         # (1) step_streaming registers a real waiter.
         real = executor.wait_output_ready("aid-tb")
@@ -879,7 +844,7 @@ class TestDropOutput:
                 self.cancel()
                 super().set_exception(exc)
 
-        executor = _make_executor()
+        executor = make_mp_executor()
         racy = _RaceCancellingFuture()
         with executor._futures_lock:
             executor._output_futures["aid-race"] = racy
@@ -910,7 +875,7 @@ class TestDropOutput:
     def test_batch_split_drop_placeholder_discards_member(self):
         """_deliver_batch_split applies the same contract: a dropped member is
         discarded (never cached), a live member is resolved directly."""
-        executor = _make_executor()
+        executor = make_mp_executor()
         live = executor.wait_output_ready("batch-d/r-live")
         executor.drop_output("batch-d/r-dropped")
         with executor._futures_lock:
@@ -944,7 +909,7 @@ class TestShutdownClearsCompletedOutputs:
     """shutdown() must release cached async outputs (issue #6413)."""
 
     def test_shutdown_clears_completed_outputs(self):
-        executor = _make_executor()
+        executor = make_mp_executor()
         fut: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
@@ -957,7 +922,7 @@ class TestShutdownClearsCompletedOutputs:
 
 @pytest.mark.parametrize("status_code,error_type", [(400, "BadRequestError"), (422, "ScheduleError"), (None, None)])
 def test_async_request_output_preserves_error_metadata(status_code, error_type):
-    executor = _make_executor()
+    executor = make_mp_executor()
     output = DiffusionOutput(error="request rejected", error_status_code=status_code, error_type=error_type)
     message = AsyncDiffusionOutput(
         kind=AsyncOutputKind.OUTPUT_READY,
@@ -977,7 +942,7 @@ def test_async_request_output_preserves_error_metadata(status_code, error_type):
 @pytest.mark.parametrize("dp_wave", [False, True])
 @pytest.mark.parametrize("status_code", [400, 422, None])
 def test_request_rpc_exception_keeps_metadata_for_every_request(monkeypatch, mocker, dp_wave, status_code):
-    executor = _make_executor()
+    executor = make_mp_executor()
     monkeypatch.setattr(executor_module, "uses_rank_local_dp_concurrency", lambda config: dp_wave)
     monkeypatch.setattr(executor_module, "uses_text_encoder_allgather", lambda config: False)
     error = (
@@ -1023,7 +988,7 @@ def test_dp_wave_key_resolves_attention_schedules_against_the_service(monkeypatc
     Without the service config, explicit ranges would be resolved against no profiles and rejected,
     failing a wave the scheduler formed. Mirrors the Ray executor test of the same name.
     """
-    executor = _make_executor()
+    executor = make_mp_executor()
     service = object()
     executor.od_config.diffusion_attention_schedule = service
     monkeypatch.setattr(executor_module, "uses_rank_local_dp_concurrency", lambda config: True)
@@ -1064,7 +1029,7 @@ def test_dp_wave_key_resolves_attention_schedules_against_the_service(monkeypatc
 
 
 def test_result_pump_routes_chunk_ready_without_completing_rpc():
-    executor = _make_executor()
+    executor = make_mp_executor()
     rpc_future: concurrent.futures.Future = concurrent.futures.Future()
     executor._rpc_futures["7"] = rpc_future
     seen: list[tuple] = []
@@ -1097,7 +1062,7 @@ def test_result_pump_routes_chunk_ready_without_completing_rpc():
 
 def test_result_pump_closed_chunk_ready_reclaims_shm(mocker):
     discard = mocker.patch("vllm_omni.diffusion.executor.multiproc_executor.discard_diffusion_output_shm")
-    executor = _make_executor()
+    executor = make_mp_executor()
     executor._closed = True
     seen: list[tuple] = []
     executor.register_chunk_ready_handler(lambda *args: seen.append(args))
@@ -1119,9 +1084,7 @@ def test_result_pump_closed_chunk_ready_reclaims_shm(mocker):
 
 @pytest.fixture
 def request_endpoint():
-    executor = _make_executor()
-    executor.bootstrap_spec = BOOTSTRAP
-    executor._failure_callbacks = []
+    executor = make_mp_executor(bootstrap_spec=BOOTSTRAP)
     req = OmniDiffusionRequest(request_id="one", prompt="a test", sampling_params=OmniDiffusionSamplingParams())
     scheduled = DiffusionSchedulerOutput(
         step_id=0,

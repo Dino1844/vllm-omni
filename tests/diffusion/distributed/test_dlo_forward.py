@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 import copy
+import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from threading import Event
@@ -17,12 +20,14 @@ import torch.distributed as dist
 from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, run_ranks
 from tests.diffusion.offloader.dlo_helpers import (
     RequestOnlyDLOPipeline,
+    TinyTransformer,
     dlo_config,
 )
 from tests.diffusion.offloader.helpers import patch_offload_runtime
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.distributed.parallel_state import (
     destroy_model_parallel,
     get_world_group,
@@ -47,23 +52,79 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
 
+class _TinyWanTransformer(TinyTransformer):
+    dtype = torch.float32
+
+    def forward(self, hidden_states, **kwargs):
+        return (super().forward(hidden_states),)
+
+
+def _dual_wan_pipeline():
+    from tests.diffusion.models.wan2_2.test_wan22_pipeline_diffuse import _make_pipeline
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import build_wan_scheduler
+
+    pipeline = _make_pipeline()
+    pipeline.od_config = dlo_config()
+    pipeline.od_config.model_class_name = "WanPipeline"
+    pipeline.od_config.flow_shift = pipeline._flow_shift = 12.0
+    pipeline.scheduler = build_wan_scheduler("unipc", pipeline._flow_shift)
+    pipeline.transformer = _TinyWanTransformer()
+    pipeline.transformer_2 = _TinyWanTransformer()
+    return pipeline
+
+
+def _warmup_wan(worker):
+    # Run the production engine, worker, runner and pipeline paths in this
+    # rank's process. Only the executor's local IPC hop is bypassed.
+    def rpc(method, *, args, kwargs, timeout):
+        return getattr(worker, method)(*args, **kwargs)
+
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = worker.od_config
+    engine.bootstrap_spec = worker.bootstrap_spec
+    engine._init_process_hooks(engine.od_config)
+    engine.executor = Mock(collective_rpc=rpc)
+    engine.close = Mock()
+    engine.run_startup_warmup()
+
+
 def _start_worker(pipeline, backend, device) -> tuple[DiffusionWorker, Mock]:
     forwards = Mock(wraps=backend.dit_forward)
     backend.dit_forward = forwards
-    runner = object.__new__(DiffusionModelRunner)
-    runner.od_config = dlo_config()
+    runner = DiffusionModelRunner(None, getattr(pipeline, "od_config", None) or dlo_config(), device)
     runner.pipeline = pipeline
     runner.offload_backend = backend
     worker = object.__new__(DiffusionWorker)
     worker.od_config = runner.od_config
     worker.model_runner = runner
+    worker.lora_manager = None
     worker.device = device
     worker.bootstrap_spec = replace(BOOTSTRAP, generation=0, dp_rank=torch.distributed.get_rank())
     worker._start_dp()
     return worker, forwards
 
 
-def _assert_request_boundary(worker: DiffusionWorker, forwards: Mock) -> None:
+@contextmanager
+def _check_warmup_on_all_ranks(worker: DiffusionWorker) -> Iterator[None]:
+    # A peer's first request can immediately add an assist to our live counters.
+    # Exchange failures too, so no peer waits at a barrier after a local assertion.
+    failure = None
+    try:
+        yield
+    except (Exception, pytest.fail.Exception):
+        failure = traceback.format_exc()
+        # A peer can still be waiting for our warmup vote.
+        worker._stop_dp()
+
+    group = get_world_group().cpu_group
+    failures: list[str | None] = [None] * dist.get_world_size(group)
+    dist.all_gather_object(failures, failure, group=group)
+    errors = [f"Warmup check failed on rank {rank}\n{error}" for rank, error in enumerate(failures) if error]
+    if errors:
+        raise AssertionError("\n".join(errors))
+
+
+def _assert_request_boundary(worker: DiffusionWorker, forwards: Mock, *, warmup_calls: int = 2) -> None:
     worker.wait_for_shutdown(timeout_s=20)
     group = get_world_group().cpu_group
     boundaries = [None] * dist.get_world_size(group)
@@ -71,6 +132,11 @@ def _assert_request_boundary(worker: DiffusionWorker, forwards: Mock) -> None:
     assert all(other == forwards.call_count for other in boundaries)
     assert worker._dp.fault is None
     assert worker._dp._assisted and worker._dp._real
+    metrics = worker._dp.metrics
+    assert sum(m.real_steps + m.assist_steps for m in metrics) == forwards.call_count - warmup_calls
+    for m in metrics:
+        assert m.vote_wait_s > 0
+        assert (m.assist_s > 0) == (m.assist_steps > 0)
 
 
 def _cpu_gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
@@ -98,20 +164,14 @@ def _cpu_gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
         with_text_embedder = mode == "concurrent_local_encoder_and_nested"
         with_encoder = with_text_embedder
         num_blocks = 3 if mode == "concurrent_local_encoder_and_nested" else 4
-        pipeline = RequestOnlyDLOPipeline(
-            dim=8,
-            num_blocks=num_blocks,
-            with_text_embedder=with_text_embedder,
-            with_encoder=with_encoder,
-        )
         if mode == "opposite_roots":
-            pipeline.transformer_2 = copy.deepcopy(pipeline.transformer)
-            with torch.no_grad():
-                for parameter in pipeline.transformer_2.parameters():
-                    parameter.mul_(0.5)
-            pipeline._dit_modules = ["transformer", "transformer_2"]
-            pipeline._offload_plan = replace(
-                pipeline._offload_plan, block_attrs={name: ("blocks",) for name in pipeline._dit_modules}
+            pipeline = _dual_wan_pipeline()
+        else:
+            pipeline = RequestOnlyDLOPipeline(
+                dim=8,
+                num_blocks=num_blocks,
+                with_text_embedder=with_text_embedder,
+                with_encoder=with_encoder,
             )
         golden = copy.deepcopy(pipeline)
 
@@ -136,29 +196,43 @@ def _cpu_gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
         pipeline.transformer.register_forward_hook(count)
         worker, forwards = _start_worker(pipeline, backend, torch.device("cpu"))
 
+        if mode == "warmup_failure":
+            # The leader fails before the first vote while its peer waits for work.
+            with pytest.raises(AssertionError, match="leader warmup failed") as error:
+                with _check_warmup_on_all_ranks(worker):
+                    worker._dp.warmup(lambda: pytest.fail("leader warmup failed"), timeout_s=20.0)
+            assert "Peer aborted the DP rendezvous" in str(error.value)
+            return
+
         warmup_prompt = torch.full((1, 8), 0.25 + 0.1 * rank)
         warmup_latent = torch.full((1, 8), 0.5 - 0.1 * rank)
 
-        def _warmup_real() -> None:
-            with torch.no_grad(), worker._dp.request():
-                pipeline.run_request(warmup_prompt, warmup_latent, num_steps=1)
-                if mode == "opposite_roots":
-                    pipeline.transformer_2(warmup_latent)
-
-        worker._dp.warmup(_warmup_real, timeout_s=20.0)
         if mode == "opposite_roots":
-            assert worker._dp._real == worker._dp._assisted == {1, 2}
+            with _check_warmup_on_all_ranks(worker):
+                _warmup_wan(worker)
+                assert worker._dp._real == worker._dp._assisted == {1, 2}
+                assert forwards.call_count == 6  # Three native UniPC steps in each role.
             with torch.no_grad(), worker._dp.request():
                 for i in range(8):
                     name = "transformer" if (rank + i) % 2 == 0 else "transformer_2"
                     actual = getattr(pipeline, name)(warmup_latent)
                     expected = getattr(golden, name)(warmup_latent)
                     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=0)
-            _assert_request_boundary(worker, forwards)
+            _assert_request_boundary(worker, forwards, warmup_calls=6)
+            assert [m.real_steps for m in worker._dp.metrics] == [4, 4]
             return
-        assert forwards.call_count == 2 and worker._dp._real and worker._dp._assisted
-        worker._dp.warmup(lambda: pytest.fail("Repeated warmup"), 1)
-        assert forwards.call_count == 2
+
+        def _warmup_real() -> None:
+            with torch.no_grad(), worker._dp.request():
+                pipeline.run_request(warmup_prompt, warmup_latent, num_steps=1)
+
+        with _check_warmup_on_all_ranks(worker):
+            worker._dp.warmup(_warmup_real, timeout_s=20.0)
+            assert forwards.call_count == 2 and worker._dp._real and worker._dp._assisted
+            (metrics,) = worker._dp.metrics
+            assert metrics.real_steps == metrics.assist_steps == 0
+            worker._dp.warmup(lambda: pytest.fail("Repeated warmup"), 1)
+            assert forwards.call_count == 2
 
         @torch.no_grad()
         def compare(prompt, latent, steps, delay=0.0):
@@ -170,6 +244,8 @@ def _cpu_gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
             torch.testing.assert_close(result, expected, atol=1e-6, rtol=0)
 
         if mode == "alternating_cache":
+            # Exercise asymmetric calls at the DP layer, independent of a
+            # pipeline's support for installing a cache backend.
             from vllm_omni.diffusion.cache.stepcache import StepCacheConfig, StepCacheState
 
             config = StepCacheConfig(sim_thresholds=(-1.0,), skip_countdowns=(rank + 1,))
@@ -240,6 +316,7 @@ def _cpu_gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
                 assert count.call_count == 1
         _assert_request_boundary(worker, forwards)
         if mode == "early_shutdown":
+            assert (metrics.real_steps, metrics.assist_steps) == ((4, 0) if rank == 1 else (0, 4))
             assert forwards.call_count == 2 + 4
         elif mode == "rejoin_and_release":
             assert forwards.call_count == 2 + 3
@@ -258,6 +335,7 @@ def _cpu_gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
 @pytest.mark.parametrize(
     "mode",
     [
+        "warmup_failure",
         "opposite_roots",
         "alternating_cache",
         "asymmetric_refill",
@@ -312,8 +390,9 @@ def _cuda_nccl_worker(rank: int, world_size: int, port: int) -> None:
                 warmup_latent = torch.full((2, 32), 0.4 - 0.1 * rank, device=device)
                 pipeline.run_request(warmup_prompt, warmup_latent, num_steps=1)
 
-        worker._dp.warmup(_warmup_real, timeout_s=30.0)
-        assert forwards.call_count == 2
+        with _check_warmup_on_all_ranks(worker):
+            worker._dp.warmup(_warmup_real, timeout_s=30.0)
+            assert forwards.call_count == 2
 
         max_diffs: list[float] = []
         with torch.no_grad():

@@ -18,7 +18,7 @@ from vllm_omni.diffusion.stage_control import ensure_cohort_control_supported
 from vllm_omni.engine.diffusion_cohort import CohortRecoveryPolicy, DiffusionCohort, UnconfirmedCohortExitError
 
 if TYPE_CHECKING:
-    from vllm_omni.engine.stage_client import StagePoolClient
+    from vllm_omni.engine.stage_client import StageClient, StagePoolClient
     from vllm_omni.engine.stage_pool import StagePool
 
 logger = init_logger(__name__)
@@ -60,10 +60,12 @@ class DiffusionCohortController:
         *,
         recovery_fn: CohortRecoveryFn | None = None,
         recovery_policy: CohortRecoveryPolicy | None = None,
+        cancel_recovery: Callable[[], None] | None = None,
     ) -> None:
         pools = {pool.stage_id: pool for pool in stage_pools}
         self._recovery_fn = recovery_fn
         self._policy = recovery_policy
+        self._cancel_recovery = cancel_recovery
         self._stopping = asyncio.Event()
         self.on_recovered: Callable[[int, tuple[int, ...]], None] | None = None
         self._stage_records: dict[int, list[_ManagedCohort]] = {}
@@ -96,6 +98,26 @@ class DiffusionCohortController:
 
     def owns_stage(self, stage_id: int) -> bool:
         return stage_id in self._stage_records
+
+    def has_healthy_group(self, stage_id: int, healthy: Mapping[int, StageClient]) -> bool:
+        """Return whether one active group still owns every client the frontend probed."""
+        for record in self._stage_records.get(stage_id, ()):
+            pool, cohort = record.pool, record.cohort
+            if record.state is not CohortState.ACTIVE:
+                continue
+            intact = all(
+                member in healthy and pool.clients[member] is healthy[member] and pool.is_replica_available(member)
+                for member in record.member_ids
+            )
+            # Recovery runs on another thread and can replace all slots during the check.
+            if (
+                intact
+                and record.cohort is cohort
+                and record.state is CohortState.ACTIVE
+                and not pool.is_stage_unavailable
+            ):
+                return True
+        return False
 
     def targets_cohort(self, stage_ids: Sequence[int] | None) -> bool:
         if stage_ids is None:
@@ -180,6 +202,9 @@ class DiffusionCohortController:
                 except UnconfirmedCohortExitError:
                     raise
                 except Exception as exc:
+                    if self._stopping.is_set() and record.candidate is None:
+                        # Shutdown interrupted startup before publication.
+                        return
                     logger.exception("Could not recover cohort %s generation %d", old.group_id, generation)
                     if not record.pool.live_num_replicas:
                         record.pool.set_stage_unavailable(str(exc))
@@ -234,9 +259,9 @@ class DiffusionCohortController:
             or group.replica_ids != record.member_ids
             or len(clients) != len(record.member_ids)
             or any(client is None for client in clients)
-            or any(pool.clients[member] is not None for member in record.member_ids)
         ):
             raise ValueError(f"Invalid replacement for cohort {record.cohort.group_id!r} generation {generation}")
+        pool.validate_replica_slots(record.member_ids, clients)
         try:
             for member, client in zip(record.member_ids, clients, strict=True):
                 pool.attach_replica_slot(member, client)
@@ -250,20 +275,31 @@ class DiffusionCohortController:
         record.healthy_since = time.monotonic()
         pool.clear_stage_unavailable()
 
+    def _stop_recovery(self) -> None:
+        if self._stopping.is_set():
+            return
+        self._stopping.set()
+        # A rebuild already running in asyncio.to_thread cannot be stopped
+        # by cancelling its waiter. Wake the runtime's blocking startup path.
+        if self._cancel_recovery is not None:
+            self._cancel_recovery()
+
     def shutdown_async(self, reason: str = "stage shutting down") -> asyncio.Future[list[None]]:
         """Stop retries immediately and join any in-flight startup and teardown."""
-        self._stopping.set()
+        self._stop_recovery()
         tasks = []
         for stage_id, records in self._stage_records.items():
             for record in records:
                 self.retire_member_group(stage_id, record.member_ids[0], reason)
                 if record.task is not None:
                     tasks.append(record.task)
-        return asyncio.gather(*tasks)
+        # Each caller can abandon its wait without cancelling the shared
+        # retirement tasks. The next shutdown rejoins those same tasks.
+        return asyncio.shield(asyncio.gather(*tasks))
 
     def shutdown_sync(self) -> None:
         """Retry unconfirmed exits after the orchestrator and its executor stop."""
-        self._stopping.set()
+        self._stop_recovery()
         for records in self._stage_records.values():
             for record in records:
                 record.cohort.shutdown()

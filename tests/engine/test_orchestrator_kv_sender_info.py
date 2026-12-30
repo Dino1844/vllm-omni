@@ -589,12 +589,14 @@ def test_prewarm_submits_bound_payload_endpoint_for_concurrent_replicas():
 
     target = SimpleNamespace(
         stage_type="llm",
+        is_stage_unavailable=False,
         stage_client=SimpleNamespace(engine_input_source=[0]),
         stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(hf_config=None, max_model_len=64)),
         submit_initial=submit,
         get_bound_replica_id=lambda key: {"a": 7, "b": 1}[key],
     )
     orchestrator.stage_pools = [source, target]
+    orchestrator.stage_metadata = [make_stage_metadata(), make_stage_metadata(stage_id=1)]
     orchestrator._stage_receives_async_chunks = lambda stage: True
     orchestrator._record_duplex_stage_submission = lambda *args: None
     orchestrator._emit_tx_edge = lambda **kwargs: None

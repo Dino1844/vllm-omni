@@ -39,6 +39,7 @@ from vllm_omni.distributed.omni_coordinator import (
 )
 from vllm_omni.distributed.weight_sharing.runtime import SharingRuntime
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
+from vllm_omni.engine.cohort_controller import DiffusionCohortController
 from vllm_omni.engine.errors import NativeKVHandoffError
 from vllm_omni.engine.messages import (
     AbortRequestMessage,
@@ -474,6 +475,7 @@ def _build_harness(
     log_stats: bool = False,
     stage_pools: list[StagePool] | None = None,
     stage_metadata: list[StageMetadata] | None = None,
+    cohort_controller: DiffusionCohortController | None = None,
     weight_sharing: SharingRuntime | None = None,
     dit_load_aware_config: list[dict[str, Any]] | None = None,
 ) -> OrchestratorFixture:
@@ -515,6 +517,7 @@ def _build_harness(
                     stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(stage_pools)
                 ],
                 async_chunk=async_chunk,
+                cohort_controller=cohort_controller,
                 log_stats=log_stats,
                 dit_load_aware_config=dit_load_aware_config,
             )
@@ -5206,6 +5209,11 @@ def test_per_sample_kv_is_not_used_with_async_chunk(async_chunk: bool, feeds: bo
     )
     # Async-chunk prewarm submits the diffusion stage before the sample count is set.
     orchestrator.async_chunk = async_chunk
+    assert orchestrator._feeds_per_sample_kv_stage(0, 1) is feeds
+
+    # An unavailable diffusion stage doesn't change the pipeline's KV contract.
+    pools[1].detach_replica_slot(0)
+    pools[1].set_stage_unavailable("recovering")
     assert orchestrator._feeds_per_sample_kv_stage(0, 1) is feeds
 
 

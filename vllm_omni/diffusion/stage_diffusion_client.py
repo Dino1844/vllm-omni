@@ -25,6 +25,11 @@ import zmq.asyncio
 from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni.diffusion.stage_control import (
+    COHORT_TERMINATE_GRACE_S,
+    MP_SHUTDOWN_GRACE_S,
+    STAGE_PROCESS_JOIN_TIMEOUT_S,
+)
 from vllm_omni.diffusion.stage_diffusion_proc import (
     StageDiffusionProc,
     StageDiffusionProcManager,
@@ -44,7 +49,6 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniPromptType
 
 logger = init_logger(__name__)
-_MP_SHUTDOWN_GRACE_S = 30.0
 
 
 def create_diffusion_client(
@@ -409,7 +413,10 @@ class StageDiffusionClient(StageClientBase):
                 await asyncio.sleep(0.01)
 
     async def _poll_response(self, timeout_ms: float) -> None:
-        if self._shutting_down:
+        # The orchestrator pre-marks _shutting_down to silence the process
+        # monitor. SharingRuntime still needs control replies until the
+        # transport actually shuts down and sets _engine_dead.
+        if self._engine_dead:
             return
         poll = asyncio.ensure_future(self._response_poller.poll(timeout=timeout_ms))
         self._response_polls.add(poll)
@@ -612,7 +619,7 @@ class StageDiffusionClient(StageClientBase):
                 # no exception raised on timeout (capped at 100ms so the
                 # engine-dead check still fires regularly).
                 await self._poll_response(min(poll_timeout_ms, 100))
-                if self._shutting_down:
+                if self._shutting_down and self._engine_dead:
                     raise EngineDeadError()
         finally:
             del self._pending_rpcs[rpc_id]
@@ -651,40 +658,44 @@ class StageDiffusionClient(StageClientBase):
             self._response_socket.close(linger=0)
             self._zmq_ctx.term()
 
+    @staticmethod
+    def _shutdown_timeouts(manager: StageDiffusionProcManager) -> tuple[float, float]:
+        """Seconds allowed after a shutdown message and after SIGTERM."""
+        if manager.distributed_executor_backend == "ray":
+            return 10.0, 10.0  # Allow the subprocess to kill its remote actors.
+        if manager.bootstrap_spec is not None:
+            return MP_SHUTDOWN_GRACE_S, COHORT_TERMINATE_GRACE_S
+        if manager.uses_multiproc:
+            # Worker grace plus TERM/KILL and stage finalization. NPU
+            # workers have a 60s grace period instead of the usual 15s.
+            return (80.0 if current_omni_platform.is_npu() else MP_SHUTDOWN_GRACE_S), 10.0
+        return 0.0, 10.0
+
+    @property
+    def shutdown_timeout_s(self) -> float:
+        """Maximum process wait for a synchronous shutdown of this replica."""
+        if self._proc_manager is None:
+            return 0.0
+        return sum(self._shutdown_timeouts(self._proc_manager)) + STAGE_PROCESS_JOIN_TIMEOUT_S
+
     def _stop_process(self, shutdown_requested: bool) -> None:
-        if self._proc_manager is not None and self._proc_manager.proc.is_alive():
-            if self._proc_manager.distributed_executor_backend == "ray":
-                # Let the subprocess kill its remote actors before terminating it.
-                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=10.0)
-                if not stopped:
-                    logger.warning(
-                        "Stage-%d Ray diffusion subprocess did not stop within %.1fs; "
-                        "falling back to signal-based shutdown",
-                        self.stage_id,
-                        10.0,
-                    )
-                    self._proc_manager.shutdown(timeout=10.0)
-            elif self._proc_manager.bootstrap_spec is not None:
-                # A peer stuck in a collective can consume all three worker
-                # shutdown windows (15 + 5 + 5 s). Let the stage reap it and
-                # unlink its queues before signalling the stage itself.
-                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=_MP_SHUTDOWN_GRACE_S)
-                if not stopped:
-                    self._proc_manager.shutdown(timeout=5.0)
-            elif current_omni_platform.is_npu() and self._proc_manager.uses_multiproc:
-                # Allow the executor's 60s worker grace, its two 5s escalation
-                # windows, and stage finalization before signalling the tree.
-                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=80.0)
-                if not stopped:
-                    self._proc_manager.shutdown(timeout=10.0)
-            elif self._proc_manager.uses_multiproc:
-                # Give the child process time to close its worker tree before
-                # falling back to signal-based termination.
-                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=_MP_SHUTDOWN_GRACE_S)
-                if not stopped:
-                    self._proc_manager.shutdown(timeout=10.0)
-            else:
-                self._proc_manager.shutdown(timeout=10.0)
+        manager = self._proc_manager
+        if manager is None or not manager.proc.is_alive():
+            return
+        grace, terminate = self._shutdown_timeouts(manager)
+        if shutdown_requested and grace and manager.wait_for_shutdown(timeout=grace):
+            return
+        if manager.distributed_executor_backend == "ray":
+            logger.warning(
+                "Stage-%d Ray diffusion subprocess did not stop within %.1fs; falling back to signal-based shutdown",
+                self.stage_id,
+                grace,
+            )
+        elif manager.bootstrap_spec is not None and not shutdown_requested:
+            # SIGTERM is the first notification. Allow the worker cleanup
+            # that normally starts on receipt of the shutdown message.
+            terminate = grace
+        manager.shutdown(timeout=terminate)
 
     async def shutdown_async(self) -> None:
         """Keep socket operations on the loop that owns the in-flight polls."""

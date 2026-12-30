@@ -23,7 +23,8 @@ from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.worker.dp_forward import BoundDPForward
+    from vllm_omni.diffusion.worker.dp_forward import DPForwardBinding
+    from vllm_omni.metrics.prometheus import DiffusionDPMetrics
 
 logger = init_logger(__name__)
 
@@ -36,14 +37,16 @@ class DPProgress:
         group: DataParallelGroupCoordinator,
         bootstrap: BootstrapSpec,
         device: torch.device,
-        binding: BoundDPForward,
+        binding: DPForwardBinding,
         stream: Any | None = None,
         *,
         wave_timeout_s: float,
+        metrics: tuple[DiffusionDPMetrics, ...] = (),
     ) -> None:
         self._group = group
         self._bootstrap = bootstrap
         self._wave_timeout_s = wave_timeout_s
+        self.metrics = metrics
         self.device = device
         self._binding = binding
         self.fault: GenerationFault | None = None
@@ -62,6 +65,7 @@ class DPProgress:
         self._cv = threading.Condition()
         self._pending = 0
         self._running = self._waiting = False
+        self._wake_in_flight = False
         self._barrier_phase = DPPhase.IDLE
         self._loop: ExitStack | None = None
         self._shared_stream = stream
@@ -77,20 +81,22 @@ class DPProgress:
         for thread in self._threads:
             thread.start()
 
-    def _notify(self) -> None:
+    def _stop_locked(self) -> Callable[[], None] | None:
+        self._stopped.set()
         self._cv.notify_all()
-        if self._waiting:
-            self._group.wake_up(abort=self._stopped.is_set())
+        return self._group.prepare_wake(abort=True) if self._waiting else None
 
     def close(self) -> None:
         with self._cv:
-            self._stopped.set()
-            self._notify()
+            wake = self._stop_locked()
+        if wake is not None:
+            wake()
         for thread in self._threads:
             if thread.is_alive() and thread is not threading.current_thread():
                 thread.join(5.0)
         if any(thread.is_alive() for thread in self._threads):
             raise RuntimeError("Cannot release model weights while DP progress is running")
+        self._publish_metrics()
         self._on_fault = None
 
     def set_fault_callback(self, callback: Callable[[GenerationFault], None]) -> None:
@@ -107,12 +113,10 @@ class DPProgress:
             if self.fault is not None:
                 return
             fault = self.fault = GenerationFault(self._bootstrap.generation, reason)
-            self._stopped.set()
             self._barrier_phase = DPPhase.IDLE
-            self._cv.notify_all()
+            wake = self._stop_locked()
             callback = self._on_fault if notify else None
             self._fault_reported = not notify or callback is not None
-            wake = self._group.prepare_wake(abort=True) if self._waiting else None
         try:
             if callback is not None:
                 callback(fault)
@@ -161,6 +165,35 @@ class DPProgress:
             self._loop = None
             self._cv.notify_all()
 
+    def _signal_wake(self, wake: Callable[[], None]) -> None:
+        try:
+            wake()
+        except Exception as exc:
+            # Fail while the idle epoch is still pinned so peers get an abort.
+            if not self._stopped.is_set():
+                self._fail(f"DP wake failed: {exc}")
+            raise
+
+    @contextmanager
+    def _publish(self) -> Iterator[None]:
+        """Publish one forward or barrier under the lock, then signal the captured idle epoch."""
+        with self._cv:
+            self._check()
+            if self._pending or self._running or self._barrier_phase:
+                raise RuntimeError("Concurrent DP forwards or lifecycle transition")
+            yield
+            self._cv.notify_all()
+            if not self._waiting:
+                return
+            wake = self._group.prepare_wake()
+            self._wake_in_flight = True
+        try:
+            self._signal_wake(wake)
+        finally:
+            with self._cv:
+                self._wake_in_flight = False
+                self._cv.notify_all()
+
     @contextmanager
     def _participate(self, root: int = 1) -> Iterator[None]:
         """A cancellation may skip a future forward, never a published one."""
@@ -173,15 +206,12 @@ class DPProgress:
         self._mark_progress()
         try:
             loop = get_forward_context().denoise_scope if is_forward_context_available() else None
-            with self._cv:
-                self._check()
-                if self._pending or self._running or self._barrier_phase:
-                    raise RuntimeError("Concurrent DP forwards or lifecycle transition")
+            with self._publish():
                 if loop is not None and self._loop is not loop:
                     loop.callback(self._end_denoise)
                     self._loop = loop
                 self._pending = root
-                self._notify()
+            with self._cv:
                 self._cv.wait_for(lambda: self._running or self._stopped.is_set())
                 self._check()
             with defer_request_cancellation():
@@ -198,6 +228,27 @@ class DPProgress:
         if is_local_request_cancelled():
             raise DiffusionRequestAbortedError("Request cancelled after shared call")
 
+    def _wait_for_work(self, phase: DPPhase) -> bool:
+        """Account for work published between the vote and going idle."""
+        with self._cv:
+            self._waiting = True
+            stopped = self._stopped.is_set()
+            changed = self._pending or phase != self._barrier_phase or stopped
+            wake = self._group.prepare_wake(abort=stopped) if changed else None
+        resume = False
+        try:
+            if wake is not None:
+                self._signal_wake(wake)
+            resume = self._group.wait_for_work()
+            return resume
+        finally:
+            with self._cv:
+                self._waiting = False
+                # A peer can wake us before our own write finishes. The next
+                # vote lets rank zero delete the key, so finish writing first.
+                if resume and self._wake_in_flight:
+                    self._cv.wait_for(lambda: not self._wake_in_flight or self._stopped.is_set())
+
     def _progress(self) -> None:
         """Choose a role once per vote. A later publication waits for the next vote."""
         try:
@@ -207,21 +258,15 @@ class DPProgress:
                 with self._cv:
                     pending = self._pending
                     phase = DPPhase.ABORT if self._stopped.is_set() else self._barrier_phase
+                vote_start = time.monotonic()
                 vote = self._group.sync_dp_state(pending, phase)
+                vote_wait = time.monotonic() - vote_start
                 if vote is None:
                     break
                 work, complete = vote
                 if not work and not complete:
-                    with self._cv:
-                        self._waiting = True
-                        if self._pending or phase != self._barrier_phase or self._stopped.is_set():
-                            self._notify()
-                    try:
-                        if not self._group.wait_for_work():
-                            break
-                    finally:
-                        with self._cv:
-                            self._waiting = False
+                    if not self._wait_for_work(phase):
+                        break
                     continue
                 with self._cv:
                     if complete:
@@ -236,6 +281,15 @@ class DPProgress:
                     if phase != DPPhase.SHUTDOWN:
                         self._check()
                     real = self._pending == work
+                    # Count the committed role before granting the forward.
+                    # The caller may finish before this thread runs again.
+                    metrics = self.metrics[work - 1] if self.metrics and self._phase == DPPhase.PEERS_WARM else None
+                    if metrics is not None:
+                        metrics.vote_wait_s += vote_wait
+                        if real:
+                            metrics.real_steps += 1
+                        else:
+                            metrics.assist_steps += 1
                     if real:
                         self._pending = 0
                         self._running = True
@@ -243,7 +297,10 @@ class DPProgress:
                         self._cv.wait_for(lambda: not self._running or self._stopped.is_set())
                         self._check()
                 if not real:
+                    assist_start = time.monotonic()
                     self._assist(work)
+                    if metrics is not None:
+                        metrics.assist_s += time.monotonic() - assist_start
                     self._track_event(self._shared_stream)
                     self._assisted.add(work)
                 self._active_since = None
@@ -263,9 +320,32 @@ class DPProgress:
                 self._events.popleft()
         return None
 
-    def _monitor(self) -> None:
-        while not self._stopped.wait(0.25):
+    def _publish_metrics(self) -> None:
+        for metrics in self.metrics:
             try:
+                if metrics.publish():
+                    logger.info(
+                        "DP progress generation=%d backend=%s rank=%d root=%s real=%d assist=%d "
+                        "vote_wait_s=%.4f assist_s=%.4f",
+                        self._bootstrap.generation,
+                        metrics.backend,
+                        self._bootstrap.dp_rank,
+                        metrics.root,
+                        metrics.real_steps,
+                        metrics.assist_steps,
+                        metrics.vote_wait_s,
+                        metrics.assist_s,
+                    )
+            except Exception:
+                logger.warning("Failed to publish diffusion DP metrics", exc_info=True)
+
+    def _monitor(self) -> None:
+        try:
+            if self._shared_stream is not None:
+                # Releasing completed events can initialize this thread's default device.
+                current_omni_platform.set_device(self.device)
+            next_report = time.monotonic() + 10.0
+            while not self._stopped.wait(0.25):
                 timeout = self._wave_timeout_s if self._warmup_done else self._bootstrap.startup_timeout_s
                 for label, start in (
                     ("commit", self._active_since),
@@ -274,20 +354,19 @@ class DPProgress:
                 ):
                     if start is not None and time.monotonic() - start > timeout:
                         raise TimeoutError(f"DP {label} stalled for more than {timeout:g}s")
-            except Exception as exc:
-                if not self._stopped.is_set():
-                    self._fail(str(exc))
-                return
+                if time.monotonic() >= next_report:
+                    self._publish_metrics()
+                    next_report = time.monotonic() + 10.0
+        except Exception as exc:
+            if not self._stopped.is_set():
+                self._fail(str(exc))
 
     def _barrier(self, target: DPPhase, deadline: float) -> None:
-        with self._cv:
-            self._check()
-            if self._barrier_phase or self._pending or self._running:
-                raise RuntimeError("Concurrent DP forwards or lifecycle transition")
+        with self._publish():
             if target != DPPhase.SHUTDOWN and target != self._phase + 1:
                 raise RuntimeError(f"Unexpected DP transition {self._phase.name} to {target.name}")
             self._barrier_phase = target
-            self._notify()
+        with self._cv:
             if self._cv.wait_for(lambda: self._phase == target or self._stopped.is_set(), deadline - time.monotonic()):
                 self._check()
                 return

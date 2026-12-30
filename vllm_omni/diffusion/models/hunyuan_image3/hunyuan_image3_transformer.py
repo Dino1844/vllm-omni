@@ -78,8 +78,8 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
-    denoise_loop,
     check_scheduler_sigmas,
+    denoise_loop,
     get_forward_context,
     get_paged_kv_computed_tokens,
     is_forward_context_available,
@@ -2266,18 +2266,6 @@ class HunyuanImage3Model(nn.Module):
             ),
             prefix=f"{prefix}.layers" if prefix else "layers",
         )
-        # Keep shared RoPE caches outside streamed layers. The vLLM RoPE
-        # factory may return one module for several layers.
-        rotary_embeddings: dict[int, nn.Module] = {}
-        for layer in self.layers[self.start_layer : self.end_layer]:
-            attention = getattr(layer, "self_attn", None)
-            rotary_emb = getattr(attention, "rotary_emb", None)
-            if rotary_emb is None:
-                continue
-            rotary_embeddings[id(rotary_emb)] = rotary_emb
-            del attention.rotary_emb
-            object.__setattr__(attention, "rotary_emb", rotary_emb)
-        self.rotary_embeddings = nn.ModuleList(rotary_embeddings.values())
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:

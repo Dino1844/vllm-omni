@@ -4178,9 +4178,13 @@ class OrchestratorBase:
                 # execute before that conditioning payload arrives.
                 continue
 
-            stage_metadata = getattr(self, "stage_metadata", None)
-            meta = stage_metadata[next_stage_id] if stage_metadata and next_stage_id < len(stage_metadata) else None
-            src_candidates = getattr(meta, "engine_input_source", None)
+            # A retiring cohort can leave no client from which to infer the
+            # stage type. Fail before binding a route or building a placeholder.
+            if next_pool.is_stage_unavailable:
+                await self._fail_request_dead_stage(request_id, next_stage_id)
+                return False
+            meta = self.stage_metadata[next_stage_id]
+            src_candidates = meta.engine_input_source
             prev_stage_id = int(src_candidates[0]) if src_candidates else next_stage_id - 1
             for route_stage_id in (prev_stage_id, next_stage_id):
                 try:
@@ -4202,19 +4206,13 @@ class OrchestratorBase:
             )
             _t_submit_start = _time.perf_counter()
 
-            if next_pool.stage_type == "diffusion":
-                submit_kwargs = self._diffusion_submit_kwargs(
-                    request_id,
-                    next_stage_id - 1,
-                    self.stage_metadata[next_stage_id],
-                    req_state,
-                )
+            if meta.stage_type == "diffusion":
                 submitted = await self._dispatch_or_fail_request(
                     lambda: next_pool.submit_initial(
                         request_id,
                         req_state,
                         req_state.prompt,
-                        submit_kwargs=submit_kwargs,
+                        submit_kwargs=self._diffusion_submit_kwargs(request_id, next_stage_id - 1, meta, req_state),
                         **route_kwargs,
                     ),
                     req_id=request_id,
@@ -4482,14 +4480,18 @@ class OrchestratorBase:
         if self._stages_shutdown:
             return
 
+        total = sum(pool.live_num_replicas for pool in self.stage_pools)
+        logger.info("[Orchestrator] Shutting down all %d client(s)", total)
+        if self._cohorts is not None:
+            # A cancelled waiter can rejoin retirement. Claim the remaining
+            # synchronous cleanup only after that join succeeds.
+            await self._cohorts.shutdown_async()
+            if self._stages_shutdown:
+                return
         self._stages_shutdown = True
         if self._stat_logger is not None:
             for engine_idx in self._stage_replica_to_engine_idx.values():
                 self._stat_logger.remove_stage_post_warmup_memory(engine_idx=engine_idx)
-        total = sum(pool.live_num_replicas for pool in self.stage_pools)
-        logger.info("[Orchestrator] Shutting down all %d client(s)", total)
-        if self._cohorts is not None:
-            await self._cohorts.shutdown_async()
         for pool in self.stage_pools:
             if self._cohorts is not None and self._cohorts.owns_stage(pool.stage_id):
                 continue
@@ -4631,7 +4633,7 @@ class Orchestrator(OrchestratorBase):
         self.request_states[req_id] = req_state
         self._register_running_request(req_state)
         # Ensure LLM stages update core engine request metadata that's now stale
-        if self.stage_pools[receiver_stage_id].stage_type == "llm":
+        if self.stage_metadata[receiver_stage_id].stage_type == "llm":
             # Like the entry stage, a yielding stage returns its payload when the next stage takes a full payload.
             return_stage_payload = (
                 yield_stage_id is not None and self.stage_pools[yield_stage_id + 1].takes_full_payload_input
@@ -4675,7 +4677,7 @@ class Orchestrator(OrchestratorBase):
             not self.async_chunk
             and final_stage_id == stage_id + 1
             and self.stage_pools[stage_id].per_sample_kv
-            and self.stage_pools[final_stage_id].stage_type == "diffusion"
+            and self.stage_metadata[final_stage_id].stage_type == "diffusion"
         )
 
     def _per_sample_kv_limit(self, stage_id: int) -> float:

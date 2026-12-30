@@ -12,10 +12,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import multiprocessing.connection
+import os
 import signal
 import threading
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
@@ -43,7 +44,12 @@ from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.stage_control import HOST_LOCAL_METHODS, ensure_cohort_control_supported
+from vllm_omni.diffusion.stage_control import (
+    HOST_LOCAL_METHODS,
+    MP_SHUTDOWN_GRACE_S,
+    STAGE_PROCESS_JOIN_TIMEOUT_S,
+    ensure_cohort_control_supported,
+)
 from vllm_omni.diffusion.startup_memory_guard import host_memory_guard
 from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
@@ -174,8 +180,16 @@ class StageDiffusionProc:
         if self._bootstrap_spec is not None:
             self._engine = DiffusionEngine.make_engine(self._od_config, bootstrap_spec=self._bootstrap_spec)
         else:
-            worker_count = int(getattr(self._od_config, "num_gpus", None) or 1)
-            with host_memory_guard(self._od_config.model or self._model, worker_count):
+            from vllm_omni.diffusion.executor.uniproc_executor import UniProcDiffusionExecutor
+
+            # Ray only knows the per-host worker counts after actor placement.
+            executor_cls = DiffusionExecutor.get_class(self._od_config)
+            local = executor_cls.uses_multiproc or issubclass(executor_cls, UniProcDiffusionExecutor)
+            worker_count = int(self._od_config.num_gpus or 1) if local else None
+            with host_memory_guard(
+                self._od_config.model or self._model, worker_count, config=self._od_config
+            ) as budget:
+                self._od_config._host_memory_budget = budget
                 self._engine = DiffusionEngine.make_engine(self._od_config, bootstrap_spec=self._bootstrap_spec)
         self._executor = ThreadPoolExecutor(max_workers=1)
         logger.info("StageDiffusionProc initialized with model: %s", self._model)
@@ -903,6 +917,26 @@ class StageDiffusionProc:
             proc.close()
 
 
+def allocate_diffusion_addresses() -> EngineZmqAddresses:
+    return EngineZmqAddresses(inputs=[get_open_zmq_ipc_path()], outputs=[get_open_zmq_ipc_path()])
+
+
+def validate_cohort_addresses(endpoints: Iterable[EngineZmqAddresses]) -> set[str]:
+    """Return canonical endpoint names after rejecting duplicates and occupied IPC paths."""
+    seen: set[str] = set()
+    for pair in endpoints:
+        for address in (pair.inputs[0], pair.outputs[0]):
+            if address.startswith("ipc://") and not address.startswith("ipc://@"):
+                path = address.removeprefix("ipc://")
+                if os.path.lexists(path):
+                    raise ValueError(f"Diffusion IPC address {address!r} is already in use")
+                address = f"ipc://{os.path.realpath(path)}"
+            if address in seen:
+                raise ValueError(f"Duplicate diffusion bind address {address!r}")
+            seen.add(address)
+    return seen
+
+
 class StageDiffusionProcManager:
     """Owns a StageDiffusionProc subprocess.
 
@@ -918,7 +952,7 @@ class StageDiffusionProcManager:
         *,
         model: str,
         od_config: OmniDiffusionConfig,
-        stage_init_timeout: int,
+        stage_init_timeout: float,
         handshake_address: str | None = None,
         addresses: EngineZmqAddresses | None = None,
         omni_coordinator_address: str | None = None,
@@ -929,10 +963,11 @@ class StageDiffusionProcManager:
         bootstrap = {"bootstrap_spec": bootstrap_spec} if bootstrap_spec is not None else {}
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
         handshake_address = handshake_address or get_open_zmq_ipc_path()
-        addresses = addresses or EngineZmqAddresses(
-            inputs=[get_open_zmq_ipc_path()],
-            outputs=[get_open_zmq_ipc_path()],
-        )
+        addresses = addresses or allocate_diffusion_addresses()
+        if bootstrap_spec is not None:
+            # This rank can connect to its endpoints while other ranks are
+            # still warming up, before the frontend binds the whole group.
+            validate_cohort_addresses((addresses,))
 
         ctx = get_mp_context()
         from vllm_omni.distributed.weight_sharing.runtime import CONFIG_KEY
@@ -1062,7 +1097,7 @@ class StageDiffusionProcManager:
         self.failed_proc_name = None
         return self
 
-    def _wait_until_started(self, handshake_address: str, stage_init_timeout: int) -> None:
+    def _wait_until_started(self, handshake_address: str, stage_init_timeout: float) -> None:
         try:
             with zmq_socket_ctx(handshake_address, zmq.ROUTER, bind=True) as handshake_socket:
                 wait_for_engine_startup_with_deadline(
@@ -1096,9 +1131,13 @@ class StageDiffusionProcManager:
 
     def shutdown(self, timeout: float | None = None) -> None:
         self.manager_stopped = True
+        if timeout is None and self.bootstrap_spec is not None:
+            # Before READY there is no client to request a graceful shutdown.
+            # SIGTERM starts executor cleanup, including worker and SHM reaping.
+            timeout = MP_SHUTDOWN_GRACE_S
         try:
             shutdown([self.proc], timeout=timeout)
-            self.proc.join(timeout=2.0)
+            self.proc.join(timeout=STAGE_PROCESS_JOIN_TIMEOUT_S)
             if self.proc.is_alive():
                 raise RuntimeError(f"Diffusion subprocess {self.proc.pid} did not exit after shutdown")
         finally:

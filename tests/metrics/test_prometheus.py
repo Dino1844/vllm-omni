@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import re
 from functools import partial
 
@@ -28,6 +29,55 @@ _PIPELINE_METRICS = [
 @pytest.fixture(scope="module")
 def registry() -> CollectorRegistry:
     return REGISTRY
+
+
+def _publish_worker_metrics() -> None:
+    metrics = prom_module.DiffusionDPMetrics("spawn-dp", 1, "dlo", 0, 2)
+    metrics.real_steps = 3
+    metrics.assist_steps = 1
+    metrics.publish()
+
+
+def test_diffusion_dp_scrapes_worker_counters_after_worker_exit(tmp_path, monkeypatch):
+    from vllm.v1.metrics.prometheus import get_prometheus_registry
+
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    worker = multiprocessing.get_context("spawn").Process(target=_publish_worker_metrics)
+    worker.start()
+    try:
+        worker.join(timeout=60)
+        assert worker.exitcode == 0
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+    registry = get_prometheus_registry()
+    labels = dict(model_name="spawn-dp", stage="1", backend="dlo", rank="0", root="2")
+    assert registry.get_sample_value(defs.DP_REAL_STEPS, labels) == 3
+    assert registry.get_sample_value(defs.DP_ASSIST_STEPS, labels) == 1
+    assert registry.get_sample_value(defs.DP_COLLECTIVE_ROUNDS, labels) == 4
+
+
+def test_diffusion_dp_reports_each_root_once_across_restarts(registry):
+    labels = dict(model_name="test-dp", stage="1", backend="dlo", rank="0", root="2")
+    first = prom_module.DiffusionDPMetrics("test-dp", 1, "dlo", 0, 2)
+    first.real_steps = 3
+    first.assist_steps = 2
+    first.vote_wait_s = 0.5
+    first.assist_s = 0.125
+    assert first.publish()
+    assert not first.publish()
+    first.real_steps += 1
+    assert first.publish()
+    restarted = prom_module.DiffusionDPMetrics("test-dp", 1, "dlo", 0, 2)
+    restarted.assist_steps = 1
+    assert restarted.publish()
+    assert registry.get_sample_value(defs.DP_REAL_STEPS, labels) == 4
+    assert registry.get_sample_value(defs.DP_ASSIST_STEPS, labels) == 3
+    assert registry.get_sample_value(defs.DP_COLLECTIVE_ROUNDS, labels) == 7
+    assert registry.get_sample_value(defs.DP_VOTE_WAIT, labels) == 0.5
+    assert registry.get_sample_value(defs.DP_ASSIST_TIME, labels) == 0.125
+    assert registry.get_sample_value(defs.DP_REAL_STEPS, {**labels, "root": "1"}) is None
 
 
 @pytest.fixture(scope="module")

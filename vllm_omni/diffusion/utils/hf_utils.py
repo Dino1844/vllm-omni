@@ -5,6 +5,7 @@ import json
 import os
 from collections.abc import Mapping
 from functools import lru_cache
+from pathlib import Path
 
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_file_to_dict
@@ -15,6 +16,12 @@ DIFFUSION_MODEL_INDEX_FILES = (
     "model_index.json",
     "modular_model_index.json",
 )
+
+DIFFUSION_MODEL_WEIGHTS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
+TRANSFORMER_WEIGHTS_INDEX = "model.safetensors.index.json"
+DIFFUSION_MODEL_BIN_WEIGHTS_INDEX = "diffusion_pytorch_model.bin.index.json"
+SAFETENSORS_INDEX_FILES = [DIFFUSION_MODEL_WEIGHTS_INDEX, TRANSFORMER_WEIGHTS_INDEX]
+PT_INDEX_FILES = [DIFFUSION_MODEL_BIN_WEIGHTS_INDEX]
 
 _MAGI2_MODEL_ID = "sand-ai/MAGI-2-preview"
 _MAGI2_REQUIRED_FILES = (
@@ -33,6 +40,19 @@ _STABLE_AUDIO_3_MODEL_IDS = frozenset(
         "stabilityai/stable-audio-3-small-sfx",
     }
 )
+
+
+def read_weight_index(index_path: Path) -> list[str]:
+    """Read the authoritative manifest without opening any weight payloads."""
+    index_file = index_path.name
+    with open(index_path, encoding="utf-8") as f:
+        index = json.load(f)
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Weight index {index_file} must contain a non-empty `weight_map`")
+    if not all(isinstance(filename, str) and filename for filename in weight_map.values()):
+        raise ValueError(f"Weight index {index_file} contains an invalid shard filename")
+    return sorted(set(weight_map.values()))
 
 
 def get_diffusion_model_index(

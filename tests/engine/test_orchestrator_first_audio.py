@@ -10,6 +10,7 @@ import torch
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import FinishReason
 
+from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.cfg_companion_tracker import CfgCompanionTracker
 from vllm_omni.engine.messages import ErrorMessage, OutputMessage
@@ -285,6 +286,8 @@ async def test_prewarm_flushes_first_audio_after_successful_submission(mocker, p
     await obj._route_upstream_first_audio(0, 0, _raw(first=True, samples=(10, 11)))
     pool = obj.stage_pools[1]
     pool.stage_type = "llm"
+    pool.is_stage_unavailable = False
+    obj.stage_metadata = [make_stage_metadata(stage_id=i) for i in range(req_state.final_stage_id + 1)]
     pool.stage_vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=None))
     obj.stage_pools[0].get_bound_replica_id = lambda request_id: 0
     obj._stage_receives_async_chunks = lambda stage: True

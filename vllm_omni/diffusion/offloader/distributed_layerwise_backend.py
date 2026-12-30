@@ -220,6 +220,13 @@ class _FusedMmapSource:
         meta_slices = tuple(torch.empty(tuple(s.shape), dtype=s.dtype, device="meta") for s in slices)
         return cls(slices=slices, fuse=fuse, layout=fuse(meta_slices))
 
+    @classmethod
+    def from_transform(
+        cls, tensor: torch.Tensor, transform: Callable[[torch.Tensor], torch.Tensor]
+    ) -> _FusedMmapSource:
+        """A dtype conversion uses the same bounded staging as a multi-slice projection."""
+        return cls.build((tensor,), lambda slices: transform(slices[0]))
+
     def runtime_layout(self) -> torch.Tensor:
         return self.layout
 
@@ -558,9 +565,16 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         for name, target in chain(params.items(), bufs.items()):
             local = target.to_local() if hasattr(target, "to_local") else target
             transform = self.tensor_transforms.get(id(target))
-            if callable(transform):
+            deferred = self.fused_sources.get(id(target))
+            if deferred is not None or callable(transform):
+                # The placeholder describes the final layout but has no values.
+                # Bind real checkpoint slices before computing the shard manifest.
                 dtype, shape = local.dtype, tuple(local.shape)
-                local = transform(local)
+                if deferred is not None:
+                    local = deferred.fuse(deferred.slices)
+                else:
+                    assert callable(transform)
+                    local = transform(local)
                 if local.dtype != dtype or tuple(local.shape) != shape:
                     raise ValueError(
                         "chunked weight transform changed tensor metadata for "
@@ -1672,6 +1686,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         file_cache: dict[str, Any] = {}
         loaded_names: set[str] = set()
         fused_by_name: dict[str, _FusedMmapSource] = {}
+        converted: set[str] = set()
+        streamed_owners = {
+            id(owner)
+            for component in components
+            for stack in component.stacks
+            for block in stack.streaming
+            for owner in block.modules()
+        }
 
         # Realize the loader's exact runtime-name bindings.  In particular,
         # do not reconstruct names from DLO block discovery: storage planning
@@ -1692,21 +1714,28 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
             if is_parameter:
                 requires_grad = target.requires_grad
+            deferred = None
             if isinstance(binding, FusedTensorBinding):
-                # A fused runtime tensor has no single checkpoint entry, so it
-                # cannot be realized as an mmap view. Keep a value-less
-                # placeholder with the validated runtime shape; bounded staging
-                # fuses the checkpoint slices when the block is prefetched.
                 if binding.fuse is None:
                     raise RuntimeError(f"Fused host-weight binding {runtime_name!r} has no fusion callable")
                 slices = tuple(
                     _get_cached_tensor(file_cache, file_path, checkpoint_key)
                     for checkpoint_key, file_path in zip(binding.checkpoint_keys, binding.file_paths, strict=True)
                 )
-                fused_by_name[runtime_name] = _FusedMmapSource.build(slices=slices, fuse=binding.fuse)
-                tensor = torch.empty(tuple(target.shape), dtype=target.dtype, device="cpu")
+                deferred = _FusedMmapSource.build(slices=slices, fuse=binding.fuse)
             else:
                 tensor = _get_cached_tensor(file_cache, binding.file_path, binding.checkpoint_key)
+                if binding.transform is not None and tensor.dtype != target.dtype:
+                    deferred = _FusedMmapSource.from_transform(tensor, binding.transform)
+                    converted.add(runtime_name)
+            if deferred is not None:
+                if id(parent) in streamed_owners:
+                    fused_by_name[runtime_name] = deferred
+                    tensor = torch.empty(tuple(target.shape), dtype=target.dtype, device="cpu")
+                else:
+                    # Non-block state never reaches a staging hook. Realize it
+                    # before placement, including Wan's floating-point casts.
+                    tensor = deferred.fuse(deferred.slices)
             if is_parameter:
                 replacement = torch.nn.Parameter(tensor, requires_grad=requires_grad)
                 parent._parameters[leaf_name] = replacement
@@ -1758,10 +1787,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._mmap_transforms_by_tensor_id.clear()
         self._mmap_fused_by_tensor_id.clear()
         for runtime_name, binding in plan.bindings.items():
-            if isinstance(binding, FusedTensorBinding):
+            if runtime_name in fused_by_name:
                 self._mmap_fused_by_tensor_id[id(_binding_target(pipeline, runtime_name))] = fused_by_name[runtime_name]
                 continue
-            if binding.transform is None:
+            if isinstance(binding, FusedTensorBinding) or runtime_name in converted or binding.transform is None:
                 continue
             parent_path, _, leaf_name = runtime_name.rpartition(".")
             parent = pipeline.get_submodule(parent_path)
@@ -1910,18 +1939,16 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             return plan is not None and f"{component.path}." in plan.planned_source_prefixes
         return True
 
-    def _reject_fused_bindings_on_collective_transport(
+    def _validate_collective_bindings(
         self,
         components: Sequence[ResolvedComponent],
         component_type: str,
         plan: HostWeightPlan,
     ) -> None:
-        """Fused runtime tensors are only assembled by rank-local staging.
+        """Collective packing requires a validated shape for every DiT source slice.
 
-        A collective transport packs its parameters as they are, so a fused
-        binding would be packed from the ``torch.empty`` placeholder the mmap
-        loader leaves behind and silently produce garbage weights. Reject the
-        combination instead of supporting fused packing on collectives.
+        Encoder fusion remains a rank-local contract. Its projection layout
+        can depend on encoder-specific parallelism.
         """
         group_size = self._component_transport(component_type)[1]
         if group_size <= 1:
@@ -1932,12 +1959,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         fused = [
             name
             for name, binding in plan.bindings.items()
-            if isinstance(binding, FusedTensorBinding) and name.startswith(prefixes)
+            if isinstance(binding, FusedTensorBinding)
+            and name.startswith(prefixes)
+            and (component_type != DIT_COMPONENT or binding.expected_shapes is None)
         ]
         if fused:
             raise RuntimeError(
-                f"Fused checkpoint bindings require a rank-local transport, but {component_type} "
-                f"uses a {group_size}-rank collective (first fused tensor: {fused[0]!r})"
+                "Encoder fusions and DiT fusions without per-source shapes require a rank-local transport, "
+                f"but {component_type} uses a {group_size}-rank collective (first fused tensor: {fused[0]!r})"
             )
 
     def bind_dit_ring(self, dit: nn.Module, ranks: list[int], guards: ExitStack) -> list[object]:
@@ -2064,7 +2093,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     shared_buffers=[None, None],
                     rank_local_mmap=rank_local_mmap,
                     tensor_transforms=self._mmap_transforms_by_tensor_id,
-                    fused_sources=self._mmap_fused_by_tensor_id if use_dit_mmap else None,
+                    fused_sources=self._mmap_fused_by_tensor_id,
                     materialization_probe_tensor=probes[id(block)],
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
@@ -2378,10 +2407,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self._host_weight_lease.provenance.resolution_id,
                 )
             elif host_weight_plan.backing_kind == "checkpoint_mmap":
-                self._reject_fused_bindings_on_collective_transport(resolved.dits, DIT_COMPONENT, host_weight_plan)
-                self._reject_fused_bindings_on_collective_transport(
-                    resolved.encoders, TEXT_ENCODER_COMPONENT, host_weight_plan
-                )
+                self._validate_collective_bindings(resolved.dits, DIT_COMPONENT, host_weight_plan)
+                self._validate_collective_bindings(resolved.encoders, TEXT_ENCODER_COMPONENT, host_weight_plan)
                 planned_dits = self._planned_dits(resolved.dits, host_weight_plan)
                 planned_encoders = tuple(
                     component
@@ -2433,6 +2460,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # unselected components resident.
         logger.info("DLO setup phase start: preparing pipeline components global_rank=%d", global_rank)
         phase_started = time.monotonic()
+        self._tensor_inventory.place_shared_buffers(self.device)
         prepare_pipeline_components(
             resolved,
             device=self.device,
@@ -2691,6 +2719,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             or self._staged_components
             or self._resident_layer_group is not None
             or self._residency_pipeline_ref is not None
+            or self._tensor_inventory.shared_buffers
         )
         if (
             not self.enabled
@@ -2810,6 +2839,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if cleanup_error is not None:
             raise cleanup_error
 
+        self._tensor_inventory.restore_shared_buffers()
         release_error = run_cleanup_steps([("releasing DLO mmap handles", self._release_mmap_handles)])
 
         self._blocks.clear()

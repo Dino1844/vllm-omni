@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """
 StepCache backend implementation.
@@ -98,18 +98,21 @@ class StepCacheBackend(CacheBackend):
         >>> backend.refresh(pipeline, num_inference_steps=16)
     """
 
-    def enable(self, pipeline: Any) -> None:
-        """Enable stepcache on a supported pipeline."""
-        pipeline_type = pipeline.__class__.__name__
-
-        if pipeline_type in CUSTOM_STEPCACHE_ENABLERS:
-            logger.info("Using custom stepcache enabler for model: %s", pipeline_type)
-            CUSTOM_STEPCACHE_ENABLERS[pipeline_type](pipeline, self.config)
-        else:
+    @staticmethod
+    def validate_pipeline(pipeline_cls: type) -> None:
+        """Check the same registration at engine startup and worker installation."""
+        if pipeline_cls.__name__ not in CUSTOM_STEPCACHE_ENABLERS:
             raise ValueError(
-                f"step_cache backend does not support {pipeline_type}. Supported: {sorted(CUSTOM_STEPCACHE_ENABLERS)}"
+                f"step_cache backend does not support {pipeline_cls.__name__}. "
+                f"Supported: {sorted(CUSTOM_STEPCACHE_ENABLERS)}"
             )
 
+    def enable(self, pipeline: Any) -> None:
+        """Enable stepcache on a supported pipeline."""
+        self.validate_pipeline(pipeline.__class__)
+        pipeline_type = pipeline.__class__.__name__
+        logger.info("Using custom stepcache enabler for model: %s", pipeline_type)
+        CUSTOM_STEPCACHE_ENABLERS[pipeline_type](pipeline, self.config)
         self.enabled = True
 
     def refresh(self, pipeline: Any, num_inference_steps: int, verbose: bool = True) -> None:

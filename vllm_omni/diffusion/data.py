@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
     from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
+    from vllm_omni.diffusion.startup_memory_guard import HostMemoryBudget
     from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
     from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 
@@ -68,6 +69,7 @@ logger = init_logger(__name__)
 
 ULYSSES_A2A_BACKENDS = ("auto", "nccl", "copy_engine")
 DEFAULT_DP_WAVE_TIMEOUT_S = 600.0
+IndependentDPBackend = Literal["dlo", "hsdp", "ep"]
 
 # Accepted values for ``OmniDiffusionConfig.vae_fast_path``.
 VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last")
@@ -111,7 +113,7 @@ def requires_helios_vae_warmup(od_config: object) -> bool:
     )
 
 
-def shared_dp_backend(od_config: object) -> Literal["dlo", "hsdp", "ep"] | None:
+def shared_dp_backend(od_config: object) -> IndependentDPBackend | None:
     """Identify the collective shared by independently scheduled request ranks."""
     parallel = getattr(od_config, "parallel_config", None)
     if parallel is None or not uses_independent_dp(od_config):
@@ -145,19 +147,21 @@ def shared_dp_backend(od_config: object) -> Literal["dlo", "hsdp", "ep"] | None:
     return "ep"
 
 
-def validate_cohort_capabilities(od_config: object, bootstrap_spec: "BootstrapSpec | None") -> None:
-    """Validate the worker assignment and request mode before launch."""
+def validate_cohort_capabilities(od_config: object, bootstrap_spec: "BootstrapSpec | None") -> IndependentDPBackend:
+    """Validate the worker assignment and return the shared backend."""
     if bootstrap_spec is None:
         raise ValueError("Coupled DP requires an explicit BootstrapSpec")
     parallel = getattr(od_config, "parallel_config", None)
     size = getattr(parallel, "data_parallel_size", None)
     if size is not None and size != bootstrap_spec.dp_size:
         raise ValueError(f"Bootstrap dp_size={bootstrap_spec.dp_size} differs from data_parallel_size={size}")
-    validate_independent_requests(od_config)
+    return validate_independent_requests(od_config)
 
 
-def validate_independent_requests(od_config: object) -> None:
-    """Check the common single-request, single-device execution contract."""
+def validate_independent_requests(od_config: object) -> IndependentDPBackend:
+    """Check the single-request execution contract without importing a pipeline."""
+    from vllm_omni.config.stage_config import resolve_diffusion_stage_role
+    from vllm_omni.diffusion.models.interface import role_loads_component
     from vllm_omni.diffusion.weight_management.startup import is_unified
     from vllm_omni.platforms import current_omni_platform
 
@@ -169,6 +173,9 @@ def validate_independent_requests(od_config: object) -> None:
     backend = shared_dp_backend(od_config)
     if backend is None:
         raise ValueError("cross_engine requires DLO AllGather, HSDP or EP. Use num_replicas for disjoint replicas.")
+    role = resolve_diffusion_stage_role(getattr(od_config, "stage_role", None), getattr(od_config, "model_stage", None))
+    if not role_loads_component(role.value, "dit"):
+        raise ValueError(f"cross_engine requires a stage that loads the DiT or decoder, got stage_role={role.value!r}")
     if backend == "ep":
         if getattr(od_config, "lora_path", None) or getattr(od_config, "enable_moe_lora", False):
             raise ValueError("Independent EP requires native MoE runners without LoRA adapters")
@@ -239,12 +246,12 @@ def validate_independent_requests(od_config: object) -> None:
     if getattr(od_config, "enable_slg", False) or getattr(od_config, "skip_layer_guidance", None) is not None:
         raise ValueError("Independent diffusion DP currently rejects request-time SLG")
 
-    backend = getattr(od_config, "distributed_executor_backend", None)
-    if backend not in (None, "mp"):
+    if getattr(od_config, "distributed_executor_backend", None) not in (None, "mp"):
         raise ValueError('Independent diffusion DP requires local distributed_executor_backend="mp"')
 
     if current_omni_platform.is_npu():
         raise NotImplementedError("Independent diffusion DP does not support NPU")
+    return backend
 
 
 def _move_diffusion_alias(
@@ -1184,10 +1191,10 @@ def uses_diffusers_adapter(od_config: object) -> bool:
     worker, so adapter-specific behavior must only apply when no custom
     pipeline override is configured.
     """
-    return (
-        getattr(od_config, "custom_pipeline_args", None) is None
-        and getattr(od_config, "diffusion_load_format", "default") == "diffusers"
-    )
+    # Worker initialization only overrides the pipeline for an explicit
+    # pipeline_class. Other options (e.g. components_path) keep the adapter.
+    custom_args = getattr(od_config, "custom_pipeline_args", None) or {}
+    return getattr(od_config, "diffusion_load_format", "default") == "diffusers" and "pipeline_class" not in custom_args
 
 
 @dataclass
@@ -1608,6 +1615,8 @@ class OmniDiffusionConfig:
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
+    _host_memory_budget: "HostMemoryBudget | None" = field(default=None, init=False, repr=False, compare=False)
+
     weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
 
     @cached_property

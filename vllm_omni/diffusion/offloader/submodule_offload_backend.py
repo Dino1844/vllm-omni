@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from torch import nn
 from vllm.logger import init_logger
 
+from .block_discovery import get_submodule_groups
 from .component_utils import move_non_block_state_to_device
 from .config import DIT_COMPONENT
 from .distributed_layerwise_backend import (
@@ -29,13 +30,6 @@ logger = init_logger(__name__)
 SubmoduleOffloadHook = DistributedLayerwiseOffloadHook
 
 
-def _get_submodules(block: nn.Module) -> list[nn.Module]:
-    modules = [getattr(block, name, None) for name in ("adaln_proj", "attn", "mlp")]
-    if not all(isinstance(module, nn.Module) for module in modules):
-        return []
-    return modules
-
-
 class SubmoduleOffloadBackend(DistributedLayerwiseOffloadBackend):
     """Use DLO transport with a finer weight unit for compatible DiT stacks."""
 
@@ -48,8 +42,8 @@ class SubmoduleOffloadBackend(DistributedLayerwiseOffloadBackend):
         force_rank_local: bool = False,
     ) -> list[DistributedLayerwiseOffloadHook]:
         block_list = list(blocks)
-        submodules = [_get_submodules(block) for block in block_list]
-        if component != DIT_COMPONENT or not block_list or not all(submodules):
+        submodules = get_submodule_groups(block_list) if component == DIT_COMPONENT else []
+        if not submodules:
             return super()._install_hook_group(
                 block_list,
                 component,

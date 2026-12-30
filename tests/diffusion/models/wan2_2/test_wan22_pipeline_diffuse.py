@@ -13,6 +13,7 @@ from torch import nn
 import vllm_omni.diffusion.attention.layer as layer_mod
 import vllm_omni.diffusion.cache.cachedit.model_specific as cd_model_specific
 from tests.diffusion.attention.test_attention_schedule_candidates import _fake_resolve, _FakeImpl, _make_config
+from tests.diffusion.models.wan2_2.conftest import StubTransformer
 from vllm_omni.config.stage_config import DiffusionStageRole
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
@@ -47,7 +48,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_sample_solver,
 )
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanSelfAttention
-from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -714,9 +715,155 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
     published = [(0, pytest.approx(0.007), 3), (1, pytest.approx(0.003), 3), (2, pytest.approx(0.001), 3)]
     assert seen == (published[:2] if fail else published)
     # Sigma windows publish the scheduler noise at each step; step ranges never compute it.
-    expected_sigmas = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
+    expected_sigmas: list[float | None] = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
     assert sigmas_seen == expected_sigmas[: len(seen)]
     assert after == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    "shift,boundary,expected_steps",
+    [
+        (5.0, None, 2),
+        (12.0, 0.875, 3),
+        (12.0, 0.8, 4),
+        (12.0, 0.65, 8),
+        (12.0, 0.05, 2),
+        (12.0, 0.001, 2),
+        (12.0, 0.00001, 2),
+        (12.0, 0.9999, 2),
+    ],
+)
+def test_replica_warmup_routes_both_wan_experts_without_changing_serving(shift, boundary, expected_steps):
+    pipeline = _make_pipeline()
+    pipeline.od_config.parallel_config = SimpleNamespace(diffusion_dp_mode="cross_engine")
+    pipeline.od_config.flow_shift = pipeline._flow_shift = shift
+    pipeline.boundary_ratio = boundary
+    pipeline.scheduler = build_wan_scheduler("unipc", shift)
+    pipeline.transformer = StubTransformer(name="high")
+    pipeline.transformer_2 = StubTransformer(name="low")
+    calls = []
+
+    def record(module, args, kwargs):
+        calls.append((module.name, kwargs["timestep"].item()))
+
+    pipeline.transformer.register_forward_pre_hook(record, with_kwargs=True)
+    pipeline.transformer_2.register_forward_pre_hook(record, with_kwargs=True)
+
+    def run(request_id, steps, *, warmup=False):
+        calls.clear()
+        req = OmniDiffusionRequest(
+            prompt="a fox",
+            request_id=request_id,
+            sampling_params=OmniDiffusionSamplingParams(
+                height=64, width=64, num_inference_steps=steps, guidance_scale=1.0, output_type="latent"
+            ),
+        )
+        scope = pipeline.replica_warmup_context(req) if warmup else nullcontext()
+        with scope, set_forward_context():
+            pipeline.run_stage(DiffusionRequestBatch(requests=[req]))
+        return list(calls)
+
+    warmup = run(DUMMY_DIFFUSION_REQUEST_ID, 2, warmup=True)
+    assert len(warmup) == expected_steps
+    assert {expert for expert, _ in warmup} == {"high", "low"}
+    assert all(0 <= t <= pipeline.scheduler.config.num_train_timesteps for _, t in warmup)
+    assert pipeline.od_config.flow_shift == pipeline._flow_shift == shift
+    assert pipeline._sample_solver == "unipc"
+    assert pipeline.boundary_ratio == boundary
+    for request_id, steps in ((DUMMY_DIFFUSION_REQUEST_ID, 2), ("serving", 2), ("serving", 40)):
+        reference = build_wan_scheduler("unipc", shift)
+        reference.set_timesteps(steps, device="cpu", shift=shift)
+        assert [t for _, t in run(request_id, steps)] == reference.timesteps.tolist()
+
+
+def test_replica_warmup_avoids_wan_schedules_that_skip_the_first_transition():
+    # At this shift the first covering schedule has 28 steps but begins
+    # with two 999s. UniPC starts at the second 999 and exhausts its grid.
+    pipeline = _make_pipeline()
+    pipeline.boundary_ratio = 0.65
+    pipeline.od_config.flow_shift = pipeline._flow_shift = 50.0
+    pipeline.scheduler = build_wan_scheduler("unipc", pipeline._flow_shift)
+    pipeline.transformer = StubTransformer()
+    pipeline.transformer_2 = StubTransformer()
+    request = OmniDiffusionRequest(
+        prompt="a fox", request_id=DUMMY_DIFFUSION_REQUEST_ID, sampling_params=_make_sampling()
+    )
+    with pipeline.replica_warmup_context(request), set_forward_context():
+        outputs = pipeline.run_stage(DiffusionRequestBatch(requests=[request]))
+    assert torch.isfinite(outputs[0].output).all()
+    assert request.sampling_params.num_inference_steps == 2
+    assert pipeline._flow_shift == pipeline.od_config.flow_shift
+
+
+def test_replica_warmup_restores_wan_solver_on_forward_error():
+    pipeline = _make_pipeline()
+    pipeline.boundary_ratio = 0.9999
+    pipeline.transformer = StubTransformer()
+    pipeline.transformer_2 = StubTransformer()
+    pipeline.transformer.forward = Mock(side_effect=RuntimeError("expert failed"))
+    original = pipeline.scheduler = build_wan_scheduler("unipc", pipeline._flow_shift)
+    request = OmniDiffusionRequest(
+        prompt="a fox", request_id=DUMMY_DIFFUSION_REQUEST_ID, sampling_params=_make_sampling()
+    )
+    with (
+        pytest.raises(RuntimeError, match="expert failed"),
+        pipeline.replica_warmup_context(request),
+        set_forward_context(),
+    ):
+        pipeline.run_stage(DiffusionRequestBatch(requests=[request]))
+    assert request.sampling_params.extra_args["sample_solver"] == "euler"
+    assert pipeline.scheduler is original
+    assert pipeline._sample_solver == "unipc"
+    assert pipeline._flow_shift == pipeline.od_config.flow_shift
+
+
+@pytest.mark.parametrize(
+    "boundary,high,low,dmd,expected",
+    [
+        (None, True, False, False, [999, 922]),
+        (0.0, True, False, False, [999, 922]),
+        (1.0, False, True, False, [999, 922]),
+        (0.875, True, True, True, list(FASTWAN_DMD_TIMESTEPS)),
+        (0.522, True, True, True, list(FASTWAN_DMD_TIMESTEPS)),
+        (0.522000001, True, True, True, list(FASTWAN_DMD_TIMESTEPS)),
+        (0.5, True, True, True, list(FASTWAN_DMD_TIMESTEPS)),
+    ],
+)
+def test_replica_warmup_preserves_single_expert_and_distilled_schedules(boundary, high, low, dmd, expected):
+    pipeline = _make_pipeline()
+    pipeline.transformer = StubTransformer() if high else None
+    pipeline.transformer_2 = StubTransformer() if low else None
+    pipeline.boundary_ratio = boundary
+    pipeline.is_dmd = dmd
+    pipeline._sample_solver = "euler" if dmd else "unipc"
+    pipeline.od_config.flow_shift = pipeline._flow_shift = FASTWAN_DMD_SCHEDULER_SHIFT if dmd else 12.0
+    pipeline.scheduler = build_wan_scheduler(pipeline._sample_solver, pipeline._flow_shift)
+    request = OmniDiffusionRequest(
+        prompt="a fox", request_id=DUMMY_DIFFUSION_REQUEST_ID, sampling_params=_make_sampling()
+    )
+    seen = []
+    visited = set()
+
+    def record(module, args, kwargs):
+        seen.append(kwargs["timestep"].item())
+        visited.add(module)
+
+    for root in (pipeline.transformer, pipeline.transformer_2):
+        if root is not None:
+            root.register_forward_pre_hook(record, with_kwargs=True)
+    with pipeline.replica_warmup_context(request), set_forward_context():
+        pipeline.run_stage(DiffusionRequestBatch(requests=[request]))
+    assert seen == expected
+    assert visited == {root for root in (pipeline.transformer, pipeline.transformer_2) if root is not None}
+    assert pipeline.boundary_ratio == boundary
+    assert request.sampling_params.num_inference_steps == 2
+    assert request.sampling_params.extra_args == {}
+    if dmd and boundary <= 0.522:
+        visited.clear()
+        serving = OmniDiffusionRequest(prompt="a fox", request_id="serve", sampling_params=_make_sampling())
+        with set_forward_context():
+            pipeline.run_stage(DiffusionRequestBatch(requests=[serving]))
+        assert visited == {pipeline.transformer}
 
 
 def test_cache_dit_expert_budgets_follow_each_request_schedule(monkeypatch) -> None:

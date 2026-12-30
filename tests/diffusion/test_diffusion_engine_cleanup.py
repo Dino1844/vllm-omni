@@ -6,17 +6,16 @@ import concurrent.futures
 import queue
 import threading
 import weakref
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from vllm_omni.diffusion import diffusion_engine as diffusion_engine_module
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
-from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
 from vllm_omni.diffusion.worker.utils import RunnerOutput
@@ -149,33 +148,8 @@ async def test_close_rejected_during_iteration_keeps_queue() -> None:
     assert request.request_id not in engine._out_streams
 
 
-def _make_output_executor() -> MultiprocDiffusionExecutor:
-    executor = MultiprocDiffusionExecutor.__new__(MultiprocDiffusionExecutor)
-    executor._futures_lock = threading.RLock()
-    executor._output_futures = {}
-    executor._completed_outputs = {}
-    executor._dropped_output_ids = OrderedDict()
-    executor._is_failed = False
-    executor._closed = False
-    return executor
-
-
-def _make_shutdown_output_executor() -> MultiprocDiffusionExecutor:
-    executor = _make_output_executor()
-    # Stub process infrastructure, but exercise the real shutdown/cache cleanup.
-    executor._shutdown_lock = threading.Lock()
-    executor._sync_result_buffer = queue.Queue()
-    executor._pump_stop = threading.Event()
-    executor._shutdown_cleaner = None
-    executor._finalizer = SimpleNamespace(alive=False)
-    executor._result_pump_threads = []
-    executor._rpc_futures = {}
-    executor._batch_split_map = {}
-    return executor
-
-
 def test_wait_output_ready_after_shutdown_fails_immediately() -> None:
-    executor = _make_shutdown_output_executor()
+    executor = make_mp_executor()
     executor.shutdown()
 
     ready = executor.wait_output_ready("aid-after-shutdown")
@@ -195,7 +169,7 @@ def test_wait_output_ready_after_shutdown_fails_immediately() -> None:
 async def test_close_with_real_executor_resolves_queued_output(monkeypatch, ready_before_close: bool) -> None:
     engine = _make_engine()
     engine.main_loop = None
-    executor = _make_shutdown_output_executor()
+    executor = make_mp_executor()
     engine.executor = executor
     monkeypatch.setattr(diffusion_engine_module, "_async_output_timeout", lambda: 0.05)
     engine._out_streams["live"] = asyncio.Queue()
@@ -251,7 +225,7 @@ def test_close_completes_pending_output_streams() -> None:
 async def test_close_preserves_cached_output_for_live_consumer(finished: bool) -> None:
     engine = _make_engine()
     engine.main_loop = None
-    executor = _make_output_executor()
+    executor = make_mp_executor()
     # Isolate stream ownership from executor teardown, which clears its cache.
     executor.shutdown = Mock()
     engine.executor = executor
@@ -487,7 +461,7 @@ async def test_async_output_is_claimed_after_materialization() -> None:
 @pytest.mark.asyncio
 async def test_exceptional_materialization_retires_async_output() -> None:
     engine = _make_engine()
-    executor = _make_output_executor()
+    executor = make_mp_executor()
     engine.executor = executor
     request_id = "failed"
     async_output_id = "aid-failed"
@@ -548,7 +522,7 @@ async def test_cancelling_materialization_discards_async_output(running: bool) -
 @pytest.mark.parametrize("failed", [False, True])
 async def test_cancellation_after_delivery_does_not_recreate_waiter(failed: bool) -> None:
     engine = _make_engine()
-    executor = _make_output_executor()
+    executor = make_mp_executor()
     engine.executor = executor
     request_id = "delivered"
     async_output_id = "aid-delivered"

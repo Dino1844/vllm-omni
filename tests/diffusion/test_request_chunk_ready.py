@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.diffusion.test_result_pump import _make_executor
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.request_streaming import RequestStreamState
@@ -261,7 +261,7 @@ def test_chunk_delivered_while_pipeline_forward_is_blocked() -> None:
     release = threading.Event()
     delivered = threading.Event()
     returned = threading.Event()
-    executor = _make_executor()
+    executor = make_mp_executor()
     engine, output_queue = _engine_for_chunks()
     engine.executor = executor
 
@@ -270,7 +270,7 @@ def test_chunk_delivered_while_pipeline_forward_is_blocked() -> None:
         delivered.set()
 
     executor.register_chunk_ready_handler(deliver)
-    messages = queue.Queue()
+    messages: queue.Queue[AsyncDiffusionOutput] = queue.Queue()
 
     def receive(timeout=None):
         try:

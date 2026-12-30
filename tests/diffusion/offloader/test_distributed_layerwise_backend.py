@@ -2900,12 +2900,24 @@ class TestMmapValidation:
         assert result.plan.bindings["transformer.weight"].checkpoint_key == "transformer.weight"
         assert result.plan.planned_source_prefixes == frozenset({""})
 
-    def test_non_dedicated_component_source_falls_back_before_discovery(self):
+    @pytest.mark.parametrize("model_path", [None, "unrelated"])
+    @pytest.mark.parametrize("complete", [True, False])
+    def test_root_checkpoint_plan_uses_source_coverage(self, tmp_path, monkeypatch, model_path, complete):
+        from vllm.model_executor.model_loader import weight_utils
+
+        key = "transformer.weight" if complete else "other.weight"
+        save_file({key: torch.ones(2, 2)}, tmp_path / "model.safetensors")
+
+        def resolve(model_name_or_path, **kwargs):
+            assert model_name_or_path == "org/root-model"
+            return str(tmp_path)
+
+        monkeypatch.setattr(weight_utils, "download_weights_from_hf", resolve)
         pipeline = nn.Module()
         pipeline.transformer = nn.Linear(2, 2, bias=False)
         sources = (
             SimpleNamespace(
-                model_or_path="unused",
+                model_or_path="org/root-model",
                 subfolder=None,
                 revision=None,
                 prefix="",
@@ -2916,14 +2928,18 @@ class TestMmapValidation:
             pipeline,
             dit_modules=(("transformer", pipeline.transformer),),
             sources=sources,
-            model_path=None,
+            model_path=model_path,
             tensor_parallel_size=1,
             use_hsdp=False,
             online_quantization=False,
         )
 
-        assert result.plan is None
-        assert "dedicated component weight source" in result.fallback_reason
+        if complete:
+            assert result.plan is not None
+            assert result.plan.bindings["transformer.weight"].checkpoint_key == key
+        else:
+            assert result.plan is None
+            assert "no checkpoint binding" in result.fallback_reason
 
     def test_preflight_falls_back_before_mutation_for_missing_model_tensors(self, tmp_path):
         source_root = tmp_path / "partition"

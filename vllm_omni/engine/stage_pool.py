@@ -515,6 +515,13 @@ class StagePool:
         if listener is not None:
             listener()
 
+    def _check_replica_address(self, replica_id: int, input_addr: str) -> None:
+        existing = self._addr_to_replica_id.get(input_addr)
+        if existing is not None and existing != replica_id:
+            raise ValueError(
+                f"input address {input_addr!r} is already assigned to replica {existing}, not {replica_id}"
+            )
+
     def _set_replica_address(self, replica_id: int, input_addr: str) -> None:
         """Update the stable replica/address bijection in both directions."""
         previous_replica_id = self._addr_to_replica_id.get(input_addr)
@@ -541,13 +548,10 @@ class StagePool:
         if replica_id is not None and replica_id < 0:
             raise ValueError("replica_id must be non-negative")
 
-        existing = self._addr_to_replica_id.get(input_addr)
-        if replica_id is not None and existing is not None and existing != replica_id:
-            raise ValueError(
-                f"input address {input_addr!r} is already assigned to replica {existing}, not {replica_id}"
-            )
-        if replica_id is None:
-            replica_id = existing
+        if replica_id is not None:
+            self._check_replica_address(replica_id, input_addr)
+        else:
+            replica_id = self._addr_to_replica_id.get(input_addr)
         if replica_id is None:
             replica_id = next(
                 (index for index, existing_client in enumerate(self.clients) if existing_client is None),
@@ -2430,11 +2434,29 @@ class StagePool:
             self._addr_to_replica_id.pop(addr, None)
         return affected
 
+    def _check_reserved_slot(self, replica_id: int, client: StagePoolClient) -> str | None:
+        if not 0 <= replica_id < self.num_replicas or self.clients[replica_id] is not None:
+            raise ValueError(f"Replica slot {replica_id} is not vacant")
+        addr = self._client_input_addr(client)
+        if addr is not None:
+            self._check_replica_address(replica_id, addr)
+        return addr
+
+    def validate_replica_slots(self, replica_ids: Sequence[int], clients: Sequence[StagePoolClient]) -> None:
+        """Check a replacement batch against both active slots and its own peers."""
+        addresses: set[str] = set()
+        for replica_id, client in zip(replica_ids, clients, strict=True):
+            addr = self._check_reserved_slot(replica_id, client)
+            if addr is not None:
+                if addr in addresses:
+                    raise ValueError(f"Duplicate input address {addr!r} in replacement batch")
+                addresses.add(addr)
+
     def attach_replica_slot(self, replica_id: int, client: StagePoolClient) -> None:
         """Install a live client into an existing reserved slot."""
+        addr = self._check_reserved_slot(replica_id, client)
         self.clients[replica_id] = client
         self._unavailable_replicas.discard(replica_id)
-        addr = self._client_input_addr(client)
         if addr is not None:
             self._set_replica_address(replica_id, addr)
 

@@ -21,14 +21,13 @@ from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any
 
 import zmq
-from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
+from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue, ShmRingBuffer
 from vllm.logger import init_logger
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.executor.multiproc_executor import set_multiprocessing_worker_envs
 from vllm.v1.utils import shutdown
 
 from vllm_omni.diffusion.data import (
-    DEFAULT_DP_WAVE_TIMEOUT_S,
     SHUTDOWN_MESSAGE,
     AsyncDiffusionOutput,
     AsyncOutputKind,
@@ -55,8 +54,6 @@ from vllm_omni.diffusion.worker import WorkerProc
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
-    from multiprocessing.shared_memory import SharedMemory
-
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
@@ -106,8 +103,30 @@ class _ExecutorShutdownCleaner:
     num_workers: int = 0
     processes: list[BaseProcess] | None = None
     broadcast_mq_lock: threading.Lock | None = None
-    worker_buffers: list[SharedMemory] = field(default_factory=list, repr=False)
+    reply_buffers: list[ShmRingBuffer] = field(default_factory=list, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def create_reply_buffer(self) -> tuple[int, int, int, str]:
+        """Own the ring before spawning its writer, even if it dies before READY."""
+        assert self.broadcast_mq is not None
+        # Match vLLM's chunk defaults without keeping the broadcast ring
+        # alive in a traceback if the reply allocation fails.
+        ring = ShmRingBuffer(1, self.broadcast_mq.buffer.max_chunk_bytes, self.broadcast_mq.buffer.max_chunks)
+        self.reply_buffers.append(ring)
+        return ring.handle()
+
+    def release_reply_buffers(self) -> None:
+        # A startup SIGTERM raises SystemExit. Let it reach the rollback path
+        # instead of disappearing inside ShmRingBuffer.__del__. Keep each
+        # owner until its name and its local mapping have both been released.
+        while self.reply_buffers:
+            ring = self.reply_buffers[-1]
+            if ring.is_creator:
+                with contextlib.suppress(FileNotFoundError):
+                    ring.shared_memory.unlink()
+                ring.is_creator = False
+            ring.shared_memory.close()
+            self.reply_buffers.pop()
 
     def __call__(self) -> None:
         """Clean up background resources."""
@@ -174,22 +193,12 @@ class _ExecutorShutdownCleaner:
                 )
                 return
 
-        for buffer in self.worker_buffers:
-            with contextlib.suppress(FileNotFoundError):
-                buffer.unlink()
-        self.worker_buffers.clear()
+        # Roll back rings whose writers or readers never finished startup.
+        self.release_reply_buffers()
 
 
 class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     uses_multiproc: bool = True
-
-    # Class-level defaults so tests using object.__new__ (without _init_executor)
-    # don't hit AttributeError when collective_rpc accesses these.
-    _rpc_wave_id: int = 0
-    _active_step_queue: MessageQueue | None = None
-    bootstrap_spec: BootstrapSpec | None = None
-    _forward_progress: c_double | None = None
-    _dp_wave_timeout_s: float = DEFAULT_DP_WAVE_TIMEOUT_S
 
     def __init__(self, od_config: OmniDiffusionConfig, *, bootstrap_spec: BootstrapSpec | None = None) -> None:
         self.bootstrap_spec = bootstrap_spec
@@ -219,26 +228,12 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self._result_mq: MessageQueue | None = None
         self._result_mqs: list[MessageQueue] = []
         self._control_pump_thread: threading.Thread | None = None
+        self._active_step_queue: MessageQueue | None = None
+        self._forward_progress: c_double | None = None
         self._rpc_wave_id: int = 0
 
-        num_workers = self.local_world_size
-        self.wake_events = [self._mp_context.Event() for _ in range(num_workers)]
-        self._broadcast_mq: _BroadcastQueue | None = self._init_broadcast_queue(num_workers)
+        self._broadcast_mq: _BroadcastQueue | None = None
         self._broadcast_mq_lock = threading.Lock()
-        broadcast_handle = self._broadcast_mq.export_handle()
-
-        # Launch workers
-        processes, result_handles, control_handle = self._launch_workers(broadcast_handle, self.wake_events)
-        self._processes = processes
-
-        shutdown_cleaner = _ExecutorShutdownCleaner(
-            broadcast_mq=self._broadcast_mq,
-            num_workers=num_workers,
-            processes=self._processes,
-            broadcast_mq_lock=self._broadcast_mq_lock,
-        )
-        self._shutdown_cleaner: _ExecutorShutdownCleaner | None = shutdown_cleaner
-        self._finalizer = weakref.finalize(self, shutdown_cleaner)
 
         # Async output: result pump thread for dispatching AsyncDiffusionOutput
         # messages in request-mode (step_execution=False).
@@ -258,15 +253,31 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         # queues; non-async messages are placed here for collective_rpc().
         self._sync_result_buffer: queue.Queue = queue.Queue()
 
-        control_mq = None
+        # A timeout or stage SIGTERM can interrupt any part of startup. Set
+        # up the complete shutdown path before creating the first IPC queue.
+        cleaner = _ExecutorShutdownCleaner(processes=self._processes, broadcast_mq_lock=self._broadcast_mq_lock)
+        self._shutdown_cleaner: _ExecutorShutdownCleaner | None = cleaner
+        self._finalizer = weakref.finalize(self, cleaner)
         try:
+            num_workers = self.local_world_size
+            self.wake_events = [self._mp_context.Event() for _ in range(num_workers)]
+            self._broadcast_mq = self._init_broadcast_queue(num_workers)
+            cleaner.broadcast_mq = self._broadcast_mq
+            broadcast_handle = self._broadcast_mq.export_handle()
+            _, result_handles, control_handle = self._launch_workers(broadcast_handle, self.wake_events)
+            cleaner.num_workers = num_workers
+
             self._result_mqs = [self._init_result_queue(handle) for handle in result_handles]
             self._result_mq = self._result_mqs[0]
+            control_mq = None
             if self.bootstrap_spec is not None:
                 if control_handle is None:
                     raise RuntimeError("Cross-engine worker did not publish its control queue")
                 control_mq = self._init_result_queue(control_handle)
 
+            # Handles are used once at bootstrap. All writers and readers
+            # now have their own mappings, so the names can go away.
+            cleaner.release_reply_buffers()
             if not self.od_config.step_execution:
                 self._start_result_pump()
             if control_mq is not None:
@@ -275,7 +286,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 )
                 self._control_pump_thread.start()
             self._start_worker_monitor()
-        except Exception:
+        except BaseException:
             self.shutdown()
             raise
 
@@ -289,10 +300,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     def _init_result_queue(self, result_handle: Handle | None) -> MessageQueue:
         if result_handle is None:
             raise RuntimeError("Failed to get result queue handle from workers")
-        mq = MessageQueue.create_from_handle(result_handle, 0)
-        if self._shutdown_cleaner is not None and mq.buffer is not None:
-            self._shutdown_cleaner.worker_buffers.append(mq.buffer.shared_memory)
-        return mq
+        return MessageQueue.create_from_handle(result_handle, 0)
 
     def _raise_if_dead(self) -> None:
         if self.is_dead:
@@ -497,7 +505,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         set_multiprocessing_worker_envs(local_world_size=num_gpus)
         mp.set_start_method("spawn", force=True)
         mp_context = getattr(self, "_mp_context", mp.get_context("spawn"))
-        processes: list[BaseProcess] = []
+        # The cleaner shares this list, including ranks that started before
+        # another rank failed to spawn or reach readiness.
+        processes = self._processes
 
         # Extract worker_extension_cls and custom_pipeline_args from od_config
         worker_extension_cls = od_config.worker_extension_cls
@@ -511,6 +521,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             self._forward_progress = mp_context.RawValue("d", 0.0)
         deadline = time.monotonic() + bootstrap.startup_timeout_s if bootstrap is not None else None
 
+        cleaner = self._shutdown_cleaner
+        assert cleaner is not None
         try:
             for local_rank in range(num_gpus):
                 reader, writer = mp_context.Pipe(duplex=False)
@@ -530,8 +542,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         kwargs={
                             "sharing_registry": sharing_registry,
                             "parent_pid": os.getpid(),
+                            "result_buffer": cleaner.create_reply_buffer(),
                             **(
-                                {"bootstrap_spec": bootstrap, "forward_progress": self._forward_progress}
+                                {
+                                    "bootstrap_spec": bootstrap,
+                                    "forward_progress": self._forward_progress,
+                                    "control_buffer": cleaner.create_reply_buffer(),
+                                }
                                 if bootstrap is not None
                                 else {}
                             ),
@@ -540,7 +557,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         daemon=True,
                     )
                     process.start()
-                processes.append(process)
+                    processes.append(process)
 
             sentinels = {process.sentinel: process for process in processes}
             while readers:
@@ -555,15 +572,16 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         )
                 for item in ready:
                     assert isinstance(item, multiprocessing.connection.Connection)
-                    rank = readers.pop(item)
-                    with item:
-                        try:
-                            data = item.recv()
-                        except (EOFError, ConnectionError) as exc:
-                            process = processes[rank]
-                            raise RuntimeError(
-                                f"{process.name} closed its initialization pipe (exit code {process.exitcode})"
-                            ) from exc
+                    rank = readers[item]
+                    try:
+                        data = item.recv()
+                    except (EOFError, ConnectionError) as exc:
+                        process = processes[rank]
+                        raise RuntimeError(
+                            f"{process.name} closed its initialization pipe (exit code {process.exitcode})"
+                        ) from exc
+                    readers.pop(item)
+                    item.close()
                     if data.get("status") != "ready" or data.get("result_handle") is None:
                         raise RuntimeError(f"Diffusion worker {rank} did not initialize its result queue")
                     result_handles[rank] = data["result_handle"]
@@ -1375,7 +1393,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 with self._futures_lock:
                     pending_futs = self._take_pending_futures_locked()
                 self._processes = (cleaner.processes or []) if cleaner is not None else []
-                if not self._processes:
+                if not self._processes and (cleaner is None or not cleaner.reply_buffers):
                     self._shutdown_cleaner = None
         for fut in pending_futs:
             if not fut.done():

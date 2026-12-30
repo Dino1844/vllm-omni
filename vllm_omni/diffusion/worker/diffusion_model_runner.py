@@ -129,7 +129,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.group_coordinator import DataParallelGroupCoordinator
     from vllm_omni.diffusion.weight_management.interfaces import MemoryPools
     from vllm_omni.diffusion.weight_management.startup import WeightStackHandle
-    from vllm_omni.diffusion.worker.dp_forward import BoundDPForward
+    from vllm_omni.diffusion.worker.dp_forward import DPForwardBinding
     from vllm_omni.inputs.data import OmniInteractionPrompt
 
 logger = init_logger(__name__)
@@ -266,7 +266,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     """
 
     _chunk_step_grouping: ClassVar[bool] = False
-    dp_forward: BoundDPForward | None = None
+    dp_forward: DPForwardBinding | None = None
 
     def __init__(
         self,
@@ -1370,7 +1370,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
     def bind_dp_forward(
         self, group: DataParallelGroupCoordinator, generation: int, stream: Any | None
-    ) -> BoundDPForward:
+    ) -> DPForwardBinding:
         from vllm_omni.diffusion.worker.dp_forward import bind_dp_forward
 
         if self.dp_forward is not None:

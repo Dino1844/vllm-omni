@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 """Unit tests for StepCacheBackend and StepCacheState."""
-
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -18,6 +16,7 @@ from vllm_omni.diffusion.cache.stepcache import (
     is_stepcache_active,
 )
 from vllm_omni.diffusion.data import DiffusionCacheConfig
+from vllm_omni.diffusion.registry import DiffusionModelRegistry
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -74,37 +73,47 @@ class TestStepCacheState:
 
 
 class TestStepCacheBackend:
+    @staticmethod
+    def _pipeline(model_name):
+        # The backend checks the loaded class and attaches state. Neither
+        # operation needs weights or a device.
+        cls = DiffusionModelRegistry._try_load_model_cls(model_name)
+        assert cls is not None
+        pipeline = object.__new__(cls)
+        torch.nn.Module.__init__(pipeline)
+        return pipeline
+
     def test_enable_dreamzero_pipeline(self):
-        mock_pipeline = Mock()
-        mock_pipeline.__class__.__name__ = "DreamZeroPipeline"
+        pipeline = self._pipeline("DreamZeroPipeline")
 
         backend = StepCacheBackend(DiffusionCacheConfig())
-        backend.enable(mock_pipeline)
+        backend.enable(pipeline)
 
         assert backend.enabled is True
-        cfg = getattr(mock_pipeline, STEP_CACHE_CONFIG_ATTR)
+        cfg = getattr(pipeline, STEP_CACHE_CONFIG_ATTR)
         assert isinstance(cfg, StepCacheConfig)
-        assert is_stepcache_active(mock_pipeline)
-        state = getattr(mock_pipeline, STEP_CACHE_STATE_ATTR)
+        assert is_stepcache_active(pipeline)
+        state = getattr(pipeline, STEP_CACHE_STATE_ATTR)
         assert isinstance(state, StepCacheState)
 
     def test_refresh_resets_state(self):
-        mock_pipeline = Mock()
-        mock_pipeline.__class__.__name__ = "DreamZeroPipeline"
+        pipeline = self._pipeline("DreamZeroPipeline")
         backend = StepCacheBackend(DiffusionCacheConfig())
-        backend.enable(mock_pipeline)
-        state = getattr(mock_pipeline, STEP_CACHE_STATE_ATTR)
+        backend.enable(pipeline)
+        state = getattr(pipeline, STEP_CACHE_STATE_ATTR)
         state.skip_countdown = 3
-        backend.refresh(mock_pipeline, num_inference_steps=16, verbose=False)
+        backend.refresh(pipeline, num_inference_steps=16, verbose=False)
         assert state.skip_countdown == 0
 
-    def test_enable_unsupported_pipeline_raises(self):
-        mock_pipeline = Mock()
-        mock_pipeline.__class__.__name__ = "QwenImagePipeline"
-        backend = StepCacheBackend(DiffusionCacheConfig())
-
-        with pytest.raises(ValueError, match="step_cache backend does not support"):
-            backend.enable(mock_pipeline)
+    @pytest.mark.parametrize("model_name", ["QwenImagePipeline", "WanPipeline", "WanDMDPipeline"])
+    def test_enable_unsupported_pipeline_raises(self, model_name):
+        pipeline = self._pipeline(model_name)
+        backend = get_cache_backend("step_cache", {})
+        assert isinstance(backend, StepCacheBackend)
+        with pytest.raises(ValueError, match=f"step_cache backend does not support {type(pipeline).__name__}"):
+            backend.enable(pipeline)
+        assert not backend.enabled
+        assert not is_stepcache_active(pipeline)
 
     def test_selector_returns_backend(self):
         backend = get_cache_backend("step_cache", {"velocity_sim_thresholds": [0.9]})

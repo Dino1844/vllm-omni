@@ -163,7 +163,7 @@ def test_hunyuan_declares_dlo_component_contract():
     assert HunyuanImage3Pipeline._resident_modules == ["model.embed_tokens"]
 
 
-def test_hunyuan_dlo_resident_embedding_is_not_nested_offload_child():
+def test_hunyuan_dlo_resident_embedding_is_not_nested_offload_child(tmp_path):
     from torch import nn
 
     from vllm_omni.diffusion.data import DiffusionParallelConfig
@@ -191,7 +191,7 @@ def test_hunyuan_dlo_resident_embedding_is_not_nested_offload_child():
             self.vae = nn.Identity()
 
     config = OmniDiffusionConfig(
-        model="test",
+        model=str(tmp_path),
         model_class_name="HunyuanImage3Pipeline",
         enable_distributed_layerwise_offload=True,
         enforce_eager=True,
@@ -205,12 +205,15 @@ def test_hunyuan_dlo_resident_embedding_is_not_nested_offload_child():
     assert plan.dits[0].children[0].selected is False
 
 
-def test_hunyuan_owns_shared_rope_outside_streamed_layers(monkeypatch):
+def test_hunyuan_keeps_shared_rope_registered_on_each_attention(monkeypatch):
     from types import SimpleNamespace
 
     from torch import nn
 
     from vllm_omni.diffusion.models.hunyuan_image3 import hunyuan_image3_transformer as transformer
+    from vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 import HunyuanImage3Pipeline
+    from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+    from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
 
     rope = nn.Module()
     rope.register_buffer("cos_sin_cache", torch.ones(8), persistent=False)
@@ -231,10 +234,20 @@ def test_hunyuan_owns_shared_rope_outside_streamed_layers(monkeypatch):
 
     model = transformer.HunyuanImage3Model(config)
 
-    assert list(model.rotary_embeddings) == [rope]
-    for layer in model.layers:
-        assert layer.self_attn.rotary_emb is rope
-        assert "self_attn.rotary_emb.cos_sin_cache" not in dict(layer.named_buffers())
+    assert all(layer.self_attn.rotary_emb is rope for layer in model.layers)
+    registrations = {name for name, value in model.named_buffers(remove_duplicate=False) if value is rope.cos_sin_cache}
+    assert registrations == {f"layers.{i}.self_attn.rotary_emb.cos_sin_cache" for i in range(len(model.layers))}
+
+    pipeline = HunyuanImage3Pipeline.__new__(HunyuanImage3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.model = model
+    pipeline.vision_model = nn.Identity()
+    pipeline.vae = nn.Identity()
+    plan = resolve_offload_plan(pipeline, OffloadConfig(strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE))
+
+    assert len(plan.tensor_inventory.shared_buffers) == 1
+    assert all(not plan.tensor_inventory.owned(layer).buffers for layer in model.layers)
+    assert not any("cos_sin_cache" in key for key in model.state_dict())
 
 
 @pytest.mark.parametrize("enable_ep", [False, True])
