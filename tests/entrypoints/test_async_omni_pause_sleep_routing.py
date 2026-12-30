@@ -39,6 +39,7 @@ def _make_omni(*, stage_types: list[str]) -> AsyncOmni:
     stage_configs = [SimpleNamespace(stage_type=stage_type) for stage_type in stage_types]
     omni.engine = SimpleNamespace(
         stage_configs=stage_configs,
+        validate_control=MagicMock(),
         stage_vllm_configs=[None] * len(stage_types),
         collective_rpc_async=AsyncMock(return_value=[True]),
     )

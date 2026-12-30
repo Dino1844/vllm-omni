@@ -174,7 +174,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
 
     def enable_idle_sleep(self, timeout_s: float) -> None:
-        self._validate_cohort_control("sleep")
+        self.engine.validate_control("sleep")
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("--idle-sleep-timeout must be finite and positive")
         _idle_control_timeout_s()
@@ -1037,11 +1037,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     # ==================== Control Methods ====================
 
-    def _validate_cohort_control(self, method: str, stage_ids: list[int] | None = None) -> None:
-        controller = getattr(self.engine, "cohort_controller", None)
-        if controller is not None:
-            controller.validate_control(method, stage_ids)
-
     async def collective_rpc(
         self,
         method: str,
@@ -1380,7 +1375,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             mode = "wait"
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         if mode == "keep":
-            self._validate_cohort_control("pause_scheduler", diffusion_stage_ids)
+            self.engine.validate_control("pause_scheduler", diffusion_stage_ids)
         else:
             diffusion_stage_ids = []
 
@@ -1434,7 +1429,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         diffusion_stage_ids = [sid for sid in diffusion_stage_ids if sid in self._paused_stage_ids]
-        self._validate_cohort_control("resume_scheduler", diffusion_stage_ids)
+        self.engine.validate_control("resume_scheduler", diffusion_stage_ids)
         if ar_stage_ids:
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
             await self._engine_core_rpc("resume_scheduler", stage_ids=ar_stage_ids)
@@ -1641,7 +1636,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # block that clears ``_paused``.
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
-        self._validate_cohort_control("sleep", diffusion_stage_ids)
+        self.engine.validate_control("sleep", diffusion_stage_ids)
         for stage_id in diffusion_stage_ids:
             validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id])
 
@@ -1772,7 +1767,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
-        self._validate_cohort_control("wake_up", diffusion_stage_ids)
+        self.engine.validate_control("wake_up", diffusion_stage_ids)
         self._final_output_handler()
 
         if getattr(self, "_level2_sleeping", False):

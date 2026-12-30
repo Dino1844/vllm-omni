@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import runpy
-import threading
 from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from functools import partial
@@ -15,7 +14,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, require_loopback, run_ranks
+from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, make_mp_executor, require_loopback, run_ranks
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed import bootstrap, parallel_state
 from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
@@ -68,16 +67,18 @@ def test_mp_rejects_invalid_execution_timeout_before_launch(monkeypatch, value):
     launch.assert_not_called()
 
 
-def test_mp_freezes_execution_timeout_per_config(monkeypatch):
+@pytest.mark.parametrize("spec", [None, _spec()], ids=["wave", "cross_engine"])
+def test_mp_freezes_execution_timeout_per_config(monkeypatch, spec):
     monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_executor", lambda self: None)
     monkeypatch.delenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", raising=False)
     assert MultiprocDiffusionExecutor(OmniDiffusionConfig())._dp_wave_timeout_s == 600
     config = OmniDiffusionConfig()
     monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "17.5")
-    executor = MultiprocDiffusionExecutor(config, bootstrap_spec=_spec())
+    executor = MultiprocDiffusionExecutor(config, bootstrap_spec=spec)
     monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "42")
     assert config.dp_wave_timeout_s == executor._dp_wave_timeout_s == 17.5
-    assert executor.bootstrap_spec.startup_timeout_s == 10
+    if spec is not None:
+        assert executor.bootstrap_spec.startup_timeout_s == 10
     assert MultiprocDiffusionExecutor(OmniDiffusionConfig())._dp_wave_timeout_s == 42
 
 
@@ -105,23 +106,14 @@ def test_bootstrap_executors_use_local_worker_indexes(monkeypatch):
     assert worker_ctor.call_args.kwargs["rank"] == 1
     assert worker_ctor.call_args.kwargs["bootstrap_spec"] == spec
 
-    executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = config
-    executor.bootstrap_spec = spec
-    executor._closed = False
-    executor._is_failed = False
-    executor._result_mq = Mock()
-    executor._result_mqs = [executor._result_mq]
-    executor._broadcast_mq = Mock()
-    executor._broadcast_mq_lock = threading.Lock()
+    executor = make_mp_executor(bootstrap_spec=spec)
     monkeypatch.setattr(executor, "_dequeue_one_with_failure_polling", Mock(return_value="reply"))
     assert executor.local_world_size == 1
     assert executor.collective_rpc("probe") == ["reply"]
     assert executor.collective_rpc("probe", exec_all_ranks=True) == ["reply"]
 
-    executor.bootstrap_spec = None
-    executor.od_config = OmniDiffusionConfig(parallel_config=DiffusionParallelConfig(data_parallel_size=2), num_gpus=2)
-    executor._result_mqs.append(Mock())
+    executor = make_mp_executor(num_gpus=2)
+    monkeypatch.setattr(executor, "_dequeue_one_with_failure_polling", Mock(return_value="reply"))
     assert executor.local_world_size == 2
     assert executor.collective_rpc("probe") == ["reply"]
     assert executor.collective_rpc("probe", exec_all_ranks=True) == ["reply", "reply"]

@@ -15,6 +15,7 @@ from vllm_omni.diffusion.ipc import (
     _pack_diffusion_media,
     _pack_tensor_if_large,
     _pack_value_if_large,
+    _tensor_from_shm,
     pack_diffusion_output_shm,
 )
 from vllm_omni.platforms.interface import OmniPlatform
@@ -39,6 +40,7 @@ class TestPackTensorIfLargeWithD2hStream:
         result = _pack_tensor_if_large(large_tensor, d2h_stream=None)
         assert isinstance(result, dict)
         assert result.get("__tensor_shm__") is True
+        assert torch.equal(_tensor_from_shm(result), large_tensor)
 
     def test_pack_value_if_large_passes_stream_to_tensor_pack(self, mocker):
         """_pack_value_if_large propagates d2h_stream to _pack_tensor_if_large."""

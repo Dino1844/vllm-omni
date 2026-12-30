@@ -14,7 +14,7 @@ import time
 import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from multiprocessing.process import BaseProcess
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -24,8 +24,8 @@ from vllm.logger import init_logger
 from vllm_omni.config.omni_config import BaseVllmOmniStageConfig, VllmOmniDiffusionStageConfig
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.config.weight_sharing import WeightSharingConfig
-from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
-from vllm_omni.diffusion.startup_memory_guard import host_memory_guard
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec, remaining_startup_time
+from vllm_omni.diffusion.startup_memory_guard import HostMemoryBudget, host_memory_guard
 from vllm_omni.distributed.omni_connectors.utils.initialization import (
     resolve_omni_kv_config_for_stage,
 )
@@ -80,6 +80,7 @@ from vllm_omni.engine.stage_init_utils import (
     build_vllm_config,
     compute_replica_layout,
     device_overlap_group_keys,
+    diffusion_dp_config,
     extract_legacy_stage_metadata,
     extract_stage_metadata_from_omni_stage_config,
     get_stage_connector_spec,
@@ -101,6 +102,8 @@ from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm.v1.engine.utils import EngineZmqAddresses
+
     from vllm_omni.engine.cohort_controller import DiffusionCohortController
 
 logger = init_logger(__name__)
@@ -763,6 +766,27 @@ class StageRuntime:
         """Stop launching replicas that have not started yet (e.g. after an init timeout)."""
         self._init_cancelled.set()
 
+    def estimate_shutdown_timeout(self, default_s: float) -> float:
+        """Budget one parallel cohort retirement, then the serial replica shutdowns."""
+        if self._cohort_controller is None:
+            return default_s
+        from vllm_omni.diffusion.stage_control import COHORT_SHUTDOWN_TIMEOUT_S
+        from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
+
+        serial_s = 0.0
+        has_other_clients = False
+        for pool in self.stage_pools:
+            if self._cohort_controller.owns_stage(pool.stage_id):
+                continue
+            for client in pool.clients:
+                if isinstance(client, StageDiffusionClient):
+                    serial_s += client.shutdown_timeout_s
+                elif client is not None:
+                    has_other_clients = True
+        if has_other_clients:
+            serial_s += default_s
+        return COHORT_SHUTDOWN_TIMEOUT_S + max(default_s, serial_s)
+
     def shutdown(self) -> None:
         self._init_cancelled.set()
         if self.sharing is not None:
@@ -810,6 +834,7 @@ class StageRuntime:
             self._diffusion_cohorts,
             recovery_fn=self.recover_diffusion_cohort,
             recovery_policy=CohortRecoveryPolicy.from_env(),
+            cancel_recovery=self.cancel_initialization,
         )
         self._diffusion_cohorts.clear()
         return self._cohort_controller
@@ -1657,32 +1682,86 @@ class StageRuntime:
             inject_omni_kv_config(plan.stage_cfg, omni_conn_cfg, omni_from, omni_to)
         inject_kv_stage_info(plan.stage_cfg, plan.metadata.stage_id, self._stage_configs)
 
+    @contextmanager
+    def _cohort_launch_lock(self, deadline: float) -> Iterator[None]:
+        """Bound waits for another launch to restore the process-wide environment."""
+        while True:
+            remaining = remaining_startup_time(deadline, self._init_cancelled, "waiting for the launch lock")
+            if self._replica_launch_lock.acquire(timeout=min(0.1, remaining)):
+                break
+        try:
+            yield
+        finally:
+            self._replica_launch_lock.release()
+
     def _spawn_diffusion_cohort_member(
         self,
         stage_id: int,
-        stage_init_timeout: int,
+        deadline: float,
         plan: ReplicaInitPlan,
         spec: BootstrapSpec,
+        budget: HostMemoryBudget | None,
+        addresses: EngineZmqAddresses,
     ) -> Any:
         from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProcManager
 
         self._prepare_diffusion_kv_connectors(plan)
         with (
-            self._replica_launch_lock,
+            self._cohort_launch_lock(deadline),
             stage_runtime_env(stage_id, plan.metadata.runtime_cfg),
             scoped_spawn_device_env(
                 spec.visible_device, self._spawn_device_lock, stage_id=stage_id, replica_id=plan.replica_id
             ),
         ):
+            remaining_startup_time(deadline, self._init_cancelled, "before configuring the diffusion worker")
             od_config = build_diffusion_config(self._model, plan.stage_cfg, plan.metadata, bootstrap_spec=spec)
+            if budget is not None:
+                od_config._host_memory_budget = budget
+            remaining = remaining_startup_time(deadline, self._init_cancelled, "before launching the stage process")
             return StageDiffusionProcManager(
                 model=self._model,
                 od_config=od_config,
-                stage_init_timeout=stage_init_timeout,
+                stage_init_timeout=remaining,
+                addresses=addresses,
                 omni_stage_id=stage_id,
                 omni_replica_id=plan.replica_id,
-                bootstrap_spec=spec,
+                bootstrap_spec=replace(spec, startup_timeout_s=remaining),
             )
+
+    def _start_diffusion_cohort(
+        self,
+        group: DiffusionCohort,
+        plans: Sequence[ReplicaInitPlan],
+        stage_init_timeout: int,
+        started_at: float,
+    ) -> list[StagePoolClient | None]:
+        """Charge admission and rendezvous to the same startup or recovery attempt."""
+        from vllm_omni.diffusion.stage_diffusion_proc import allocate_diffusion_addresses
+
+        first = plans[0].bootstrap_spec
+        assert first is not None
+        deadline = time.monotonic() + first.startup_timeout_s
+        if stage_init_timeout > 0:
+            deadline = min(deadline, started_at + stage_init_timeout)
+
+        def spawn(plan: ReplicaInitPlan, spec: BootstrapSpec, addresses: EngineZmqAddresses) -> Any:
+            return self._spawn_diffusion_cohort_member(group.stage_id, deadline, plan, spec, budget, addresses)
+
+        with host_memory_guard(
+            self._model,
+            len(plans),
+            config=diffusion_dp_config(plans[0].stage_cfg),
+            deadline=deadline,
+            cancelled=self._init_cancelled,
+        ) as budget:
+            # The IPC base path may be supplied by the rank's runtime.env.
+            addresses = []
+            with self._cohort_launch_lock(deadline):
+                for plan in plans:
+                    with stage_runtime_env(group.stage_id, plan.metadata.runtime_cfg):
+                        addresses.append(allocate_diffusion_addresses())
+            remaining = remaining_startup_time(deadline, self._init_cancelled, "before rendezvous")
+            return group.start(plans, spawn, addresses, self._init_cancelled, remaining)
 
     def _initialize_local_diffusion_cohort(
         self, plans: Sequence[ReplicaInitPlan], stage_init_timeout: int
@@ -1690,9 +1769,6 @@ class StageRuntime:
         if self._get_omni_master_server() is not None:
             raise ValueError("External diffusion cohort startup requires colocated stage clients")
         stage_id = plans[0].metadata.stage_id
-
-        def spawn(plan: ReplicaInitPlan, spec: BootstrapSpec) -> Any:
-            return self._spawn_diffusion_cohort_member(stage_id, stage_init_timeout, plan, spec)
 
         first = plans[0].bootstrap_spec
         assert first is not None
@@ -1703,7 +1779,7 @@ class StageRuntime:
             recipes = {}
             self._diffusion_cohort_recipes = recipes
         clients: list[StagePoolClient | None] = []
-        deadline = time.monotonic() + stage_init_timeout
+        started_at = time.monotonic()
         try:
             for offset in range(0, len(plans), first.dp_size):
                 members = plans[offset : offset + first.dp_size]
@@ -1713,17 +1789,13 @@ class StageRuntime:
                 )
                 group = DiffusionCohort(stage_id, group_id=group_id)
                 groups.append(group)
-                remaining = deadline - time.monotonic() if stage_init_timeout > 0 else stage_init_timeout
-                if stage_init_timeout > 0 and remaining <= 0:
-                    raise TimeoutError("Diffusion cohort startup deadline expired")
                 recipes[(stage_id, group_id)] = _CohortLaunchRecipe(
                     stage_id=stage_id,
                     group_id=group_id,
                     plans=tuple(members),
                     stage_init_timeout=stage_init_timeout,
                 )
-                with host_memory_guard(self._model, len(members)):
-                    clients.extend(group.start(members, spawn, self._init_cancelled, remaining))
+                clients.extend(self._start_diffusion_cohort(group, members, stage_init_timeout, started_at))
         except BaseException:
             for group in groups:
                 group.shutdown()
@@ -1737,6 +1809,7 @@ class StageRuntime:
         next_generation: int,
     ) -> tuple[DiffusionCohort, list[StagePoolClient]]:
         """Spawn a replacement cohort generation for a retired local diffusion group."""
+        started_at = time.monotonic()
         recipes = getattr(self, "_diffusion_cohort_recipes", {})
         recipe = recipes.get((stage_id, failed_group.group_id))
         if recipe is None:
@@ -1744,12 +1817,8 @@ class StageRuntime:
         rebuilt_plans = next_generation_plans(recipe.plans, next_generation)
         new_group = DiffusionCohort(stage_id, group_id=recipe.group_id, generation=next_generation)
 
-        def spawn(plan: ReplicaInitPlan, spec: BootstrapSpec) -> Any:
-            return self._spawn_diffusion_cohort_member(stage_id, recipe.stage_init_timeout, plan, spec)
-
         try:
-            with host_memory_guard(self._model, len(rebuilt_plans)):
-                raw_clients = new_group.start(rebuilt_plans, spawn, self._init_cancelled, recipe.stage_init_timeout)
+            raw_clients = self._start_diffusion_cohort(new_group, rebuilt_plans, recipe.stage_init_timeout, started_at)
             new_clients = [client for client in raw_clients if client is not None]
             if len(new_clients) != len(rebuilt_plans):
                 raise RuntimeError(f"Recovered stage {stage_id} cohort {recipe.group_id!r} missing clients")

@@ -41,10 +41,21 @@ class ModuleTensors:
 
 
 @dataclass(frozen=True)
+class _SharedBuffer:
+    """One read-only block cache slot and its original backing."""
+
+    module: nn.Module
+    name: str
+    target: torch.Tensor
+    source: torch.Tensor
+
+
+@dataclass(frozen=True)
 class OffloadTensorInventory:
-    """Partition independently staged CPU modules from DLO-owned tensors."""
+    """Separate independently staged CPU and shared device state from block transfers."""
 
     _independent_ids: frozenset[int] = frozenset()
+    shared_buffers: tuple[_SharedBuffer, ...] = ()
 
     def contains_independent(self, module: nn.Module) -> bool:
         return bool(self._independent_ids) and any(
@@ -56,8 +67,9 @@ class OffloadTensorInventory:
         cls,
         pipeline: nn.Module,
         paths: frozenset[str],
+        block_caches: Mapping[nn.Module, set[nn.Module]] | None = None,
     ) -> OffloadTensorInventory:
-        if not paths:
+        if not paths and not block_caches:
             return cls()
         ordered = sorted(paths)
         owners: dict[int, str] = {}
@@ -79,7 +91,30 @@ class OffloadTensorInventory:
                 if previous != path:
                     raise ValueError("Independent roots must not share tensors")
 
-        storage_owners: dict[tuple[Any, ...], str | None] = {}
+        cache_slots: dict[int, tuple[nn.Module, str]] = {}
+        shared: list[_SharedBuffer] = []
+        for module, users in (block_caches or {}).items():
+            if next(module.parameters(recurse=False), None) is not None:
+                raise ValueError("Shared block caches cannot contain parameters")
+            for name, tensor in module.named_buffers(recurse=False, remove_duplicate=False):
+                if (
+                    name not in module._non_persistent_buffers_set
+                    or tensor.requires_grad
+                    or is_dtensor(tensor)
+                    or not is_materialized_tensor(tensor)
+                    or not tensor.is_contiguous()
+                    or tensor._base is not None
+                    or tensor.storage_offset() != 0
+                    or tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size()
+                ):
+                    raise ValueError(f"Shared block cache needs an owned non-persistent buffer: {name!r}")
+                if id(tensor) in cache_slots:
+                    raise ValueError(f"Shared block cache buffer has multiple registrations: {name!r}")
+                cache_slots[id(tensor)] = (module, name)
+                if len(users) > 1:
+                    shared.append(_SharedBuffer(module, name, tensor, tensor.detach()))
+
+        storage_owners: dict[tuple[Any, ...], str | int | None] = {}
         bindings = chain(
             pipeline.named_parameters(remove_duplicate=False),
             pipeline.named_buffers(remove_duplicate=False),
@@ -89,19 +124,42 @@ class OffloadTensorInventory:
             owner = next(matches, None)
             if owners.get(id(tensor)) != owner:
                 raise ValueError(f"Tensor {name!r} aliases different offload owners")
+            storage_owner: str | int | None = owner
+            if id(tensor) in cache_slots:
+                path, _, key = name.rpartition(".")
+                if owner is not None or cache_slots[id(tensor)] != (pipeline.get_submodule(path), key):
+                    raise ValueError(f"Shared block cache aliases another owner: {name!r}")
+                storage_owner = id(tensor)
             local = tensor.to_local() if is_dtensor(tensor) else tensor
             if local.is_meta or not local.numel():
                 continue
             storage_key = (local.device, local.untyped_storage().data_ptr())
-            if storage_key in storage_owners and storage_owners[storage_key] != owner:
+            if storage_key in storage_owners and storage_owners[storage_key] != storage_owner:
                 raise ValueError(f"Storage crosses offload owners: {name!r}")
-            storage_owners[storage_key] = owner
-        return cls(frozenset(owners))
+            storage_owners[storage_key] = storage_owner
+        return cls(frozenset(owners), tuple(shared))
+
+    def place_shared_buffers(self, device: torch.device) -> None:
+        """Move each cache once, preserving its registration across mmap rebinding."""
+        for buffer in self.shared_buffers:
+            current = buffer.module.get_buffer(buffer.name)
+            set_tensor_storage(buffer.target, current.to(device))
+            buffer.module._buffers[buffer.name] = buffer.target
+
+    def restore_shared_buffers(self) -> None:
+        """Return the original bindings even after partial startup or shutdown."""
+        for buffer in self.shared_buffers:
+            set_tensor_storage(buffer.target, buffer.source)
+            buffer.module._buffers[buffer.name] = buffer.target
 
     def owned(self, module: nn.Module) -> ModuleTensors:
         params = dict(module.named_parameters())
         buffers = dict(module.named_buffers())
         excluded = self._independent_ids
+        if self.shared_buffers:
+            excluded = excluded.union(id(buffer.target) for buffer in self.shared_buffers)
+        if not excluded:
+            return ModuleTensors(params, buffers)
         return ModuleTensors(
             {name: t for name, t in params.items() if id(t) not in excluded},
             {name: t for name, t in buffers.items() if id(t) not in excluded},
@@ -274,9 +332,12 @@ def materialization_probe(
     return next((tensor for tensor in chain(params.values(), buffers.values()) if tensor.numel()), None)
 
 
-def module_materialization_probe(module: nn.Module) -> torch.Tensor | None:
+def module_materialization_probe(
+    module: nn.Module, tensor_inventory: OffloadTensorInventory = OffloadTensorInventory()
+) -> torch.Tensor | None:
     """Capture a probe before another hook releases the module's storage."""
-    return materialization_probe(dict(module.named_parameters()), dict(module.named_buffers()))
+    owned = tensor_inventory.owned(module)
+    return materialization_probe(owned.parameters, owned.buffers)
 
 
 def restore_tensor_storage(

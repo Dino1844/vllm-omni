@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 import weakref
-from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -514,24 +513,10 @@ def _assert_ce_worker_group_exits(
     on_started: Callable[[threading.Event], None] | None = None,
 ) -> None:
     """Run the real executor monitor with bounded waits and unconditional cleanup."""
+    from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
     from vllm_omni.diffusion.executor import multiproc_executor
 
-    executor = object.__new__(multiproc_executor.MultiprocDiffusionExecutor)
-    executor._closed = False
-    executor._is_failed = False
-    executor._failure_callbacks = []
-    executor._broadcast_mq = None
-    executor._result_mq = None
-    executor._shutdown_cleaner = multiproc_executor._ExecutorShutdownCleaner(processes=processes)
-    executor._finalizer = weakref.finalize(executor, executor._shutdown_cleaner)
-    executor._pump_stop = threading.Event()
-    executor._futures_lock = threading.RLock()
-    executor._rpc_futures = {}
-    executor._output_futures = {}
-    executor._batch_split_map = {}
-    executor._completed_outputs = {}
-    executor._dropped_output_ids = OrderedDict()
-    executor._processes = processes
+    executor = make_mp_executor(num_gpus=len(processes), step_execution=True)
     # Avoid the production graceful-shutdown wait for intentionally blocked peers.
     monkeypatch.setattr(multiproc_executor, "_WORKER_SHUTDOWN_GRACE_S", 0)
     completed = threading.Event()
@@ -539,6 +524,7 @@ def _assert_ce_worker_group_exits(
     try:
         for process in processes:
             process.start()
+            executor._processes.append(process)
         executor._start_worker_monitor()
         if on_started is not None:
             on_started(completed)

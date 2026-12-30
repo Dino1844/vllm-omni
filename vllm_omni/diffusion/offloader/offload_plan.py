@@ -73,6 +73,9 @@ class OffloadPlan:
         immutable_component_paths: Whole modules whose parameters and buffers
             stay constant across forwards. Model-level offload may restore
             their CPU storage without copying device changes back.
+        shared_block_caches: Maps each DiT path to block-relative read-only
+            cache modules. When several transfer units share cache state,
+            keep its non-persistent buffers resident once outside the ring.
         one_shot_component_paths: Component paths that run a single forward per
             prompt, so their weights only need to be read sequentially once.
             One-shot components qualify for sequential-read streaming; a
@@ -98,6 +101,7 @@ class OffloadPlan:
     one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
     component_backing: dict[str, BackingKind] = field(default_factory=dict)
     immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
+    shared_block_caches: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:

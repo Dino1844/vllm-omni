@@ -117,3 +117,69 @@ def test_wan22_diffuse_arms_denoise_loop():
         assert get_forward_context().denoise_scope is None
     assert len(observed_scopes) == 2
     assert observed_scopes[0] is not None and observed_scopes[0] is observed_scopes[1]
+
+
+@pytest.mark.parametrize("mode", ["continuous", "callback", "tea_cache"])
+def test_hunyuan_denoise_scope_ends_before_decode(mode, monkeypatch):
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    from vllm_omni.diffusion.models.hunyuan_image3.hunyuan_image3_transformer import HunyuanImage3Text2ImagePipeline
+
+    monkeypatch.setenv("VLLM_OMNI_DP_DENOISE_LOOP", "1")
+    scopes = []
+    callbacks = []
+
+    class Decoder(torch.nn.Module):
+        device = torch.device("cpu")
+        config = SimpleNamespace(vae_downsample_factor=1, vae={"latent_channels": 1})
+        generation_config = None
+
+        def _prepare_attention_mask_for_generation(self, *args, **kwargs):
+            return torch.ones(1, 1, 1, 1)
+
+        def prepare_inputs_for_generation(self, input_ids, images, **kwargs):
+            return {"images": images}
+
+        def forward_call(self, images, first_step):
+            scopes.append(get_forward_context().denoise_scope)
+            return {"diffusion_prediction": torch.zeros_like(images)}
+
+        def _update_model_kwargs_for_generation(self, output, model_kwargs):
+            return model_kwargs
+
+    class VAE(torch.nn.Module):
+        config = SimpleNamespace()
+        device = torch.device("cpu")
+
+        def decode(self, latents, **kwargs):
+            assert get_forward_context().denoise_scope is None
+            return (latents,)
+
+    def callback(pipeline, i, t, values):
+        assert get_forward_context().denoise_scope is None
+        callbacks.append(i)
+        return values
+
+    model = Decoder()
+    if mode == "tea_cache":
+        model._tea_cache_config = SimpleNamespace(coefficients=[0.0], rel_l1_thresh=1.0)
+        model.time_embed = torch.nn.Identity()
+    pipeline = HunyuanImage3Text2ImagePipeline(model, FlowMatchEulerDiscreteScheduler(), VAE())
+    with set_forward_context(None, None):
+        (image,) = pipeline(
+            batch_size=1,
+            image_size=[4, 4],
+            num_inference_steps=3,
+            guidance_scale=1.0,
+            latents=torch.ones(1, 1, 4, 4),
+            callback_on_step_end=callback if mode == "callback" else None,
+            model_kwargs={"input_ids": torch.ones(1, 1, dtype=torch.long)},
+            return_dict=False,
+        )
+        assert get_forward_context().denoise_scope is None
+    assert torch.equal(image, torch.ones_like(image))
+    assert callbacks == ([0, 1, 2] if mode == "callback" else [])
+    if mode == "continuous":
+        assert len(scopes) == 3 and scopes[0] is not None and all(scope is scopes[0] for scope in scopes)
+    else:
+        assert scopes == [None] * (1 if mode == "tea_cache" else 3)

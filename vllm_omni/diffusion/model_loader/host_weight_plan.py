@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 from torch import nn
 from vllm.logger import init_logger
 
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
 TensorTransform = Callable[[torch.Tensor], torch.Tensor]
 FuseTransform = Callable[[Sequence[torch.Tensor]], torch.Tensor]
 SourceRemap = Callable[[str], str | None]
+SourceFiles = Callable[[Any], Sequence[str]]
 _SourceBindings = dict[str, list[tuple[str, str]]]
 
 
@@ -96,6 +99,28 @@ for _safe_name, _torch_name in (
 ):
     if (_dtype := getattr(torch, _torch_name, None)) is not None:
         _SAFETENSORS_DTYPES[_safe_name] = _dtype
+
+
+def private_checkpoint_bytes(files: Sequence[Path], is_shared: Callable[[str], bool]) -> int | None:
+    """Count entries visited by the shared consumer's filtered safetensors iterator.
+
+    A shard can mix shared and private entries. Only use slice metadata and
+    include keys that the index does not list, just like the iterator.
+    """
+    total = 0
+    try:
+        for file in files:
+            with safe_open(file, framework="pt", device="cpu") as handle:
+                for key in handle.keys():
+                    if not is_shared(key):
+                        source = handle.get_slice(key)
+                        dtype = _SAFETENSORS_DTYPES.get(source.get_dtype())
+                        if dtype is None:
+                            return None
+                        total += math.prod(source.get_shape()) * dtype.itemsize
+    except (OSError, SafetensorError):
+        return None
+    return total
 
 
 def has_online_quantization(model: nn.Module) -> bool:
@@ -178,6 +203,17 @@ def _add_safetensors_source(
         filenames = sorted(glob.glob(os.path.join(checkpoint_dir, pattern)))
         if filenames:
             break
+    return _add_safetensors_files(filenames, prefix, remap_fn, model_to_ckpt)
+
+
+def _add_safetensors_files(
+    filenames: Sequence[str],
+    prefix: str,
+    remap_fn: SourceRemap | None,
+    model_to_ckpt: _SourceBindings,
+) -> int:
+    """Index every entry the ordinary iterator would see, including unlisted keys."""
+    indexed_keys = 0
     for filename in filenames:
         if not filename.endswith(".safetensors"):
             raise _PlanIncompatibleError(f"direct checkpoint loading requires safetensors files, got {filename}")
@@ -210,6 +246,7 @@ def build_checkpoint_source_plan(
     model_path: str | None,
     use_pipeline_key_remap: bool = True,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    dense_dit_files: SourceFiles | None = None,
 ) -> tuple[frozenset[str], tuple[tuple[int | None, _SourceBindings], ...]]:
     """Plan checkpoint entries before validating their final runtime layouts.
 
@@ -223,9 +260,9 @@ def build_checkpoint_source_plan(
     if not callable(remap_fn):
         remap_fn = None
     component_remaps = _component_remaps(encoder_modules)
-    planned_source_prefixes = _planned_source_prefixes(
-        sources, (*dit_modules, *encoder_modules), model_path=model_path
-    )
+    if dense_dit_files is not None:
+        component_remaps.update(_component_remaps(dit_modules))
+    planned_source_prefixes = _planned_source_prefixes(sources, (*dit_modules, *encoder_modules))
     source_maps: list[tuple[int | None, _SourceBindings]] = []
     indexed_keys = 0
 
@@ -237,13 +274,15 @@ def build_checkpoint_source_plan(
         if allow_patterns is not None and not allow_patterns:
             raise _PlanIncompatibleError(f"checkpoint source {prefix!r} has no allowed file patterns")
         bindings: _SourceBindings = {}
-        indexed_keys += _add_safetensors_source(
-            _resolve_source_root(source, allow_patterns),
-            prefix,
-            _remap_for_prefix(prefix, remap_fn, component_remaps),
-            bindings,
-            allow_patterns,
-        )
+        remap = _remap_for_prefix(prefix, remap_fn, component_remaps)
+        if dense_dit_files is not None and any(prefix == f"{name}." for name, _ in dit_modules):
+            # Use the ordinary loader's exact files and precedence, including
+            # PT indexes that take priority over loose safetensors files.
+            indexed_keys += _add_safetensors_files(dense_dit_files(source), prefix, remap, bindings)
+        else:
+            indexed_keys += _add_safetensors_source(
+                _resolve_source_root(source, allow_patterns), prefix, remap, bindings, allow_patterns
+            )
         source_maps.append((index, bindings))
 
     if not source_maps:
@@ -313,28 +352,15 @@ def _collect_required_component_tensors(
 def _planned_source_prefixes(
     sources: Sequence[object],
     component_modules: Sequence[tuple[str, nn.Module]],
-    model_path: str | None = None,
 ) -> frozenset[str]:
-    """Identify component sources that the checkpoint-mmap plan owns completely."""
+    """Select candidate sources. The binding plan verifies key coverage and tensor metadata."""
     if not sources:
         return frozenset()
 
     expected = frozenset(f"{component_name}." for component_name, _ in component_modules)
     available = {getattr(source, "prefix", "") for source in sources}
-    # A root checkpoint source can own a single runtime component when its
-    # keys retain the component name. The ordinary loader filters the planned
-    # runtime names before materializing tensors from that root source.
-    root_source_is_local = any(
-        os.path.isdir(os.fspath(getattr(source, "model_or_path", "")))
-        for source in sources
-        if getattr(source, "prefix", "") == ""
-    )
-    if (
-        "" in available
-        and len(sources) == 1
-        and len(component_modules) == 1
-        and (model_path is not None or root_source_is_local)
-    ):
+    # One root source may cover one runtime component alongside ordinary weights.
+    if "" in available and len(sources) == 1 and len(component_modules) == 1:
         return frozenset({""})
     missing = sorted(expected - available)
     if missing:
@@ -498,6 +524,7 @@ def build_checkpoint_binding_plan(
     use_pipeline_key_remap: bool = True,
     has_distilled_lora: bool = False,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    collective_dit_files: SourceFiles | None = None,
 ) -> HostWeightPlanResult:
     """Build a complete binding plan for the pre-sharded HSDP consumer."""
     if tensor_parallel_size != 1:
@@ -513,6 +540,13 @@ def build_checkpoint_binding_plan(
         return HostWeightPlanResult(None, "load-time weight fusion requires the ordinary loader")
 
     adapter = get_direct_mmap_adapter(pipeline)
+    dense_dit_files = None
+    if adapter is None and collective_dit_files is not None:
+        from vllm_omni.diffusion.model_loader.checkpoint_adapters.direct_mmap import get_dense_dit_mmap_adapter
+
+        adapter = get_dense_dit_mmap_adapter(pipeline, dit_modules)
+        if adapter is not None:
+            dense_dit_files = collective_dit_files
     component_modules = tuple(dit_modules) + tuple(encoder_modules)
 
     try:
@@ -523,6 +557,7 @@ def build_checkpoint_binding_plan(
             model_path=model_path,
             use_pipeline_key_remap=use_pipeline_key_remap,
             encoder_modules=encoder_modules,
+            dense_dit_files=dense_dit_files,
         )
         model_to_ckpt: _SourceBindings = {}
         for _, bindings_for_source in source_maps:
@@ -533,6 +568,13 @@ def build_checkpoint_binding_plan(
         if not required:
             raise _PlanIncompatibleError("no component parameters or persistent buffers were discovered")
 
+        if dense_dit_files is not None:
+            prefixes = tuple(f"{name}." for name, _ in dit_modules)
+            extra = sorted(key for key in model_to_ckpt if key.startswith(prefixes) and key not in required)
+            if extra:
+                raise _PlanIncompatibleError(
+                    f"unhandled DiT checkpoint entries require the ordinary loader: {extra[:5]}"
+                )
         missing = sorted(set(required) - set(model_to_ckpt))
         if missing:
             raise _PlanIncompatibleError(
@@ -571,7 +613,7 @@ def build_checkpoint_binding_plan(
             )
 
         _validate_source_metadata(required, bindings)
-    except (OSError, ValueError, _PlanIncompatibleError) as exc:
+    except (OSError, ValueError, SafetensorError, _PlanIncompatibleError) as exc:
         if not (encoder_modules and dit_modules):
             return HostWeightPlanResult(None, str(exc))
         # An encoder is planned only through its own source and name mapping,
@@ -594,6 +636,7 @@ def build_checkpoint_binding_plan(
             online_quantization=online_quantization,
             use_pipeline_key_remap=use_pipeline_key_remap,
             has_distilled_lora=has_distilled_lora,
+            collective_dit_files=collective_dit_files,
         )
         if dit_only.plan is None:
             return dit_only
@@ -612,11 +655,11 @@ def build_checkpoint_binding_plan(
 
 
 def _component_remaps(
-    encoder_modules: Sequence[tuple[str, nn.Module]],
+    component_modules: Sequence[tuple[str, nn.Module]],
 ) -> dict[str, SourceRemap]:
-    """Map each encoder component's checkpoint names onto its runtime names."""
+    """Map each selected component's checkpoint names onto its runtime names."""
     remaps: dict[str, SourceRemap] = {}
-    for component_path, module in encoder_modules:
+    for component_path, module in component_modules:
         mapper = getattr(module, "map_checkpoint_weight_name", None)
         if not callable(mapper):
             raise _PlanIncompatibleError(
@@ -673,6 +716,7 @@ def build_checkpoint_mmap_plan(
     online_quantization: bool,
     has_distilled_lora: bool = False,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    collective_dit_files: SourceFiles | None = None,
 ) -> HostWeightPlanResult:
     """Build the DLO mmap plan without changing its HSDP eligibility."""
     if use_hsdp:
@@ -687,6 +731,7 @@ def build_checkpoint_mmap_plan(
         use_pipeline_key_remap=False,
         has_distilled_lora=has_distilled_lora,
         encoder_modules=encoder_modules,
+        collective_dit_files=collective_dit_files,
     )
 
 

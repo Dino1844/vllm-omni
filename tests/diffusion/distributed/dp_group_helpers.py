@@ -5,6 +5,7 @@
 
 import socket
 import time
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch.multiprocessing as mp
@@ -18,6 +19,35 @@ BOOTSTRAP = BootstrapSpec(
     dp_rank=0,
     dp_size=2,
 )
+
+
+def make_mp_executor(*, num_gpus: int = 1, step_execution: bool = False, bootstrap_spec: BootstrapSpec | None = None):
+    """Initialize real executor state without launching workers or a background reader."""
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+
+    if bootstrap_spec is None:
+        config = OmniDiffusionConfig(num_gpus=num_gpus, step_execution=step_execution)
+    else:
+        config = OmniDiffusionConfig(
+            parallel_config=DiffusionParallelConfig(
+                data_parallel_size=bootstrap_spec.dp_size, diffusion_dp_mode="cross_engine"
+            ),
+            step_execution=step_execution,
+        )
+    handles = [MagicMock() for _ in range(num_gpus if bootstrap_spec is None else 1)]
+    control = MagicMock() if bootstrap_spec is not None else None
+    for reader in handles:
+        reader.dequeue.side_effect = TimeoutError
+    cls = MultiprocDiffusionExecutor
+    with (
+        patch.object(cls, "_init_broadcast_queue"),
+        patch.object(cls, "_launch_workers", return_value=([], handles, control)),
+        patch.object(cls, "_init_result_queue", side_effect=lambda reader: reader),
+        patch.object(cls, "_start_result_pump"),
+        patch.object(cls, "_control_pump"),
+    ):
+        return cls(config, bootstrap_spec=bootstrap_spec)
 
 
 def require_loopback() -> None:

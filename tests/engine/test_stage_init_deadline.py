@@ -238,19 +238,16 @@ def test_shutdown_cancels_initialization_before_joining_orchestrator():
             cancelled_at_join.append(runtime.cancelled)
             self._alive = False
 
-    engine = types.SimpleNamespace(
-        _shutdown_called=False,
-        _weak_finalizer=None,
-        request_queue=None,
-        output_queue=None,
-        rpc_output_queue=None,
-        _correlated_rpc_client=None,
-        _runtime=runtime,
-        orchestrator_thread=_OrchestratorThread(),
-    )
-    engine.is_alive = lambda: engine.orchestrator_thread.is_alive()
+    # The controller has not been installed while stages are starting.
+    engine = object.__new__(OmniEngineBase)
+    engine.request_queue = None
+    engine.output_queue = None
+    engine.rpc_output_queue = None
+    engine._correlated_rpc_client = None
+    engine._runtime = runtime
+    engine.orchestrator_thread = _OrchestratorThread()
 
-    OmniEngineBase.shutdown(engine)
+    engine.shutdown()
 
     assert cancelled_at_join == [True], "initialization must be cancelled before the orchestrator join"
     assert runtime.shutdown_calls == 1

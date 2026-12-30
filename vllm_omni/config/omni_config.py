@@ -1502,7 +1502,7 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
 )
 # Runtime-populated OmniDiffusionConfig state (init=False) that is never
 # user-configurable and therefore not part of the projection.
-_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing"})
+_DIFFUSION_INTERNAL_FIELDS = frozenset({"ray_worker_env", "weight_sharing", "_host_memory_budget"})
 
 
 _STAGE_DEPLOY_ENGINE_FIELDS: tuple[str, ...] = tuple(_STAGE_DEPLOY_FIELDS)

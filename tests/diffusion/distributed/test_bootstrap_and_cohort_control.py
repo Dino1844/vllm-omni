@@ -265,7 +265,8 @@ def test_cohort_disabled_keeps_original_dp_layout(parallel, options):
 
 
 @pytest.mark.parametrize("devices", ["0,1,2,3", "0,1"])
-def test_independent_cohorts_use_disjoint_devices_and_group_local_ranks(devices):
+def test_independent_cohorts_use_disjoint_devices_and_group_local_ranks(devices, monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 4)
     parallel: dict[str, int | str] = {"data_parallel_size": 2}
     stage = _legacy_stage(
         {"parallel_config": parallel, "enable_distributed_layerwise_offload": True},
@@ -313,6 +314,7 @@ def test_flat_cross_engine_resolves_all_groups_against_the_captured_mask(devices
         ("0,1,2,3", "2,3"),
         ("0,1,00,2", None),
         ("0,1,2,3", "2,3,02,5"),
+        ("0,1,2,3", "2,3,-1,5"),
         ("0,1,2,4", "5,7,3,1"),
         (None, "5,7,3"),
     ],
@@ -324,6 +326,17 @@ def test_cross_engine_rejects_invalid_stage_placement_before_launch(devices, vis
     runtime = _runtime(stage)
     runtime._init_visible_devices_baseline = visible
     with pytest.raises(ValueError, match="visible|distinct"):
+        runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
+
+
+def test_unmasked_cross_engine_checks_device_count_before_launch(monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "device_type", "cuda")
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 2)
+    stage = _legacy_ep_stage()
+    stage.runtime.devices = "0,99"
+    runtime = _runtime(stage)
+    runtime._init_visible_devices_baseline = None
+    with pytest.raises(ValueError, match="logical device 99"):
         runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
 
 
@@ -355,15 +368,32 @@ def cohort_plans():
     ]
 
 
-@pytest.mark.parametrize("device", ["5", "6,7", "6,6", None])
-def test_cohort_rejects_overlapping_or_multiple_devices_before_rendezvous(cohort_plans, device):
+@pytest.mark.parametrize("device", ["5", "05", " 5 ", "6,7", "6,6", "cpu", "-1", None])
+def test_cohort_rejects_overlapping_or_multiple_devices_before_rendezvous(cohort_plans, device, monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "device_type", "cuda")
     plan = cohort_plans[1]
     cohort_plans[1] = replace(plan, bootstrap_spec=replace(plan.bootstrap_spec, visible_device=device))
     with pytest.raises(ValueError, match="one distinct device"):
         DiffusionCohort(0)._allocate(cohort_plans, time.monotonic() + 5)
 
 
-def test_cohort_allows_cpu_devices_without_physical_gpu_ids(cohort_plans):
+@pytest.mark.parametrize("platform", ["cuda", "cpu"])
+def test_cpu_assignment_requires_cpu_platform(monkeypatch, platform):
+    monkeypatch.setattr(current_omni_platform, "device_type", platform)
+    stage = _legacy_ep_stage()
+    stage.runtime.devices = "cpu"
+    runtime = _runtime(stage)
+    if platform == "cuda":
+        with pytest.raises(ValueError, match="cpu"):
+            runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
+    else:
+        (plan,) = runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
+        assert [p.bootstrap_spec.visible_device for p in plan.replicas] == [None, None]
+
+
+@pytest.mark.parametrize("platform", ["cuda", "cpu"])
+def test_cohort_allows_missing_devices_only_on_cpu(cohort_plans, monkeypatch, platform):
+    monkeypatch.setattr(current_omni_platform, "device_type", platform)
     cpu_plans = [
         replace(
             plan,
@@ -376,6 +406,11 @@ def test_cohort_allows_cpu_devices_without_physical_gpu_ids(cohort_plans):
     ]
     cohort = DiffusionCohort(0)
     try:
+        if platform == "cuda":
+            with pytest.raises(ValueError, match="one distinct device"):
+                cohort._allocate(cpu_plans, time.monotonic() + 5)
+            assert cohort._store is None
+            return
         specs = cohort._allocate(cpu_plans, time.monotonic() + 5)
         assert [spec.visible_device for spec in specs] == [None, None]
         assert specs[0].master_port > 0
@@ -406,6 +441,13 @@ async def test_cancelled_cohort_shutdown_retains_unconfirmed_clients(cancel_befo
     stop.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stop
+    # Cancelling a waiter leaves retirement running. Simulate event-loop
+    # teardown before handing unfinished exits to synchronous cleanup.
+    retirement = controller._stage_records[0][0].task
+    assert retirement is not None and not retirement.done()
+    retirement.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await retirement
     assert pool.clients == [None, None]
     assert controller.cohorts_for_stage(0)[0]._store is not None
     runtime.shutdown()
@@ -429,18 +471,23 @@ def test_external_rendezvous_still_shuts_peers_down_concurrently():
 
 
 @pytest.mark.parametrize("fail_warmup", [False, True])
-def test_runtime_bootstrap_publishes_only_after_every_peer_is_ready(monkeypatch, fail_warmup, cohort_plans):
+def test_runtime_bootstrap_publishes_only_after_every_peer_is_ready(monkeypatch, fail_warmup, cohort_plans, tmp_path):
     from vllm_omni.diffusion import stage_diffusion_client, stage_diffusion_proc
 
     runtime = _runtime()
     events = []
+    clients = [Mock(), Mock()]
+    for plan in cohort_plans:
+        plan.metadata.runtime_cfg = {"env": {"VLLM_RPC_BASE_PATH": str(tmp_path / str(plan.replica_id))}}
 
     class Manager:
-        def __init__(self, *, omni_replica_id, bootstrap_spec, **_):
+        def __init__(self, *, omni_replica_id, bootstrap_spec, addresses: EngineZmqAddresses, **_):
             self.rank = omni_replica_id
             assert bootstrap_spec.master_port == 48888
             assert os.environ[current_omni_platform.device_control_env_var] == str(self.rank + 5)
-            self.addresses = EngineZmqAddresses(inputs=[f"in-{self.rank}"], outputs=[f"out-{self.rank}"])
+            prefix = f"ipc://{tmp_path}/{self.rank}/"
+            assert addresses.inputs[0].startswith(prefix) and addresses.outputs[0].startswith(prefix)
+            self.addresses = addresses
             events.append(("spawn", self.rank))
 
         @staticmethod
@@ -465,7 +512,7 @@ def test_runtime_bootstrap_publishes_only_after_every_peer_is_ready(monkeypatch,
     def attach(metadata, *_, **__):
         events.append(("attach", metadata.replica_id))
         assert ("ready", 0) in events and ("ready", 1) in events
-        return metadata.replica_id
+        return clients[metadata.replica_id]
 
     monkeypatch.setattr(dist, "TCPStore", allocate_store)
     monkeypatch.setattr(current_omni_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES")
@@ -483,9 +530,12 @@ def test_runtime_bootstrap_publishes_only_after_every_peer_is_ready(monkeypatch,
     monkeypatch.setattr(stage_diffusion_client.StageDiffusionClient, "from_addresses", attach)
     stage_plans = [LogicalStageInitPlan(stage_idx=0, stage_id=0, replicas=cohort_plans)]
     if not fail_warmup:
-        assert runtime._initialize_stage_replicas(stage_plans, 5) == {0: [0, 1]}
-        assert events[-2:] == [("attach", 0), ("attach", 1)]
-        assert runtime._diffusion_cohorts[0][0]._store.port == 48888
+        try:
+            assert runtime._initialize_stage_replicas(stage_plans, 5) == {0: clients}
+            assert events[-2:] == [("attach", 0), ("attach", 1)]
+            assert runtime._diffusion_cohorts[0][0]._store.port == 48888
+        finally:
+            runtime._diffusion_cohorts[0][0].shutdown()
     else:
         with pytest.raises(RuntimeError, match="peer failed") as error:
             runtime._initialize_stage_replicas(stage_plans, 5)

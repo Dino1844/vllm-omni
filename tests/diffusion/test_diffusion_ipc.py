@@ -4,10 +4,7 @@
 import contextlib
 import gc
 import multiprocessing as mp
-import queue
-import threading
 import time
-from collections import OrderedDict
 from multiprocessing import shared_memory
 from multiprocessing.connection import Connection
 from types import SimpleNamespace
@@ -18,8 +15,8 @@ import torch
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
 import vllm_omni.diffusion.ipc as diffusion_ipc
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from vllm_omni.diffusion.data import DiffusionOutput
-from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.ipc import (
     _SHM_TENSOR_THRESHOLD,
     DIFFUSION_RPC_RESULT_ENVELOPE,
@@ -135,19 +132,9 @@ def test_per_worker_result_queues_release_nested_numpy_shm_and_processes() -> No
             connection.send("reader-ready")
             shm_names.extend(connection.recv())
 
-        executor = object.__new__(MultiprocDiffusionExecutor)
+        executor = make_mp_executor(num_gpus=len(result_mqs))
         executor._result_mqs = result_mqs
         executor._result_mq = result_mqs[0]
-        executor._pump_stop = threading.Event()
-        executor._sync_result_buffer = queue.Queue()
-        executor._closed = False
-        executor._is_failed = False
-        executor._futures_lock = threading.RLock()
-        executor._rpc_futures = {}
-        executor._output_futures = {}
-        executor._completed_outputs = {}
-        executor._dropped_output_ids = OrderedDict()
-        executor._batch_split_map = {}
         executor._start_result_pump()
 
         deadline = time.monotonic() + 10.0

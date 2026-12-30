@@ -1000,6 +1000,25 @@ def get_stage_devices_per_replica(stage_cfg: Any, engine_args: Any | None = None
     return tp_size * max(1, local_dp_size) * pp_size
 
 
+def diffusion_dp_config(stage_cfg: Any) -> SimpleNamespace:
+    """Project the same offload and parallel settings for validation and admission."""
+    args = getattr(stage_cfg, "engine_args", {})
+    if isinstance(stage_cfg, VllmOmniDiffusionStageConfig):
+        if stage_cfg.stage_pipeline_config.inline_diffusion:
+            raise ValueError("cross_engine requires inline_diffusion=False")
+        options = _project_omni_stage_engine_args(stage_cfg)
+    else:
+        options = normalize_omni_diffusion_kwargs(_to_dict(args), apply_defaults=False)
+        if options.get("inline_diffusion"):
+            raise ValueError("cross_engine requires inline_diffusion=False")
+    parallel = DiffusionParallelConfig.from_stage_overrides(options)
+    if options.get("num_gpus") is not None:
+        parallel = copy.copy(parallel)
+        parallel.resolve_data_parallel_size(options["num_gpus"])
+    options["parallel_config"] = parallel
+    return SimpleNamespace(**options)
+
+
 def independent_diffusion_dp_size(stage_cfg: Any, stage_id: int, num_replicas: int) -> int | None:
     """Return the number of one-worker engines for independent diffusion DP."""
     if num_replicas == 0:
@@ -1014,25 +1033,14 @@ def independent_diffusion_dp_size(stage_cfg: Any, stage_id: int, num_replicas: i
     if mode != "cross_engine":
         raise ValueError(f"Unknown diffusion_dp_mode={mode!r}. Use 'wave' or 'cross_engine'.")
 
-    if isinstance(stage_cfg, VllmOmniDiffusionStageConfig):
-        if stage_cfg.stage_pipeline_config.inline_diffusion:
-            raise ValueError("cross_engine requires inline_diffusion=False")
-        options = _project_omni_stage_engine_args(stage_cfg)
-    else:
-        options = normalize_omni_diffusion_kwargs(_to_dict(args), apply_defaults=False)
-        if options.get("inline_diffusion"):
-            raise ValueError("cross_engine requires inline_diffusion=False")
-    parallel = DiffusionParallelConfig.from_stage_overrides(options)
-    if options.get("num_gpus") is not None:
-        parallel = copy.copy(parallel)
-        parallel.resolve_data_parallel_size(options["num_gpus"])
+    options = diffusion_dp_config(stage_cfg)
+    parallel = options.parallel_config
     dp_size = parallel.data_parallel_size or 1
     if dp_size <= 1:
         raise ValueError("cross_engine requires data_parallel_size > 1")
     if parallel.world_size != dp_size:
         raise ValueError(f"Diffusion stage {stage_id}: independent requests require one device per replica")
-    options["parallel_config"] = parallel
-    validate_independent_requests(SimpleNamespace(**options))
+    validate_independent_requests(options)
     return dp_size
 
 
@@ -1045,6 +1053,8 @@ def split_diffusion_dp_devices(
 ) -> list[str | None]:
     """Validate all logical ranks against the launcher's allocation before any group starts."""
     if devices == "cpu":
+        if current_omni_platform.device_type != "cpu":
+            raise ValueError(f"Diffusion stage {stage_id} requires a CPU platform for devices='cpu'")
         return ["cpu"] * dp_size
     if devices is None:
         devices = ",".join(str(index) for index in range(dp_size))
@@ -1052,12 +1062,19 @@ def split_diffusion_dp_devices(
     pool = (
         [part.strip() for part in visible_baseline.split(",") if part.strip()] if visible_baseline is not None else None
     )
+    device_count = None
+    if pool is not None:
+        if any(part.startswith("-") or part.lower() == "cpu" for part in pool):
+            raise ValueError(f"Diffusion stage {stage_id} has an invalid visible device pool")
+        device_count = len(pool)
+    elif current_omni_platform.device_type != "cpu":
+        device_count = current_omni_platform.get_device_count()
     assigned: set[str] = set()
     for logical in slices:
         if logical is None or not logical.isdecimal():
             raise ValueError(f"Diffusion stage {stage_id} requires non-negative logical device IDs")
         index = int(logical)
-        if pool is not None and index >= len(pool):
+        if device_count is not None and index >= device_count:
             raise ValueError(f"Diffusion stage {stage_id}: logical device {index} is outside the visible device pool")
         physical = pool[index] if pool is not None else logical
         canonical = str(int(physical)) if physical.isdecimal() else physical

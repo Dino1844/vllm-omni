@@ -249,6 +249,13 @@ def test_public_omni_variables_are_in_the_reference_page():
     assert missing == set()
 
 
+def test_documented_diffusion_controls_are_public():
+    guide = (_REPO_ROOT / "docs/user_guide/diffusion/parallelism/overview.md").read_text(encoding="utf-8")
+    controls = {name for name in guide.split("`")[1::2] if name.startswith("VLLM_OMNI_") and name.isidentifier()}
+    assert {"VLLM_OMNI_COHORT_MAX_RESTARTS", "VLLM_OMNI_HOST_MEMORY_GUARD", "VLLM_OMNI_DLO_DP_WAVE_TIMEOUT"} <= controls
+    assert {name for name in controls if not ENVIRONMENT_VARIABLE_INVENTORY[name].is_public_omni} == set()
+
+
 def test_secret_values_are_marked_for_redaction():
     assert {name for name, item in ENVIRONMENT_VARIABLE_INVENTORY.items() if item.redact_value} == {
         "HF_TOKEN",

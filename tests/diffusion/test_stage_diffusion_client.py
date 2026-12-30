@@ -195,7 +195,8 @@ def test_cohort_shutdown_waits_before_signalling_stage(mocker, sent, exits):
     if exits:
         manager.shutdown.assert_not_called()
     else:
-        manager.shutdown.assert_called_once_with(timeout=5.0)
+        # A failed ZMQ send makes SIGTERM the first shutdown notification.
+        manager.shutdown.assert_called_once_with(timeout=5.0 if sent else 30.0)
 
 
 @pytest.mark.parametrize("headless", [False, True])

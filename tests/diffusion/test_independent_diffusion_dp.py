@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 import pytest_asyncio
 
-from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
+from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, make_mp_executor
 from vllm_omni.diffusion.data import (
     DiffusionOutput,
     DiffusionParallelConfig,
@@ -162,13 +162,12 @@ async def test_health_check_during_generation(engine):
 @pytest.mark.parametrize("lock_wait", [0.0, 0.5, 1.0])
 async def test_health_check_deadline_includes_lock_and_probe(started, lock_wait, mocker):
     engine = object.__new__(DiffusionEngine)
-    executor = object.__new__(MultiprocDiffusionExecutor)
+    executor = make_mp_executor(bootstrap_spec=BOOTSTRAP)
     engine.executor = executor
-    engine.bootstrap_spec = executor.bootstrap_spec = BOOTSTRAP
+    engine.bootstrap_spec = BOOTSTRAP
     engine._loop_started = started
-    engine._closed = executor._closed = executor._is_failed = False
+    engine._closed = False
     engine._cv = mocker.MagicMock()
-    executor._broadcast_mq = executor._result_mq = Mock()
     worker = Mock()
     executor._processes = [worker]
 
@@ -206,6 +205,102 @@ def test_unsupported_placement_is_rejected_before_worker_launch():
             _config(parallel_config=DiffusionParallelConfig(data_parallel_size=2)),
             bootstrap_spec=BOOTSTRAP,
         )
+
+
+def _dlo_config(**changes):
+    return _config(
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, diffusion_dp_mode="cross_engine"),
+        enable_distributed_layerwise_offload=True,
+        **changes,
+    )
+
+
+@pytest.fixture
+def executor_boundary(mocker):
+    # Avoid downloading processor assets or starting a worker.
+    mocker.patch.object(DiffusionEngine, "_init_process_hooks")
+    return mocker.patch.object(DiffusionEngine, "_init_executor", side_effect=RuntimeError("reached executor"))
+
+
+@pytest.mark.parametrize(
+    ("stage_role", "model_stage"),
+    [("encode", "dit"), ("decode", None), (None, "text_encode"), (None, "vae_decode")],
+)
+def test_independent_stage_must_load_the_shared_root(stage_role, model_stage):
+    with pytest.raises(ValueError, match="load.*DiT"):
+        validate_independent_requests(_dlo_config(stage_role=stage_role, model_stage=model_stage))
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"model_class_name": "HunyuanImage3ForCausalMM"}, "HunyuanImage3Pipeline.*independent dlo"),
+        ({"model_class_name": "WanPipeline", "cache_backend": "step_cache"}, "step_cache.*Wan22Pipeline"),
+        ({"model_class_name": "QwenImagePipeline", "cache_backend": "step_cache"}, "step_cache.*QwenImagePipeline"),
+    ],
+)
+def test_reject_incompatible_pipeline_before_executor(options, message, executor_boundary):
+    with pytest.raises(ValueError, match=message):
+        DiffusionEngine(_dlo_config(**options), bootstrap_spec=BOOTSTRAP)
+    executor_boundary.assert_not_called()
+
+
+@pytest.mark.parametrize("custom_args", [None, {}, {"components_path": "unused"}])
+def test_diffusers_options_do_not_opt_into_native_dp(custom_args, executor_boundary):
+    config = _dlo_config(
+        model_class_name="WanPipeline", diffusion_load_format="diffusers", custom_pipeline_args=custom_args
+    )
+    with pytest.raises(ValueError, match="DiffusersAdapterPipeline"):
+        DiffusionEngine(config, bootstrap_spec=BOOTSTRAP)
+    executor_boundary.assert_not_called()
+
+
+def test_custom_pipeline_must_opt_in_even_when_native_class_supports_backend(executor_boundary):
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
+
+    class Derived(Wan22Pipeline):
+        pass
+
+    config = _dlo_config(model_class_name="WanPipeline", custom_pipeline_args={"pipeline_class": Derived})
+    with pytest.raises(ValueError, match="Derived.*independent dlo"):
+        DiffusionEngine(config, bootstrap_spec=BOOTSTRAP)
+    executor_boundary.assert_not_called()
+
+
+def test_independent_preflight_uses_the_same_stepcache_registration_as_enable(executor_boundary, monkeypatch):
+    from vllm_omni.diffusion.cache.stepcache import CUSTOM_STEPCACHE_ENABLERS, StepCacheBackend
+
+    class Custom:
+        independent_dp_backends = frozenset({"dlo"})
+
+    config = _dlo_config(custom_pipeline_args={"pipeline_class": Custom}, cache_backend="step_cache")
+    enabler = Mock()
+    monkeypatch.setitem(CUSTOM_STEPCACHE_ENABLERS, Custom.__name__, enabler)
+    with pytest.raises(RuntimeError, match="reached executor"):
+        DiffusionEngine(config, bootstrap_spec=BOOTSTRAP)
+    enabler.assert_not_called()
+    pipe = Custom()
+    StepCacheBackend(config.cache_config).enable(pipe)
+    enabler.assert_called_once_with(pipe, config.cache_config)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"model_class_name": "WanDMDPipeline", "stage_role": "denoise", "model_stage": "text_encode"},
+        {"model_class_name": "UnresolvedAtEngineStartup"},
+        {
+            "model_class_name": "HunyuanImage3ForCausalMM",
+            "diffusion_load_format": "diffusers",
+            "custom_pipeline_args": {
+                "pipeline_class": "vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image.QwenImagePipeline"
+            },
+        },
+    ],
+)
+def test_independent_preflight_respects_class_resolution_and_defers_unknown_classes(options, executor_boundary):
+    with pytest.raises(RuntimeError, match="reached executor"):
+        DiffusionEngine(_dlo_config(**options), bootstrap_spec=BOOTSTRAP)
 
 
 @pytest.mark.parametrize(

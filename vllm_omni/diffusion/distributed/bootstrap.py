@@ -4,12 +4,25 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from threading import Event
+
     from torch.distributed import Store
+
+
+def remaining_startup_time(deadline: float | None, cancelled: Event | None, phase: str) -> float:
+    """Check cancellation and return the time left on a monotonic diffusion startup deadline."""
+    if cancelled is not None and cancelled.is_set():
+        raise RuntimeError(f"Diffusion initialization was cancelled {phase}")
+    remaining = math.inf if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"Diffusion startup deadline expired {phase}")
+    return remaining
 
 
 @dataclass(frozen=True, slots=True)

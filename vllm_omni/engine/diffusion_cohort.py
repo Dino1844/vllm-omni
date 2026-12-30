@@ -6,23 +6,27 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import regex as re
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.distributed.bootstrap import remaining_startup_time
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from threading import Event
 
     from torch.distributed import TCPStore
+    from vllm.v1.engine.utils import EngineZmqAddresses
 
     from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
     from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
@@ -38,6 +42,26 @@ _DEFAULT_COHORT_RECOVERY_BACKOFF_S = 1.0
 _DEFAULT_COHORT_RECOVERY_MAX_BACKOFF_S = 30.0
 _DEFAULT_COHORT_HEALTHY_RESET_S = 600.0
 
+# Recovery threads share the local endpoint namespace. Hold the lock only
+# while claiming or returning names, never during spawn, warmup or bind.
+_ENDPOINT_LOCK = Lock()
+_RESERVED_ENDPOINTS: set[str] = set()
+
+
+def _seconds_from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        pass
+    else:
+        if math.isfinite(value):
+            return max(0.0, value)
+    logger.warning("Ignoring invalid %s=%r", name, raw)
+    return default
+
 
 @dataclass(frozen=True, slots=True)
 class CohortRecoveryPolicy:
@@ -49,14 +73,12 @@ class CohortRecoveryPolicy:
     healthy_reset_s: float = _DEFAULT_COHORT_HEALTHY_RESET_S
 
     def __post_init__(self) -> None:
-        if self.max_restarts < 0:
-            raise ValueError(f"max_restarts must be >= 0, got {self.max_restarts}")
-        if self.backoff_s < 0:
-            raise ValueError(f"backoff_s must be >= 0, got {self.backoff_s}")
-        if self.max_backoff_s < 0:
-            raise ValueError(f"max_backoff_s must be >= 0, got {self.max_backoff_s}")
-        if self.healthy_reset_s < 0:
-            raise ValueError(f"healthy_reset_s must be >= 0, got {self.healthy_reset_s}")
+        if not isinstance(self.max_restarts, int) or self.max_restarts < 0:
+            raise ValueError(f"max_restarts must be a non-negative integer, got {self.max_restarts}")
+        for name in ("backoff_s", "max_backoff_s", "healthy_reset_s"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and >= 0, got {value}")
 
     @classmethod
     def from_env(cls) -> CohortRecoveryPolicy:
@@ -68,41 +90,23 @@ class CohortRecoveryPolicy:
             except ValueError:
                 logger.warning("Ignoring invalid VLLM_OMNI_COHORT_MAX_RESTARTS=%r", raw_max)
 
-        raw_backoff = os.environ.get("VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S")
-        backoff_s = _DEFAULT_COHORT_RECOVERY_BACKOFF_S
-        if raw_backoff is not None:
-            try:
-                backoff_s = max(0.0, float(raw_backoff.strip()))
-            except ValueError:
-                logger.warning("Ignoring invalid VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S=%r", raw_backoff)
-
-        raw_max_backoff = os.environ.get("VLLM_OMNI_COHORT_RECOVERY_MAX_BACKOFF_S")
-        max_backoff_s = _DEFAULT_COHORT_RECOVERY_MAX_BACKOFF_S
-        if raw_max_backoff is not None:
-            try:
-                max_backoff_s = max(0.0, float(raw_max_backoff.strip()))
-            except ValueError:
-                logger.warning("Ignoring invalid VLLM_OMNI_COHORT_RECOVERY_MAX_BACKOFF_S=%r", raw_max_backoff)
-
-        raw_healthy_reset = os.environ.get("VLLM_OMNI_COHORT_HEALTHY_RESET_S")
-        healthy_reset_s = _DEFAULT_COHORT_HEALTHY_RESET_S
-        if raw_healthy_reset is not None:
-            try:
-                healthy_reset_s = max(0.0, float(raw_healthy_reset.strip()))
-            except ValueError:
-                logger.warning("Ignoring invalid VLLM_OMNI_COHORT_HEALTHY_RESET_S=%r", raw_healthy_reset)
-
         return cls(
             max_restarts=max_restarts,
-            backoff_s=backoff_s,
-            max_backoff_s=max_backoff_s,
-            healthy_reset_s=healthy_reset_s,
+            backoff_s=_seconds_from_env("VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S", _DEFAULT_COHORT_RECOVERY_BACKOFF_S),
+            max_backoff_s=_seconds_from_env(
+                "VLLM_OMNI_COHORT_RECOVERY_MAX_BACKOFF_S", _DEFAULT_COHORT_RECOVERY_MAX_BACKOFF_S
+            ),
+            healthy_reset_s=_seconds_from_env("VLLM_OMNI_COHORT_HEALTHY_RESET_S", _DEFAULT_COHORT_HEALTHY_RESET_S),
         )
 
     def delay_for_attempt(self, attempt: int) -> float:
         if attempt <= 0 or self.backoff_s <= 0:
             return 0.0
-        return min(self.max_backoff_s, self.backoff_s * (2 ** (attempt - 1)))
+        try:
+            delay = math.ldexp(self.backoff_s, attempt - 1)
+        except OverflowError:
+            return self.max_backoff_s
+        return min(self.max_backoff_s, delay)
 
 
 def next_generation_plans(plans: Sequence[ReplicaInitPlan], next_generation: int) -> list[ReplicaInitPlan]:
@@ -148,6 +152,7 @@ class DiffusionCohort:
         self._store: TCPStore | None = None
         self._peers: dict[int, StageDiffusionProcManager | StageDiffusionClient] = {}
         self._member_ids: tuple[int, ...] = ()
+        self._endpoints: set[str] = set()
 
     @property
     def replica_ids(self) -> tuple[int, ...]:
@@ -180,17 +185,22 @@ class DiffusionCohort:
                 raise ValueError("Diffusion cohort startup requires one bootstrap assignment per DP rank")
             if replace(spec, dp_rank=0, visible_device=first.visible_device) != first:
                 raise ValueError("Diffusion cohort peers must share one rendezvous and generation")
-            runtime_cfg = plan.metadata.runtime_cfg
-            requested = (
-                runtime_cfg.get("devices") if hasattr(runtime_cfg, "get") else getattr(runtime_cfg, "devices", None)
-            )
             device = spec.visible_device
-            if device is None and (requested == "cpu" or not current_omni_platform.device_control_env_var):
+            if device is None and current_omni_platform.device_type == "cpu":
                 specs.append(spec)
                 continue
-            if not device or "," in device or device in devices:
+            if (
+                not device
+                or device.strip() != device
+                or device.lower() == "cpu"
+                or device.startswith("-")
+                or "," in device
+            ):
                 raise ValueError(f"Diffusion stage {self.stage_id} needs one distinct device per DP rank")
-            devices.add(device)
+            canonical = str(int(device)) if device.isdecimal() else device
+            if canonical in devices:
+                raise ValueError(f"Diffusion stage {self.stage_id} needs one distinct device per DP rank")
+            devices.add(canonical)
             specs.append(spec)
 
         if first.master_port == 0:
@@ -208,51 +218,77 @@ class DiffusionCohort:
     def start(
         self,
         plans: Sequence[ReplicaInitPlan],
-        spawn: Callable[[ReplicaInitPlan, BootstrapSpec], StageDiffusionProcManager],
+        spawn: Callable[[ReplicaInitPlan, BootstrapSpec, EngineZmqAddresses], StageDiffusionProcManager],
+        addresses: Sequence[EngineZmqAddresses],
         cancelled: Event,
         stage_init_timeout: float,
     ) -> list[StagePoolClient | None]:
+        started_at = time.monotonic()
         from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
-        from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProcManager
+        from vllm_omni.diffusion.stage_diffusion_proc import (
+            StageDiffusionProcManager,
+            validate_cohort_addresses,
+        )
 
+        if self._endpoints or self._peers:
+            raise RuntimeError("Cannot restart a cohort before all previous peers have exited")
+        if len(addresses) != len(plans):
+            raise ValueError("Diffusion cohort startup requires one address pair per rank")
         timeouts = [plan.bootstrap_spec.startup_timeout_s for plan in plans if plan.bootstrap_spec is not None]
         if stage_init_timeout > 0:
             timeouts.append(stage_init_timeout)
-        deadline = time.monotonic() + min(timeouts)
+        deadline = started_at + min(timeouts)
+        remaining_startup_time(deadline, cancelled, "before rendezvous")
         specs = self._allocate(plans, deadline)
         started: list[StageDiffusionProcManager] = []
         clients: list[StagePoolClient | None] = []
         try:
-            for plan, spec in zip(plans, specs, strict=True):
-                if cancelled.is_set():
-                    raise RuntimeError("Diffusion cohort initialization was cancelled")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Diffusion cohort startup deadline expired before spawn")
-                manager = spawn(plan, replace(spec, startup_timeout_s=remaining))
+            # Peers can connect as soon as they finish warmup. Claim both
+            # directions for every rank before the first process can start.
+            endpoints = validate_cohort_addresses(addresses)
+            with _ENDPOINT_LOCK:
+                conflicts = endpoints & _RESERVED_ENDPOINTS
+                if conflicts:
+                    raise ValueError(f"Diffusion address {min(conflicts)!r} is already reserved")
+                _RESERVED_ENDPOINTS.update(endpoints)
+                self._endpoints = endpoints
+
+            for plan, spec, pair in zip(plans, specs, addresses, strict=True):
+                remaining = remaining_startup_time(deadline, cancelled, "before spawn")
+                manager = spawn(plan, replace(spec, startup_timeout_s=remaining), pair)
                 self._peers[plan.replica_id] = manager
+                if manager.addresses != pair:
+                    raise ValueError("Diffusion backend did not use its reserved addresses")
                 started.append(manager)
 
             StageDiffusionProcManager.wait_for_cohort_startup(started, deadline, cancelled)
+            # A second bind can silently unlink an IPC socket created by
+            # another process while these workers were loading.
+            if validate_cohort_addresses(addresses) != self._endpoints:
+                raise ValueError("Diffusion endpoints changed during startup")
             for plan, manager in zip(plans, started, strict=True):
+                remaining_startup_time(deadline, cancelled, "while binding diffusion clients")
                 client = StageDiffusionClient.from_addresses(
                     plan.metadata, manager.addresses.inputs[0], manager.addresses.outputs[0], proc_manager=manager
                 )
                 self._peers[plan.replica_id] = client
                 clients.append(cast("StagePoolClient", client))
-            if cancelled.is_set():
-                raise RuntimeError("Diffusion cohort initialization was cancelled")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Diffusion cohort startup deadline expired before publication")
+            remaining_startup_time(deadline, cancelled, "before publication")
         except BaseException:
             self.shutdown()
             raise
         return clients
 
+    def _release_resources(self) -> None:
+        self._store = None
+        with _ENDPOINT_LOCK:
+            _RESERVED_ENDPOINTS.difference_update(self._endpoints)
+            self._endpoints.clear()
+
     def _confirm_exit(self, rank: int) -> None:
         self._peers.pop(rank, None)
         if not self._peers:
-            self._store = None
+            self._release_resources()
 
     async def shutdown_async(self) -> None:
         """Run ZMQ cleanup on its owning loop. A cancelled task leaves its peer registered."""
@@ -272,7 +308,7 @@ class DiffusionCohort:
     def shutdown(self) -> None:
         """Roll back startup or retry unconfirmed exits after the loop stops."""
         if not self._peers:
-            self._store = None
+            self._release_resources()
             return
         peers = list(self._peers.items())
         with ThreadPoolExecutor(max_workers=len(peers)) as reaper:

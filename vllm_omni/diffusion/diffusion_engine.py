@@ -54,7 +54,11 @@ from vllm_omni.diffusion.io_support import (
     supports_multimodal_input,
 )
 from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
-from vllm_omni.diffusion.models.interface import supports_step_execution
+from vllm_omni.diffusion.models.interface import (
+    IndependentDPWarmup,
+    supports_step_execution,
+    validate_independent_dp_backend,
+)
 from vllm_omni.diffusion.output_formatter import (
     format_diffusion_outputs,
     format_empty_diffusion_outputs,
@@ -316,7 +320,16 @@ class DiffusionEngine:
         self.od_config = od_config
         self.bootstrap_spec = bootstrap_spec
         if bootstrap_spec is not None or uses_independent_dp(od_config):
-            validate_cohort_capabilities(od_config, bootstrap_spec)
+            backend = validate_cohort_capabilities(od_config, bootstrap_spec)
+            # Dynamic pipelines can resolve only in the worker. Binding always
+            # rechecks the loaded class and the actual collective layout.
+            pipeline_cls = resolve_pipeline_cls(od_config)
+            if pipeline_cls is not None:
+                validate_independent_dp_backend(pipeline_cls, backend)
+                if od_config.cache_backend == "step_cache":
+                    from vllm_omni.diffusion.cache.stepcache import StepCacheBackend
+
+                    StepCacheBackend.validate_pipeline(pipeline_cls)
         graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
         if graph_profiles is not None:
             # Reject an unusable profile before the workers load weights.
@@ -2011,14 +2024,22 @@ class DiffusionEngine:
     def run_startup_warmup(self) -> None:
         if self.bootstrap_spec is not None:
             try:
+                pipeline_cls = resolve_pipeline_cls(self.od_config)
+                warmup = getattr(pipeline_cls, "independent_dp_warmup", IndependentDPWarmup())
                 dummy_req = self._make_dummy_request(
                     height=512,
                     width=512,
                     guidance_scale=1.0,
-                    num_inference_steps=2,
+                    pipeline_cls=pipeline_cls,
+                    num_frames=warmup.num_frames,
+                    num_image_inputs=warmup.num_image_inputs,
+                    num_inference_steps=warmup.num_inference_steps,
                 )
                 if dummy_req is None:
-                    raise RuntimeError("Cross-engine warmup requires a real forward on each replica")
+                    raise RuntimeError(
+                        "Cross-engine warmup requires a real forward on each replica. "
+                        "Pipelines that skip the generic dummy run must declare independent_dp_warmup inputs."
+                    )
                 dummy_req = self._prepare_request_for_admission(dummy_req)
                 warmup_timeout = float(self.bootstrap_spec.startup_timeout_s)
                 self.executor.collective_rpc(
@@ -2120,21 +2141,22 @@ class DiffusionEngine:
         num_image_inputs: int = 1,
         num_inference_steps: int = 1,
         num_frames: int | None = None,
+        pipeline_cls: type | None = None,
     ) -> OmniDiffusionRequest | None:
         """Build a startup request; explicit frame counts bypass the warmup policy."""
         prompt = OmniTextPrompt(prompt="dummy run")
-        model_class_name = self.od_config.model_class_name
+        model_class_name = pipeline_cls.__name__ if pipeline_cls is not None else self.od_config.model_class_name
         if model_class_name is None:
             raise RuntimeError("Dummy request requires a resolved model_class_name")
-        supports_image_input, supports_audio_input = supports_multimodal_input(self.od_config)
+        supports_image_input, supports_audio_input = supports_multimodal_input(
+            self.od_config, pipeline_cls=pipeline_cls
+        )
         if num_frames is None:
-            num_frames = get_dummy_run_num_frames(model_class_name, supports_audio_input)
-            if num_frames <= 0 and self.bootstrap_spec is not None:
-                num_frames, num_image_inputs = 1, 0
+            num_frames = get_dummy_run_num_frames(model_class_name, supports_audio_input, pipeline_cls=pipeline_cls)
         if num_frames <= 0:
             return None
         if supports_image_input and num_image_inputs > 0:
-            color_format = image_color_format(model_class_name)
+            color_format = image_color_format(model_class_name, pipeline_cls=pipeline_cls)
             images = [PIL.Image.new(color_format, (width, height)) for _ in range(num_image_inputs)]
             prompt.setdefault("multi_modal_data", {})["image"] = images[0] if len(images) == 1 else images
 

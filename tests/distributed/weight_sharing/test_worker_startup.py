@@ -25,11 +25,22 @@ class _StartupConfig:
 
 
 def _startup_worker(
-    rank, config, writer, broadcast, wake, extension, pipeline_args, *, sharing_registry=None, parent_pid=None
+    rank,
+    config,
+    writer,
+    broadcast,
+    wake,
+    extension,
+    pipeline_args,
+    *,
+    result_buffer,
+    sharing_registry=None,
+    parent_pid=None,
 ):
     # Exercise real spawn transport and shared registration without initializing CUDA.
     assert parent_pid == os.getppid()
     assert not hasattr(config, "_sharing_worker_registry")
+    assert result_buffer == (1, 4096, 2, f"result-{rank}")
     if sharing_registry is not None:
         assert sharing_registry.register(rank)
     writer.send({"status": "ready", "result_handle": sharing_registry is not None})
@@ -63,6 +74,9 @@ def test_startup_registry_stays_out_of_request_rpc(mocker, sharing):
     executor = executor_cls()
     executor.od_config = config
     executor.bootstrap_spec = None
+    executor._processes = []
+    executor._shutdown_cleaner = mocker.Mock()
+    executor._shutdown_cleaner.create_reply_buffer.side_effect = [(1, 4096, 2, f"result-{rank}") for rank in range(2)]
     wake_events = [ctx.Event(), ctx.Event()]
     processes, handles, control_handle = executor._launch_workers(None, wake_events)
     rpc_reader, rpc_writer = ctx.Pipe(duplex=False)
@@ -98,5 +112,5 @@ def test_worker_checks_startup_admission_before_loading_plugins(mocker):
     worker_cls = load_class_methods("vllm_omni/diffusion/worker/diffusion_worker.py", "WorkerProc", ["worker_main"], {})
     registry = mocker.Mock()
     registry.register.return_value = False
-    worker_cls.worker_main(1, _StartupConfig(), None, None, None, sharing_registry=registry)
+    worker_cls.worker_main(1, _StartupConfig(), None, None, None, result_buffer=None, sharing_registry=registry)
     registry.register.assert_called_once_with(1)

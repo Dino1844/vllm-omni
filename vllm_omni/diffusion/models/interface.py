@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     import torch
 
     from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend
-    from vllm_omni.diffusion.data import DiffusionOutput
+    from vllm_omni.diffusion.data import DiffusionOutput, IndependentDPBackend
     from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -36,6 +36,15 @@ class SupportImageInput(Protocol):
 class ReferenceVideoDecodeSpec:
     max_frames: int | None = None
     keep: Literal["first", "last"] = "first"
+
+
+@dataclass(frozen=True)
+class IndependentDPWarmup:
+    """Inputs for the real startup request. Unset frames follow the generic dummy-run policy."""
+
+    num_frames: int | None = None
+    num_image_inputs: int = 1
+    num_inference_steps: int = 2
 
 
 @runtime_checkable
@@ -196,6 +205,12 @@ class SupportsSamplingStep(Protocol):
     ) -> dict[str, Exception | None]: ...
 
     def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput: ...
+
+
+def validate_independent_dp_backend(pipeline_cls: type, backend: IndependentDPBackend | None) -> None:
+    """Require a direct opt-in because subclasses can change collective order."""
+    if backend not in vars(pipeline_cls).get("independent_dp_backends", ()):
+        raise ValueError(f"{pipeline_cls.__name__} does not declare support for independent {backend} forwards")
 
 
 def supports_step_execution(pipeline: object) -> bool:

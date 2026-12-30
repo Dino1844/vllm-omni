@@ -35,6 +35,36 @@ BASE_INFER_STEPS = 10
 DELAY_BASE = 0.01
 
 
+@pytest.mark.parametrize(
+    ("bootstrap", "explicit_timeout", "expected_timeout"),
+    [(None, None, None), (BOOTSTRAP, 5.0, 5.0), (BOOTSTRAP, None, 30.0)],
+)
+def test_startup_rollback_allows_worker_cleanup(mocker, bootstrap, explicit_timeout, expected_timeout):
+    from vllm_omni.diffusion.executor import multiproc_executor as executor
+    from vllm_omni.engine.diffusion_cohort import DiffusionCohort
+
+    manager = object.__new__(stage_diffusion_proc.StageDiffusionProcManager)
+    manager.bootstrap_spec = bootstrap
+    manager.proc = mocker.Mock()
+    manager.proc.is_alive.return_value = False
+    stop = mocker.patch.object(stage_diffusion_proc, "shutdown")
+    if bootstrap is not None and explicit_timeout is None:
+        # Before READY the cohort owns the process manager, without a
+        # client that could send a graceful shutdown message first.
+        cohort = DiffusionCohort(0)
+        cohort._peers[0] = manager
+        cohort.shutdown()
+        assert not cohort.has_pending_exits
+        worker_budget = (
+            executor._WORKER_SHUTDOWN_GRACE_S + executor._WORKER_TERMINATE_GRACE_S + executor._WORKER_KILL_GRACE_S
+        )
+        assert stop.call_args.kwargs["timeout"] > worker_budget
+    else:
+        manager.shutdown(timeout=explicit_timeout)
+    stop.assert_called_once_with([manager.proc], timeout=expected_timeout)
+    manager.proc.join.assert_called_once_with(timeout=2.0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("codec", ["OmniMsgpackEncoder", "OmniMsgpackDecoder"])
 async def test_run_loop_cleans_up_when_initialization_fails(mocker, codec):

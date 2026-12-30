@@ -6,17 +6,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
+from threading import get_ident
 from typing import TYPE_CHECKING, Any
 
 from vllm_omni.diffusion.data import shared_dp_backend
 from vllm_omni.diffusion.distributed.cohort_control import validate_cohort_layout
 from vllm_omni.diffusion.hooks.component import ForwardOrder, install_dp_forward_hooks
+from vllm_omni.diffusion.models.interface import validate_independent_dp_backend
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 
 if TYPE_CHECKING:
+    from torch import nn
+
     from vllm_omni.diffusion.distributed.group_coordinator import DataParallelGroupCoordinator
     from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
@@ -24,8 +28,33 @@ Claim = Callable[[], AbstractContextManager[None]]
 Scope = Callable[[Claim], AbstractContextManager[None]]
 
 
+@contextmanager
+def _ep_request(pipeline: nn.Module, decoder_request: Scope, traverse: Claim, claim: Claim) -> Iterator[None]:
+    """Claim the call before the pipeline installs vLLM's process-wide context."""
+    forward_call = pipeline.forward_call
+    owner = get_ident()
+
+    @wraps(forward_call)
+    def shared_call(*args: Any, **kwargs: Any) -> Any:
+        if get_ident() != owner:
+            raise RuntimeError("Unregistered entry to shared EP forward")
+        # Require exactly one expert traversal per grant, including when the
+        # pipeline skips the decoder or tries to call it twice.
+        with claim(), traverse():
+            return forward_call(*args, **kwargs)
+
+    # Keep the decoder's ownership and stream hooks without a second vote.
+    with decoder_request(nullcontext), ExitStack() as guards:
+        if "forward_call" in vars(pipeline):
+            guards.callback(setattr, pipeline, "forward_call", forward_call)
+        else:
+            guards.callback(delattr, pipeline, "forward_call")
+        pipeline.forward_call = shared_call
+        yield
+
+
 @dataclass(frozen=True)
-class BoundDPForward:
+class DPForwardBinding:
     roots: tuple[tuple[Scope, Callable[[], None]], ...]
     _guards: ExitStack
 
@@ -45,7 +74,7 @@ class BoundDPForward:
 
 def bind_dp_forward(
     runner: DiffusionModelRunner, group: DataParallelGroupCoordinator, generation: int, stream: Any | None
-) -> BoundDPForward:
+) -> DPForwardBinding:
     pipeline = runner.pipeline
     if pipeline is None:
         raise RuntimeError("Cannot bind DP forward before loading the pipeline")
@@ -53,8 +82,7 @@ def bind_dp_forward(
     kind = shared_dp_backend(runner.od_config)
     if not modules.dits or (kind != "dlo" and len(modules.dits) != 1):
         raise ValueError(f"cross_engine requires exactly one DiT or decoder for {kind}, found {modules.dit_names}")
-    if kind not in vars(type(pipeline)).get("independent_dp_backends", ()):
-        raise ValueError(f"{type(pipeline).__name__} does not declare support for independent {kind} forwards")
+    validate_independent_dp_backend(type(pipeline), kind)
     roots: list[tuple[Scope, Callable[[], None]]] = []
     layouts = []
     with ExitStack() as guards:
@@ -91,7 +119,12 @@ def bind_dp_forward(
                 assist = partial(run_empty_experts, order, inputs, runner.vllm_config)
             else:
                 raise RuntimeError("No shared backend for this replica")
-            roots.append((install_dp_forward_hooks(root, guards, stream, check_forward), assist))
+            if kind == "ep" and callable(getattr(pipeline, "forward_call", None)):
+                decoder_request = install_dp_forward_hooks(root, guards, stream, nullcontext)
+                request: Scope = partial(_ep_request, pipeline, decoder_request, check_forward)
+            else:
+                request = install_dp_forward_hooks(root, guards, stream, check_forward)
+            roots.append((request, assist))
             layouts.append((modules.dit_names[i], layout))
         validate_cohort_layout(group.cpu_group, generation, (kind, layouts))
-        return BoundDPForward(tuple(roots), guards.pop_all())
+        return DPForwardBinding(tuple(roots), guards.pop_all())

@@ -810,6 +810,25 @@ class WanTransformerBlock(nn.Module):
         return hidden_states
 
 
+_WAN_STACKED_PARAMS = [
+    (".attn1.to_qkv", ".attn1.to_q", "q"),
+    (".attn1.to_qkv", ".attn1.to_k", "k"),
+    (".attn1.to_qkv", ".attn1.to_v", "v"),
+]
+
+
+def _map_wan_weight_name(name: str) -> tuple[str, str | None]:
+    """Map one Diffusers key for both ordinary loading and checkpoint planning."""
+    if name == "scale_shift_table":
+        return "output_scale_shift_prepare.scale_shift_table", None
+    # Only self-attention is packed. A pre-fused to_qkv key stays intact.
+    for packed, source, shard in _WAN_STACKED_PARAMS:
+        if f"{source}." in name:
+            return name.replace(f"{source}.", f"{packed}.", 1), shard
+    name = name.replace(".ffn.net.0.", ".ffn.net_0.").replace(".ffn.net.2.", ".ffn.net_2.")
+    return name.replace(".to_out.0.", ".to_out."), None
+
+
 class WanTransformer3DModel(nn.Module):
     """
     Optimized Wan Transformer model for video generation using vLLM layers.
@@ -846,6 +865,8 @@ class WanTransformer3DModel(nn.Module):
     """
 
     _repeated_blocks = ["WanTransformerBlock"]
+    stacked_params_mapping = _WAN_STACKED_PARAMS
+    map_checkpoint_weight_name = staticmethod(_map_wan_weight_name)
     _layerwise_offload_blocks_attrs = ["blocks"]
     packed_modules_mapping = {
         "to_qkv": ["to_q", "to_k", "to_v"],
@@ -1268,22 +1289,7 @@ class WanTransformer3DModel(nn.Module):
         """
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
-        # Stacked params mapping for self-attention QKV fusion.
-        # Format: (param_name, shard_name, shard_id)
-        # Note: Only fuse attn1 (self-attention), NOT attn2 (cross-attention)
-        stacked_params_mapping = [
-            # self-attention QKV fusion
-            (".attn1.to_qkv", ".attn1.to_q", "q"),
-            (".attn1.to_qkv", ".attn1.to_k", "k"),
-            (".attn1.to_qkv", ".attn1.to_v", "v"),
-        ]
-        # Expose packed shard mappings for LoRA handling of fused projections.
-        self.stacked_params_mapping = stacked_params_mapping
-
-        # Remap scale_shift_table to new module location
-        weight_name_remapping = {
-            "scale_shift_table": "output_scale_shift_prepare.scale_shift_table",
-        }
+        self.stacked_params_mapping = list(_WAN_STACKED_PARAMS)
 
         params_dict = dict(self.named_parameters())
         single_scale_prefixes = {
@@ -1304,21 +1310,13 @@ class WanTransformer3DModel(nn.Module):
         qkv_smooth_scales: dict[str, torch.Tensor] = {}
 
         for name, loaded_weight in weights:
-            name = weight_name_remapping.get(name, name)
-            original_name = name
-            lookup_name = name
-
-            # Handle QKV fusion for weight tensors (separate to_q/k/v → fused to_qkv).
-            # Pre-fused to_qkv tensors (from offline MXFP8 merged checkpoint) fall
-            # through to the else branch and are loaded directly.
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if f"{weight_name}." not in original_name:
-                    continue
-                lookup_name = original_name.replace(f"{weight_name}.", f"{param_name}.", 1)
+            lookup_name, shard_id = _map_wan_weight_name(name)
+            original_name = lookup_name if name == "scale_shift_table" else name
+            if shard_id is not None:
                 reject_dualscale_tensor(lookup_name)
                 # Skip weights that belong to PP stages other than this one
                 if is_pp_missing_parameter(lookup_name, self) or lookup_name not in params_dict:
-                    break
+                    continue
                 param = params_dict[lookup_name]
                 if lookup_name.endswith(".mul_scale"):
                     previous_scale = qkv_smooth_scales.get(lookup_name)
@@ -1338,17 +1336,7 @@ class WanTransformer3DModel(nn.Module):
                     shards.add(shard_id)
                     if shards == {"q", "k", "v"}:
                         loaded_params.add(lookup_name)
-                break
             else:
-                # diffusers: ffn.net.0.proj.weight -> our: ffn.net_0.proj.weight
-                if ".ffn.net.0." in lookup_name:
-                    lookup_name = lookup_name.replace(".ffn.net.0.", ".ffn.net_0.")
-                elif ".ffn.net.2." in lookup_name:
-                    lookup_name = lookup_name.replace(".ffn.net.2.", ".ffn.net_2.")
-
-                if ".to_out.0." in lookup_name:
-                    lookup_name = lookup_name.replace(".to_out.0.", ".to_out.")
-
                 # Compatibility: some Wan conversion pipelines still keep
                 # block modulation keys as `blocks.N.modulation` instead of
                 # `blocks.N.scale_shift_table`.

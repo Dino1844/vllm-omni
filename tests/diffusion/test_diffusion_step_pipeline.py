@@ -16,6 +16,7 @@ import torch
 from pytest_mock import MockerFixture
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -1365,9 +1366,12 @@ class TestRunner:
         waits: list[object] = []
         state = object()
         runner.state_cache = {"req-1": state}
-        runner.pipeline = SimpleNamespace(
-            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
-        )
+
+        def step_wait(request_state):
+            waits.append(request_state)
+            return StepWait()
+
+        runner.pipeline = SimpleNamespace(ar_diffusion_step_wait=step_wait)
         scheduled = _make_cached_scheduler_output(step_id=1)
 
         def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:
@@ -1884,9 +1888,7 @@ class TestExecutor:
     """MultiprocDiffusionExecutor.execute_step"""
 
     def test_execute_step_passes_through_runner_output(self, mocker: MockerFixture):
-        executor = object.__new__(MultiprocDiffusionExecutor)
-        executor.od_config = SimpleNamespace(streaming_output=False)
-        executor._ensure_open = lambda: None
+        executor = make_mp_executor(step_execution=True)
         expected = RunnerOutput(request_id="req-step", step_index=1, finished=False, result=None)
         executor.collective_rpc = mocker.Mock(return_value=expected)
 

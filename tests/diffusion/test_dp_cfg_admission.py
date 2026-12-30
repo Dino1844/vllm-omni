@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
@@ -60,6 +61,10 @@ def _make_wave(*requests):
 
 @pytest.fixture(params=[MultiprocDiffusionExecutor, RayDiffusionExecutor], ids=["multiproc", "ray"])
 def executor(request):
+    if request.param is MultiprocDiffusionExecutor:
+        executor = make_mp_executor()
+        executor.collective_rpc = Mock()
+        return executor
     executor = object.__new__(request.param)
     executor._closed = False
     executor._is_failed = False

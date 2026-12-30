@@ -91,6 +91,13 @@ _stage_in_queue_family = Histogram(
     labelnames=list(defs.DIFFUSION_LABELS),
     buckets=defs.SECONDS_FAST_BUCKETS,
 )
+_dp_counters = (
+    Counter(defs.DP_REAL_STEPS, "Local DP forward grants.", defs.DIFFUSION_DP_LABELS),
+    Counter(defs.DP_ASSIST_STEPS, "DP rounds committed to assisting a peer.", defs.DIFFUSION_DP_LABELS),
+    Counter(defs.DP_COLLECTIVE_ROUNDS, "Shared DP forward rounds on this rank.", defs.DIFFUSION_DP_LABELS),
+    Counter(defs.DP_VOTE_WAIT, "Host time in votes selecting a DP root, in seconds.", defs.DIFFUSION_DP_LABELS),
+    Counter(defs.DP_ASSIST_TIME, "Host time submitting DP assistance, in seconds.", defs.DIFFUSION_DP_LABELS),
+)
 
 _requests_failed_family = Counter(
     defs.REQUESTS_FAILED,
@@ -146,6 +153,30 @@ def _duplex_metric_families() -> tuple[Gauge, Counter]:
             )
             _duplex_families = reserved, rejected
         return _duplex_families
+
+
+class DiffusionDPMetrics:
+    """Per-worker, per-root totals. Publish deltas off the forward path."""
+
+    def __init__(self, model: str, stage: int, backend: str, rank: int, root: int) -> None:
+        self.backend = backend
+        self.root = root
+        self._labels = (model, str(stage), backend, str(rank), str(root))
+        self.real_steps = 0
+        self.assist_steps = 0
+        self.vote_wait_s = 0.0
+        self.assist_s = 0.0
+        self._published = (0, 0, 0, 0.0, 0.0)
+
+    def publish(self) -> bool:
+        real, assist = self.real_steps, self.assist_steps
+        totals = (real, assist, real + assist, self.vote_wait_s, self.assist_s)
+        if totals == self._published:
+            return False
+        for counter, total, previous in zip(_dp_counters, totals, self._published):
+            counter.labels(*self._labels).inc(total - previous)
+        self._published = totals
+        return True
 
 
 class OmniPrometheusMetrics:
