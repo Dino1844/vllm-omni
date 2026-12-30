@@ -9,6 +9,8 @@
 import pickle
 from collections import namedtuple
 from collections.abc import Callable
+from datetime import timedelta
+from enum import IntEnum
 from typing import Any, Protocol, TypeVar, cast
 
 import torch
@@ -666,6 +668,104 @@ class GroupCoordinator:
         if self.cpu_group is not None:
             torch.distributed.destroy_process_group(self.cpu_group)
             self.cpu_group = None
+
+
+class DPPhase(IntEnum):
+    ABORT = -1
+    IDLE = 0
+    LEADER_WARM = 1
+    PEERS_WARM = 2
+    SHUTDOWN = 3
+
+
+class DataParallelGroupCoordinator(GroupCoordinator):
+    """Synchronize participation for independently scheduled diffusion replicas.
+
+    The progress thread alone uses the Omni DP CPU group after startup. vLLM
+    exchanges MoE token counts on its own group inside the model forward.
+    """
+
+    def init_request_sync(self, generation: int, roots: int = 1) -> None:
+        store = self.cpu_group.get_group_store().clone()
+        self._writer = torch.distributed.PrefixStore(f"diffusion-dp/{generation}", store)
+        self._reader = self._writer.clone()
+        self._reader.set_timeout(timedelta(hours=1))
+        if roots < 1:
+            raise ValueError("DP progress requires at least one shared root")
+        self._state = torch.empty(roots + 2, dtype=torch.int32, device="cpu")
+        self._next_root = 0
+        self._idle_epoch = 0
+        self._wake_key: str | None = None
+
+    def sync_dp_state(self, pending: int, phase: int) -> tuple[int, bool] | None:
+        """Return (chosen 1-based root or zero, lifecycle barrier complete).
+
+        A rank that has reached warmup or shutdown must still help its peers.
+        Reduce both extrema in the same CPU collective. None terminates all
+        progress loops together if a peer had to abandon the rendezvous.
+        """
+        state = self._state
+        if state.numel() == 3:
+            state[0], state[1], state[2] = int(pending), phase, -phase
+        else:
+            state.zero_()
+            if pending:
+                state[pending - 1] = 1
+            state[-2], state[-1] = phase, -phase
+        torch.distributed.all_reduce(state, op=torch.distributed.ReduceOp.MAX, group=self.cpu_group)
+        if self._wake_key is not None:
+            if self.rank_in_group == 0:
+                self._writer.delete_key(self._wake_key)
+            self._wake_key = None
+        wants = state.tolist()
+        neg_minimum, maximum = wants.pop(), wants.pop()
+        if -neg_minimum == DPPhase.ABORT:
+            return None
+        if len(wants) == 1:
+            if wants[0]:
+                return 1, False
+        else:
+            for offset in range(len(wants)):
+                index = (self._next_root + offset) % len(wants)
+                if wants[index]:
+                    self._next_root = (index + 1) % len(wants)
+                    return index + 1, False
+        if neg_minimum:
+            if maximum != -neg_minimum:
+                if maximum == DPPhase.SHUTDOWN:
+                    return None
+                raise RuntimeError(f"DP lifecycle disagreement: phases {-neg_minimum} and {maximum}")
+            return False, True
+        self._idle_epoch += 1
+        self._wake_key = f"wake/{self._idle_epoch}"
+        return False, False
+
+    def prepare_wake(self, *, abort: bool = False) -> Callable[[], None]:
+        """Pin this epoch before dropping the worker lock or invoking an external callback."""
+        writer, key = self._writer, self._wake_key
+        assert key is not None
+
+        def signal() -> None:
+            writer.compare_set(key, b"", b"abort" if abort else b"wake")
+
+        return signal
+
+    def wake_up(self, *, abort: bool = False) -> None:
+        self.prepare_wake(abort=abort)()
+
+    def wait_for_work(self) -> bool:
+        assert self._wake_key is not None
+        while True:
+            try:
+                return self._reader.get(self._wake_key) == b"wake"
+            except (torch.distributed.DistStoreError, torch.distributed.DistNetworkError) as exc:
+                reason = str(exc).lower()
+                if "timeout" not in reason and "timed out" not in reason:
+                    raise
+
+    def destroy(self) -> None:
+        self._reader = self._writer = None
+        super().destroy()
 
 
 class PipelineGroupCoordinator(GroupCoordinator):
