@@ -14,7 +14,8 @@ import pytest
 
 import vllm_omni.diffusion.stage_diffusion_proc as stage_diffusion_proc
 import vllm_omni.plugins as omni_plugins
-from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
+from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED, OmniDiffusionConfig
 from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProc
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -334,10 +335,8 @@ async def test_run_loop_exits_when_executor_fails_between_requests(failed_before
     request_port = request_socket.bind_to_random_port("tcp://127.0.0.1")
     response_port = response_socket.bind_to_random_port("tcp://127.0.0.1")
     executor = _FailingExecutor(is_dead=failed_before_loop)
-    stage_proc = StageDiffusionProc.__new__(StageDiffusionProc)
+    stage_proc = StageDiffusionProc("test-model", None)
     stage_proc._engine = type("_Engine", (), {"executor": executor})()
-    stage_proc._active_tasks = None
-    stage_proc._fatal_event = None
     try:
         loop_task = asyncio.create_task(
             stage_proc.run_loop(f"tcp://127.0.0.1:{request_port}", f"tcp://127.0.0.1:{response_port}")
@@ -398,6 +397,47 @@ def proc_control_loop(monkeypatch: pytest.MonkeyPatch):
 
     yield proc, submit, outgoing, request_socket, response_socket, context
     proc._executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_cohort_slg_errors_are_request_scoped(proc_control_loop):
+    from vllm_omni.diffusion.data import DiffusionOutput
+    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+
+    async def output(_request_id):
+        yield DiffusionOutput()
+
+    proc, submit, outgoing, *_ = proc_control_loop
+    proc._od_config = OmniDiffusionConfig(streaming_output=False)
+    engine = proc._engine = object.__new__(DiffusionEngine)
+    engine.bootstrap_spec = BOOTSTRAP
+    engine.od_config = proc._od_config
+    engine._check_and_start_background_loop = AsyncMock()
+    engine._add_prepared_request = MagicMock(return_value="image")
+    engine.get_output_stream = output
+    engine.postprocess_output = MagicMock(
+        return_value=[OmniRequestOutput.from_diffusion(request_id="image", images=[])]
+    )
+    task = asyncio.create_task(proc.run_loop("request", "response"))
+    try:
+        for extra in ({"slg_layers": [0], "slg_scale": 1}, {"slg_layers": [-1]}, {}):
+            submit(
+                {
+                    "type": "add_request",
+                    "request_id": "image",
+                    "prompt": {"prompt": "hi"},
+                    "sampling_params": {"extra_args": extra},
+                }
+            )
+            reply = await asyncio.wait_for(outgoing.get(), 2)
+            if extra:
+                assert (reply["type"], reply["status_code"], reply["error_type"]) == ("error", 400, "BadRequestError")
+            else:
+                assert reply["type"] == "result"
+        engine._add_prepared_request.assert_called_once()
+    finally:
+        submit({"type": "shutdown"})
+        await asyncio.wait_for(task, 2)
 
 
 @pytest.mark.asyncio
@@ -484,6 +524,7 @@ async def test_real_executor_rpc_finishes_before_cancellation() -> None:
         assert release.wait(timeout=5)
 
     proc = object.__new__(StageDiffusionProc)
+    proc._od_config = OmniDiffusionConfig()
     proc._engine = SimpleNamespace(profile=blocking_profile)
     proc._executor = ThreadPoolExecutor(max_workers=1)
     task = asyncio.create_task(proc._handle_collective_rpc("profile", None, (True, None), {}))
@@ -502,8 +543,30 @@ async def test_real_executor_rpc_finishes_before_cancellation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_proc_shutdown_cancels_waiting_rpc_before_closing_sockets(proc_control_loop, monkeypatch):
+@pytest.mark.parametrize("interruption", [asyncio.CancelledError, SystemExit])
+@pytest.mark.parametrize("independent", [True, False])
+async def test_interrupted_cohort_notifies_before_engine_close(proc_control_loop, interruption, independent):
+    proc, _, outgoing, request_socket, response_socket, _ = proc_control_loop
+    proc._bootstrap_spec = BOOTSTRAP if independent else None
+    request_socket.recv = MagicMock(side_effect=interruption)
+    pending_at_close: list[int] = []
+    proc._engine.close.side_effect = lambda: pending_at_close.append(outgoing.qsize())
+
+    with pytest.raises(interruption):
+        await proc.run_loop("request", "response")
+
+    if independent:
+        assert pending_at_close == [1]
+        response_socket.send.assert_awaited_once_with(StageDiffusionProc.DIFFUSION_PROC_DEAD)
+    else:
+        assert outgoing.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("independent", [True, False])
+async def test_proc_shutdown_cancels_waiting_rpc_before_closing_sockets(proc_control_loop, monkeypatch, independent):
     proc, submit, outgoing, request_socket, response_socket, _context = proc_control_loop
+    proc._bootstrap_spec = BOOTSTRAP if independent else None
     entered = asyncio.Event()
     cancelled = asyncio.Event()
 

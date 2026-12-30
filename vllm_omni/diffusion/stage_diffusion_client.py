@@ -14,6 +14,8 @@ import multiprocessing.connection
 import time
 import uuid
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
 from threading import Thread
 from typing import TYPE_CHECKING, Any
@@ -42,7 +44,6 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniPromptType
 
 logger = init_logger(__name__)
-_MISSING_RPC_RESULT = object()
 
 
 def create_diffusion_client(
@@ -128,15 +129,13 @@ class StageDiffusionClient(StageClientBase):
         self._connect_transport(request_address, response_address)
 
         self._output_queue: asyncio.Queue[OmniRequestOutput] = asyncio.Queue()
-        self._rpc_results: dict[str, Any] = {}
-        self._pending_rpcs: set[str] = set()
-        self._tasks: dict[str, asyncio.Task] = {}
+        self._pending_rpcs: dict[str, tuple[float, Any] | None] = {}
+        self._response_polls: set[asyncio.Future] = set()
         self._shutting_down = False
         self._engine_dead: bool = False
         self._load_future: asyncio.Future[tuple[int, int, list[str], list[str]]] | None = None
 
-        if self._proc_manager is not None:
-            self._start_proc_monitor()
+        self._start_proc_monitor()
 
         logger.info(
             "[StageDiffusionClient] stage-%s [rep-%s] initialized (owns_process=%s)",
@@ -191,6 +190,8 @@ class StageDiffusionClient(StageClientBase):
         # Background thread to detect silent process death (SIGKILL, segfault)
         # where the subprocess cannot send the ZMQ death sentinel.
         # Mirrors MPClient.start_engine_core_monitor() in vLLM.
+        if self._proc_manager is None:
+            return
         proc = self._proc_manager.proc
         self_ref = weakref.ref(self)
 
@@ -248,7 +249,9 @@ class StageDiffusionClient(StageClientBase):
                     )
                 )
             elif msg_type == "rpc_result":
-                self._rpc_results[msg["rpc_id"]] = msg["result"]
+                rpc_id = msg["rpc_id"]
+                if rpc_id in self._pending_rpcs:
+                    self._pending_rpcs[rpc_id] = (time.monotonic(), msg["result"])
             elif msg_type == "load_result":
                 fut = self._load_future
                 if fut is not None and not fut.done():
@@ -275,10 +278,7 @@ class StageDiffusionClient(StageClientBase):
                 )
                 # Route RPC errors so collective_rpc_async can unblock.
                 if rpc_id is not None and rpc_id in self._pending_rpcs:
-                    self._rpc_results[rpc_id] = {
-                        "error": True,
-                        "reason": error_msg,
-                    }
+                    self._pending_rpcs[rpc_id] = (time.monotonic(), {"error": True, "reason": error_msg})
                 # Route request errors as error outputs so the Orchestrator
                 # sees the request complete (instead of hanging forever).
                 if req_id is not None:
@@ -389,7 +389,37 @@ class StageDiffusionClient(StageClientBase):
                     raise EngineDeadError() from None
                 self._request_socket.poll(100, zmq.POLLOUT)
 
+    async def _send_rpc(self, data: bytes, deadline: float | None, *, nowait: bool) -> None:
+        while True:
+            if self._engine_dead:
+                raise EngineDeadError()
+            if not nowait and deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Diffusion RPC timed out waiting to send")
+            try:
+                self._request_socket.send(data, flags=zmq.NOBLOCK)
+                return
+            except zmq.Again:
+                proc = self._proc_manager.proc if self._proc_manager is not None else None
+                if proc is not None and not proc.is_alive():
+                    self._engine_dead = True
+                    raise EngineDeadError() from None
+                if nowait:
+                    raise TimeoutError("Diffusion RPC timed out waiting to send") from None
+                await asyncio.sleep(0.01)
+
+    async def _poll_response(self, timeout_ms: float) -> None:
+        if self._shutting_down:
+            return
+        poll = asyncio.ensure_future(self._response_poller.poll(timeout=timeout_ms))
+        self._response_polls.add(poll)
+        try:
+            await poll
+        finally:
+            self._response_polls.discard(poll)
+
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None:
+        if self._shutting_down:
+            return None
         self._drain_responses()
         try:
             return self._output_queue.get_nowait()
@@ -411,7 +441,7 @@ class StageDiffusionClient(StageClientBase):
                     return self._output_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
-                if exitcode is not None and exitcode > 128:
+                if exitcode is not None and exitcode > 128 and self._proc_manager.bootstrap_spec is None:
                     sig = exitcode - 128
                     logger.warning("StageDiffusionProc was killed by signal %d; treating as external shutdown.", sig)
                     self._shutting_down = True
@@ -462,10 +492,12 @@ class StageDiffusionClient(StageClientBase):
                     break
                 try:
                     await asyncio.wait_for(
-                        self._response_poller.poll(timeout=min(remaining * 1000.0, 100.0)),
+                        self._poll_response(min(remaining * 1000.0, 100.0)),
                         timeout=remaining,
                     )
                 except asyncio.TimeoutError:
+                    break
+                if self._shutting_down:
                     break
                 self._drain_responses()
                 if self._engine_dead:
@@ -518,7 +550,8 @@ class StageDiffusionClient(StageClientBase):
         args: tuple[Any, ...] = (),
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
-        """Forward control RPCs to the diffusion subprocess."""
+        """Forward controls. A zero timeout permits one nonblocking send and drain."""
+        deadline = time.monotonic() + timeout if timeout is not None else None
         if self._engine_dead:
             raise EngineDeadError()
 
@@ -537,37 +570,37 @@ class StageDiffusionClient(StageClientBase):
 
         kwargs = kwargs or {}
         rpc_id = uuid.uuid4().hex
-        self._send_request(
-            self._encoder.encode(
-                {
-                    "type": "collective_rpc",
-                    "rpc_id": rpc_id,
-                    "method": method,
-                    "timeout": timeout,
-                    "args": list(args),
-                    "kwargs": kwargs,
-                }
-            )
+        data = self._encoder.encode(
+            {
+                "type": "collective_rpc",
+                "rpc_id": rpc_id,
+                "method": method,
+                "timeout": timeout,
+                "args": list(args),
+                "kwargs": kwargs,
+            }
         )
-        self._pending_rpcs.add(rpc_id)
+        await self._send_rpc(data, deadline, nowait=timeout == 0)
+        self._pending_rpcs[rpc_id] = None
 
-        deadline = time.monotonic() + timeout if timeout else None
         # Wait for the matching RPC response, buffering result messages.
         try:
             while True:
                 self._drain_responses()
-                result = self._rpc_results.pop(rpc_id, _MISSING_RPC_RESULT)
-                if result is not _MISSING_RPC_RESULT:
-                    return result
-                proc = self._proc_manager.proc
-                if self._engine_dead or not proc.is_alive():
-                    self._engine_dead = True
-                    raise EngineDeadError(
-                        f"StageDiffusionProc died while waiting for "
-                        f"collective_rpc '{method}' (exit code {proc.exitcode})"
-                    )
-                if deadline is not None and time.monotonic() > deadline:
+                reply = self._pending_rpcs[rpc_id]
+                if reply is not None:
+                    received, result = reply
+                    if deadline is None or timeout == 0 or received <= deadline:
+                        return result
+                if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(f"collective_rpc_async '{method}' timed out after {timeout}s")
+                proc = self._proc_manager.proc if self._proc_manager is not None else None
+                if self._engine_dead or (proc is not None and not proc.is_alive()):
+                    self._engine_dead = True
+                    exit_code = proc.exitcode if proc is not None else None
+                    raise EngineDeadError(
+                        f"StageDiffusionProc died while waiting for collective_rpc '{method}' (exit code {exit_code})"
+                    )
                 # Block (async) until data arrives on the ZMQ response
                 # socket or until the timeout expires, then loop back to
                 # drain and check.
@@ -577,9 +610,11 @@ class StageDiffusionClient(StageClientBase):
                     poll_timeout_ms = 100
                 # no exception raised on timeout (capped at 100ms so the
                 # engine-dead check still fires regularly).
-                await self._response_poller.poll(timeout=min(poll_timeout_ms, 100))
+                await self._poll_response(min(poll_timeout_ms, 100))
+                if self._shutting_down:
+                    raise EngineDeadError()
         finally:
-            self._pending_rpcs.discard(rpc_id)
+            del self._pending_rpcs[rpc_id]
 
     def check_health(self) -> None:
         """Raise ``EngineDeadError`` if the diffusion engine is dead.
@@ -597,16 +632,25 @@ class StageDiffusionClient(StageClientBase):
                 f"Stage-{self.stage_id} diffusion subprocess is not alive (exit code: {proc.exitcode})."
             )
 
-    def shutdown(self) -> None:
+    @contextmanager
+    def _shutdown_transport(self) -> Iterator[bool]:
         self._shutting_down = True
+        self._engine_dead = True
         shutdown_requested = False
         try:
             # A blocking send never returns once the subprocess is gone.
             self._request_socket.send(self._encoder.encode({"type": "shutdown"}), flags=zmq.NOBLOCK)
             shutdown_requested = True
-        except Exception:
+        except zmq.ZMQError:
             pass
+        try:
+            yield shutdown_requested
+        finally:
+            self._request_socket.close(linger=0)
+            self._response_socket.close(linger=0)
+            self._zmq_ctx.term()
 
+    def _stop_process(self, shutdown_requested: bool) -> None:
         if self._proc_manager is not None and self._proc_manager.proc.is_alive():
             if self._proc_manager.distributed_executor_backend == "ray":
                 # Let the subprocess kill its remote actors before terminating it.
@@ -619,6 +663,10 @@ class StageDiffusionClient(StageClientBase):
                         10.0,
                     )
                     self._proc_manager.shutdown(timeout=10.0)
+            elif self._proc_manager.bootstrap_spec is not None:
+                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=20.0)
+                if not stopped:
+                    self._proc_manager.shutdown(timeout=5.0)
             elif current_omni_platform.is_npu() and self._proc_manager.uses_multiproc:
                 # Allow the executor's 60s worker grace, its two 5s escalation
                 # windows, and stage finalization before signalling the tree.
@@ -628,6 +676,13 @@ class StageDiffusionClient(StageClientBase):
             else:
                 self._proc_manager.shutdown(timeout=10.0)
 
-        self._request_socket.close(linger=0)
-        self._response_socket.close(linger=0)
-        self._zmq_ctx.term()
+    async def shutdown_async(self) -> None:
+        """Keep socket operations on the loop that owns the in-flight polls."""
+        with self._shutdown_transport() as sent:
+            if self._response_polls:
+                await asyncio.wait(self._response_polls)
+            await asyncio.to_thread(self._stop_process, sent)
+
+    def shutdown(self) -> None:
+        with self._shutdown_transport() as sent:
+            self._stop_process(sent)
