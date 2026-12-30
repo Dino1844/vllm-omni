@@ -80,6 +80,12 @@ HSDP_DATA_PARALLEL_CACHE_BACKENDS: frozenset[str] = frozenset({"sea_cache"})
 HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
 
+def uses_independent_dp(od_config: object) -> bool:
+    """Whether request ranks can advance independently of each other."""
+    parallel = getattr(od_config, "parallel_config", None)
+    return getattr(parallel, "diffusion_dp_mode", "wave") == "cross_engine"
+
+
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
     from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
