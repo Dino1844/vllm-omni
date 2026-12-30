@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
@@ -60,11 +61,16 @@ def _make_wave(*requests):
 
 @pytest.fixture(params=[MultiprocDiffusionExecutor, RayDiffusionExecutor], ids=["multiproc", "ray"])
 def executor(request):
+    if request.param is MultiprocDiffusionExecutor:
+        executor = make_mp_executor()
+        executor.collective_rpc = Mock()
+        return executor
     executor = object.__new__(request.param)
     executor._closed = False
     executor._is_failed = False
     executor._result_mq = Mock()
     executor._broadcast_mq = Mock()
+    executor._broadcast_mq_lock = threading.Lock()
     executor.collective_rpc = Mock()
     return executor
 
@@ -290,7 +296,7 @@ def unserializable_extra_args(request):
         return {1: "x", "a": "y"}, TypeError, "not supported between"
     if request.param == "nested_tuple_key":
         return {"custom": {("a", "b"): 1}}, TypeError, "keys must be"
-    circular = {}
+    circular: dict[str, object] = {}
     circular["self"] = circular
     return circular, ValueError, "Circular reference"
 

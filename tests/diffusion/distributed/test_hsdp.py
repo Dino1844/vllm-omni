@@ -4,6 +4,7 @@
 
 import gc
 import json
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from vllm_omni.diffusion.distributed.hsdp import (
     _unshardable_parameters,
     shard_model,
 )
+from vllm_omni.diffusion.hooks.component import install_dp_forward_hooks
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.cpu, pytest.mark.core_model]
@@ -544,3 +546,80 @@ def test_pre_sharded_load_restores_checkpoint_values(cpu_process_group, tmp_path
             assert actual.dtype == expected.dtype
             torch.testing.assert_close(actual.to_local(), expected, rtol=0, atol=0)
     torch.testing.assert_close(model.transformer.scratch, torch.tensor([7.0]))
+
+
+def test_independent_hsdp_guards_the_actual_sharded_children(cpu_process_group):
+    class Pipeline(nn.Module):
+        _dit_modules = ["transformer"]
+
+    pipe = Pipeline()
+    root = pipe.transformer = nn.Module()
+    root.blocks = nn.ModuleList([nn.Linear(4, 4) for _ in range(2)])
+    root.bias = nn.Parameter(torch.zeros(4))
+    mesh = DeviceMesh("cpu", torch.tensor([[0]]), mesh_dim_names=("replicate", "shard"))
+    for block in root.blocks:
+        fully_shard(block, mesh=mesh, reshard_after_forward=True)
+    with ExitStack() as stack, pytest.raises(ValueError, match="exactly one FSDP2 root"):
+        hsdp_module.register_hsdp_assist(pipe, root, [0], stack)
+    fully_shard(root, mesh=mesh, reshard_after_forward=True)
+    with ExitStack() as stack, pytest.raises(ValueError, match="ranks differ"):
+        hsdp_module.register_hsdp_assist(pipe, root, [1], stack)
+    x = torch.ones(1, 4)
+    with torch.no_grad(), ExitStack() as stack:
+        check_forward, layout = hsdp_module.register_hsdp_assist(pipe, root, [0], stack)
+        assert layout[0] == ["blocks.0", "blocks.1"]
+        with pytest.raises(RuntimeError, match="Unregistered entry"):
+            root.blocks[0](x)
+        with pytest.raises(RuntimeError, match="position 0"), check_forward():
+            root.blocks[1](x)
+        with pytest.raises(RuntimeError, match="visited 0 of 2"), check_forward():
+            pass
+
+        def reject_claim():
+            pytest.fail("Invalid HSDP mode published a forward")
+
+        scope = install_dp_forward_hooks(root, stack, None, check_forward)
+        for invalid_mode in (torch.enable_grad(), torch.inference_mode()):
+            with invalid_mode, scope(reject_claim), pytest.raises(RuntimeError, match="inference mode"):
+                root(x)
+        root._hsdp_assist()
+        with check_forward():
+            for block in root.blocks:
+                x = block(x)
+    assert all(not hasattr(module, "_hsdp_assist") for module in pipe.modules())
+
+
+def test_is_transformer_block_module_excludes_nested_sequential_children(cpu_process_group):
+    from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
+
+    assert is_transformer_block_module("transformer_blocks.0", object())
+    assert is_transformer_block_module("model.transformer_blocks.12", object())
+    assert is_transformer_block_module("single_transformer_blocks.3", object())
+    assert not is_transformer_block_module("transformer_blocks.0.img_mod.0", object())
+    assert not is_transformer_block_module("transformer_blocks.0.img_mlp.net.2", object())
+    assert not is_transformer_block_module("transformer_blocks", object())
+
+    class _NestedBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.img_mod = nn.Sequential(nn.SiLU(), nn.Linear(4, 4))
+            self.mlp = nn.Sequential(nn.Linear(4, 4), nn.GELU(), nn.Linear(4, 4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.mlp(self.img_mod(x))
+
+    class _Pipe(nn.Module):
+        _dit_modules = ["transformer"]
+
+    pipe = _Pipe()
+    root = pipe.transformer = nn.Module()
+    root.transformer_blocks = nn.ModuleList([_NestedBlock() for _ in range(2)])
+    mesh = DeviceMesh("cpu", torch.tensor([[0]]), mesh_dim_names=("replicate", "shard"))
+    hsdp_module.shard_model(
+        root,
+        mesh=mesh,
+        hsdp_shard_conditions=[is_transformer_block_module],
+    )
+    with ExitStack() as stack:
+        _, layout = hsdp_module.register_hsdp_assist(pipe, root, [0], stack)
+        assert layout[0] == ["transformer_blocks.0", "transformer_blocks.1"]

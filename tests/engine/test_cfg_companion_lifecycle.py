@@ -92,7 +92,8 @@ class _FakePool:
         # replica death, and the forward path fast-fails on an empty pool.
         return [0]
 
-    async def abort_requests(self, request_ids):
+    async def abort_requests(self, request_ids, *, ignore_dead_replicas=False):
+        assert not ignore_dead_replicas
         self.aborted.append(list(request_ids))
 
     async def submit_initial(self, request_id, *_args, **_kwargs):

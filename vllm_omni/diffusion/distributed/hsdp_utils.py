@@ -5,5 +5,7 @@ from typing import Any
 
 
 def is_transformer_block_module(name: str, module: Any) -> bool:
-    """Return True for numbered modules under `transformer_blocks`."""
-    return "transformer_blocks" in name and name.split(".")[-1].isdigit()
+    """Return True for direct numbered block children under `transformer_blocks`."""
+    del module
+    parts = name.split(".")
+    return len(parts) >= 2 and "transformer_blocks" in parts[-2] and parts[-1].isdigit()

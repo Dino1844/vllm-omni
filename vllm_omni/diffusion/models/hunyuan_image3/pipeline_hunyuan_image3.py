@@ -38,8 +38,9 @@ from vllm_omni.diffusion.forward_context import (
     set_forward_context_denoise_step_idx,
 )
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
+from vllm_omni.diffusion.models.interface import IndependentDPWarmup, SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import _is_rank_zero
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
@@ -387,6 +388,7 @@ class HunyuanImage3Pipeline(
     DiffusionPipelineProfilerMixin,
     DenoiseProgressMixin,
 ):
+    independent_dp_backends: ClassVar = frozenset({"ep"})
     supports_step_execution: ClassVar[bool] = True
     supports_weight_reload: ClassVar[bool] = True
     supports_request_batch = False
@@ -394,9 +396,13 @@ class HunyuanImage3Pipeline(
     # The warmup request's blank image routes this AR+diffusion model down its
     # image-edit path, where the token block cannot match the latent patch grid.
     dummy_run_num_frames: ClassVar[int] = 0
+    independent_dp_warmup: ClassVar = IndependentDPWarmup(num_frames=1, num_image_inputs=0)
     _dit_modules: ClassVar[list[str]] = ["model"]
     _encoder_modules: ClassVar[list[str]] = ["vision_model"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    _resident_modules: ClassVar[list[str]] = ["model.embed_tokens"]
+    # get_rope may return one read-only cache for several decoder layers.
+    _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(shared_block_caches={"model": ("self_attn.rotary_emb",)})
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={

@@ -2867,12 +2867,57 @@ class TestMmapValidation:
         )
         assert result.plan.planned_source_prefixes == frozenset({"transformer."})
 
-    def test_non_dedicated_component_source_falls_back_before_discovery(self):
+    def test_root_component_source_preserves_runtime_prefix_for_mmap(self, tmp_path):
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file({"transformer.weight": torch.ones((1, 4), dtype=torch.float32)}, str(checkpoint_file))
+
+        class Pipeline(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer = nn.Linear(4, 1, bias=False)
+                self.weights_sources = [
+                    SimpleNamespace(
+                        model_or_path=str(tmp_path),
+                        subfolder=None,
+                        revision=None,
+                        prefix="",
+                    )
+                ]
+
+        pipeline = Pipeline()
+        result = build_checkpoint_mmap_plan(
+            pipeline,
+            dit_modules=(("transformer", pipeline.transformer),),
+            sources=tuple(pipeline.weights_sources),
+            model_path=str(tmp_path),
+            tensor_parallel_size=1,
+            use_hsdp=False,
+            online_quantization=False,
+        )
+
+        assert result.fallback_reason is None
+        assert result.plan is not None
+        assert result.plan.bindings["transformer.weight"].checkpoint_key == "transformer.weight"
+        assert result.plan.planned_source_prefixes == frozenset({""})
+
+    @pytest.mark.parametrize("model_path", [None, "unrelated"])
+    @pytest.mark.parametrize("complete", [True, False])
+    def test_root_checkpoint_plan_uses_source_coverage(self, tmp_path, monkeypatch, model_path, complete):
+        from vllm.model_executor.model_loader import weight_utils
+
+        key = "transformer.weight" if complete else "other.weight"
+        save_file({key: torch.ones(2, 2)}, tmp_path / "model.safetensors")
+
+        def resolve(model_name_or_path, **kwargs):
+            assert model_name_or_path == "org/root-model"
+            return str(tmp_path)
+
+        monkeypatch.setattr(weight_utils, "download_weights_from_hf", resolve)
         pipeline = nn.Module()
         pipeline.transformer = nn.Linear(2, 2, bias=False)
         sources = (
             SimpleNamespace(
-                model_or_path="unused",
+                model_or_path="org/root-model",
                 subfolder=None,
                 revision=None,
                 prefix="",
@@ -2883,14 +2928,18 @@ class TestMmapValidation:
             pipeline,
             dit_modules=(("transformer", pipeline.transformer),),
             sources=sources,
-            model_path=None,
+            model_path=model_path,
             tensor_parallel_size=1,
             use_hsdp=False,
             online_quantization=False,
         )
 
-        assert result.plan is None
-        assert "dedicated component weight source" in result.fallback_reason
+        if complete:
+            assert result.plan is not None
+            assert result.plan.bindings["transformer.weight"].checkpoint_key == key
+        else:
+            assert result.plan is None
+            assert "no checkpoint binding" in result.fallback_reason
 
     def test_preflight_falls_back_before_mutation_for_missing_model_tensors(self, tmp_path):
         source_root = tmp_path / "partition"
@@ -3722,7 +3771,10 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="rank-local transport"):
             backend.enable(pipeline)
 
-    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
+    @pytest.mark.parametrize("independent_requests", [False, True])
+    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(
+        self, tmp_path, patched_offload_runtime, independent_requests
+    ):
         """A plan-backed encoder keeps streaming after the plan mappings are released.
 
         With a multi-rank AllGather DiT the backend releases the checkpoint
@@ -3750,6 +3802,7 @@ class TestDistributedComponentSelection:
                 strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
                 pin_cpu_memory=False,
                 dp_size=2,
+                independent_requests=independent_requests,
                 components=frozenset({"dit", "text_encoder"}),
                 dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
             ),
@@ -3770,6 +3823,10 @@ class TestDistributedComponentSelection:
         encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
         assert len(encoder_groups) == 1
         encoder_hooks = encoder_groups[0]
+        assert encoder_hooks[0].cpu_staging_buffers is not None
+        if independent_requests:
+            dit = next(group[0] for group in backend._all_hook_groups if group[0].dp_size > 1)
+            assert encoder_hooks[0].gpu_buffers is not dit.gpu_buffers
         for slot, hook in enumerate(encoder_hooks):
             hook.prefetch_layer(slot=slot, non_blocking=False)
         for index in range(2):
@@ -4168,10 +4225,14 @@ class TestDistributedComponentSelection:
         rank_local_hook = Mock(dp_size=1, next_block=nn.Linear(1, 1))
         backend._all_hook_groups = [[allgather_hook], [rank_local_hook]]
 
-        backend._disable(restore_allgather_weights=False)
+        rank_local_hook.restore_next_block_to_cpu.side_effect = RuntimeError("local cleanup failed")
+        with pytest.raises(RuntimeError, match="local cleanup failed"):
+            backend._disable(restore_allgather_weights=False)
+        backend.disable()
 
         allgather_hook.restore_next_block_to_cpu.assert_not_called()
         rank_local_hook.restore_next_block_to_cpu.assert_called_once_with()
+        assert not backend._all_hook_groups
 
         with pytest.raises(RuntimeError, match="recreate the backend and reload the pipeline"):
             backend.enable(nn.Module())

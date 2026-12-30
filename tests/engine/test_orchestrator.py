@@ -39,6 +39,7 @@ from vllm_omni.distributed.omni_coordinator import (
 )
 from vllm_omni.distributed.weight_sharing.runtime import SharingRuntime
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
+from vllm_omni.engine.cohort_controller import DiffusionCohortController
 from vllm_omni.engine.errors import NativeKVHandoffError
 from vllm_omni.engine.messages import (
     AbortRequestMessage,
@@ -474,6 +475,7 @@ def _build_harness(
     log_stats: bool = False,
     stage_pools: list[StagePool] | None = None,
     stage_metadata: list[StageMetadata] | None = None,
+    cohort_controller: DiffusionCohortController | None = None,
     weight_sharing: SharingRuntime | None = None,
     dit_load_aware_config: list[dict[str, Any]] | None = None,
 ) -> OrchestratorFixture:
@@ -515,6 +517,7 @@ def _build_harness(
                     stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(stage_pools)
                 ],
                 async_chunk=async_chunk,
+                cohort_controller=cohort_controller,
                 log_stats=log_stats,
                 dit_load_aware_config=dit_load_aware_config,
             )
@@ -3257,6 +3260,7 @@ async def test_resumable_segment_boundary_builds_stage_metrics(mocker: MockerFix
 
     pool = RecordingPool()
     orchestrator = object.__new__(Orchestrator)
+    orchestrator._failing_coupled_requests = set()
     req_state = OrchestratorRequestState(
         request_id="req-stream",
         sampling_params_list=[_sampling_params()],
@@ -3453,6 +3457,7 @@ async def test_disabled_stage_metrics_preserve_completion_routing() -> None:
 
     pool = RecordingPool()
     orchestrator = object.__new__(Orchestrator)
+    orchestrator._failing_coupled_requests = set()
     orchestrator.collect_stage_metrics = False
     req_state = OrchestratorRequestState(
         request_id="req-no-metrics",
@@ -4530,7 +4535,8 @@ async def test_abort_retry_does_not_repeat_successful_stage_abort():
             self.fail_once = fail_once
             self.physical_abort_calls = 0
 
-        async def abort_requests(self, request_ids: list[str]) -> None:
+        async def abort_requests(self, request_ids: list[str], *, ignore_dead_replicas: bool = False) -> None:
+            assert not ignore_dead_replicas
             active = self.bound.intersection(request_ids)
             if not active:
                 return
@@ -5203,6 +5209,11 @@ def test_per_sample_kv_is_not_used_with_async_chunk(async_chunk: bool, feeds: bo
     )
     # Async-chunk prewarm submits the diffusion stage before the sample count is set.
     orchestrator.async_chunk = async_chunk
+    assert orchestrator._feeds_per_sample_kv_stage(0, 1) is feeds
+
+    # An unavailable diffusion stage doesn't change the pipeline's KV contract.
+    pools[1].detach_replica_slot(0)
+    pools[1].set_stage_unavailable("recovering")
     assert orchestrator._feeds_per_sample_kv_stage(0, 1) is feeds
 
 

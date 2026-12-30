@@ -19,6 +19,7 @@ class _FakeGroup:
         self.group_ranks = group_ranks
         self.parallel_mode = parallel_mode
         self.device_group = object()
+        self.use_all2all = False
         self.device_communicator = kwargs.get("device_communicator")
         reduce_scatter = kwargs.get("reduce_scatter")
         if reduce_scatter is not None:
@@ -33,12 +34,8 @@ class _FakeGroup:
         pass
 
 
-@pytest.mark.cpu
-@pytest.mark.core_model
-def test_moe_ep_maps_diffusion_sp_cfg_dp_to_vllm_groups(monkeypatch):
-    """MoE+EP rank layout should map SP->PCP, CFG*DP->DP, and TP*SP*CFG*DP->EP."""
+def _mock_moe_groups(monkeypatch, world_size, mode):
     local_rank = 0
-    world_size = 32
     created_groups: list[_FakeGroup] = []
 
     def fake_init_model_parallel_group(
@@ -83,7 +80,8 @@ def test_moe_ep_maps_diffusion_sp_cfg_dp_to_vllm_groups(monkeypatch):
         local_rank=local_rank,
         device_group=object(),
     )
-    fake_forward_context = SimpleNamespace(omni_diffusion_config=SimpleNamespace(is_moe=True))
+    config = SimpleNamespace(is_moe=True, parallel_config=SimpleNamespace(diffusion_dp_mode=mode))
+    fake_forward_context = SimpleNamespace(omni_diffusion_config=config)
     monkeypatch.setattr(parallel_state.torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: world_size)
     monkeypatch.setattr(parallel_state.torch.distributed, "get_backend", lambda *_args, **_kwargs: "gloo")
@@ -98,6 +96,29 @@ def test_moe_ep_maps_diffusion_sp_cfg_dp_to_vllm_groups(monkeypatch):
     for name in ("_TP", "_PCP", "_DP", "_EP", "_PP"):
         monkeypatch.setattr(parallel_state.vllm_parallel_state, name, None, raising=False)
 
+    return created_groups
+
+
+@pytest.mark.cpu
+@pytest.mark.core_model
+@pytest.mark.parametrize("mode", ["wave", "cross_engine"])
+def test_four_rank_ep_uses_vllm_data_parallel_group(monkeypatch, mode):
+    groups = _mock_moe_groups(monkeypatch, world_size=4, mode=mode)
+    monkeypatch.setattr(parallel_state.current_omni_platform, "is_cuda", lambda: True)
+    parallel_state.initialize_model_parallel(data_parallel_size=4, enable_expert_parallel=True, backend="gloo")
+
+    native_dp = parallel_state.vllm_parallel_state._DP
+    assert native_dp in groups
+    assert native_dp.parallel_mode == "vllm_dp"
+    assert native_dp is not parallel_state._DP
+    assert native_dp.local_group == parallel_state.vllm_parallel_state._EP.local_group == [0, 1, 2, 3]
+
+
+@pytest.mark.cpu
+@pytest.mark.core_model
+def test_moe_ep_maps_diffusion_sp_cfg_dp_to_vllm_groups(monkeypatch):
+    """MoE+EP rank layout should map SP->PCP, CFG*DP->DP, and TP*SP*CFG*DP->EP."""
+    created_groups = _mock_moe_groups(monkeypatch, world_size=32, mode="wave")
     parallel_state.initialize_model_parallel(
         tensor_parallel_size=2,
         sequence_parallel_size=2,
@@ -333,7 +354,7 @@ def test_hsdp_request_dp_is_separate_from_vllm_model_layout_dp(monkeypatch):
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: fake_world_group)
     monkeypatch.setattr(parallel_state, "init_model_parallel_group", fake_init_model_parallel_group)
 
-    for name in ("_DP", "_CFG", "_SP", "_PP", "_EXPERT_PARALLEL_GROUP_RANKS"):
+    for name in ("_DP", "_CFG", "_SP", "_PP", "_FS", "_HSDP_REPLICATE", "_EXPERT_PARALLEL_GROUP_RANKS"):
         monkeypatch.setattr(parallel_state, name, None)
     for name in ("_TP", "_PCP", "_DP", "_EP", "_PP"):
         monkeypatch.setattr(parallel_state.vllm_parallel_state, name, None, raising=False)
@@ -350,6 +371,32 @@ def test_hsdp_request_dp_is_separate_from_vllm_model_layout_dp(monkeypatch):
     assert parallel_state.vllm_parallel_state._DP is not parallel_state._DP
     assert parallel_state.vllm_parallel_state._DP.world_size == 1
     assert parallel_state.vllm_parallel_state._DP.local_group == [local_rank]
+
+
+@pytest.mark.cpu
+@pytest.mark.core_model
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_model_parallel_initialization_rolls_back_dp(monkeypatch, mocker, dp_size):
+    world = mocker.Mock(local_rank=0)
+    dp = mocker.Mock()
+
+    def init_group(*, group_ranks, local_rank, backend, parallel_mode):
+        if parallel_mode == "data":
+            assert group_ranks == [list(range(i, 2 * dp_size, 2)) for i in range(2)]
+            return dp
+        raise RuntimeError("group creation failed after DP")
+
+    monkeypatch.setattr(parallel_state.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: 2 * dp_size)
+    monkeypatch.setattr(parallel_state, "_WORLD", world)
+    monkeypatch.setattr(parallel_state, "init_model_parallel_group", init_group)
+
+    with pytest.raises(RuntimeError, match="group creation failed after DP"):
+        parallel_state.initialize_model_parallel(tensor_parallel_size=2, backend="gloo")
+
+    world.destroy.assert_not_called()
+    dp.destroy.assert_called_once_with()
+    assert parallel_state._DP is None
 
 
 @pytest.mark.cpu

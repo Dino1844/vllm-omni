@@ -86,6 +86,26 @@ subset. For example, `DIFFUSION_ATTENTION_BACKEND=TRTLLM_ATTN` with
 Explicit `diffusion_attention_config.default` takes precedence over both
 environment variables.
 
+### Diffusion startup and recovery
+
+Set these variables in the launcher's environment before starting the service.
+For sizing examples and failure behavior, see the
+[diffusion parallelism guide](../user_guide/diffusion/parallelism/overview.md#host-memory-at-startup).
+
+| Name | Type and default | Applies to and read time | Precedence and invalid values | Lifecycle |
+| --- | --- | --- | --- | --- |
+| `VLLM_OMNI_HOST_MEMORY_GUARD` | Boolean, enabled for multiple local workers | Once per `cross_engine` group start or recovery, or at ordinary diffusion subprocess startup | Set `1` to include a single local worker or `0` to disable admission. Accepts `true`/`false`, `on`/`off` and `yes`/`no`. Unrecognized values use the default. Unknown local placement, including Ray, skips the check. | Experimental |
+| `VLLM_OMNI_HOST_MEMORY_GUARD_MULTIPLIER` | Positive finite number, `1.25` | Scales estimated private weight and staging bytes per worker during admission | Invalid values log a warning and use the default. | Experimental |
+| `VLLM_OMNI_HOST_MEMORY_GUARD_RESERVE_GIB` | Positive finite number, `32` GiB | Extra headroom added once to the total startup estimate | Invalid values log a warning and use the default. | Experimental |
+| `VLLM_OMNI_HOST_MEMORY_GUARD_LOCK_PATH` | File path, `/tmp/vllm-omni-diffusion-host-memory.lock` | Serializes memory checks and startup on the same host | Use the same file for competing launches. File errors fail startup. | Experimental |
+| `VLLM_OMNI_HOST_LOAD_SERIALIZE` | Boolean, enabled | Each worker loading ordinary weights for distributed layerwise offload (DLO) | `0`, `false`, `off` or `no` disable serialization. Other values keep it enabled independently of admission. | Experimental |
+| `VLLM_OMNI_HOST_LOAD_LOCK_PATH` | File path, `/tmp/vllm-omni-diffusion-ordinary-load.lock` | Workers take this lock during serialized DLO weight loading | Use a separate file from the admission lock. File errors fail loading. | Experimental |
+| `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT` | Positive finite number, `600` seconds | MP wave timeout or `cross_engine` stall timeout. MP caches it per config before launching workers. Ray reads it at module import. | MP rejects invalid values before worker launch. Ray parses a float at import. Startup and explicit RPC deadlines apply separately. | Experimental |
+| `VLLM_OMNI_COHORT_MAX_RESTARTS` | Nonnegative integer, `2` | Maximum restart attempts per group, read at controller creation | `0` disables recovery. Negative values become zero. Invalid integers warn and use the default. | Experimental |
+| `VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S` | Nonnegative finite number, `1` second | Initial delay before a restart, read at controller creation | The delay doubles on each retry up to the configured maximum. Negative values become zero. Invalid or nonfinite values warn and use the default. | Experimental |
+| `VLLM_OMNI_COHORT_RECOVERY_MAX_BACKOFF_S` | Nonnegative finite number, `30` seconds | Maximum delay before any restart, read at controller creation | Negative values become zero. Invalid or nonfinite values warn and use the default. | Experimental |
+| `VLLM_OMNI_COHORT_HEALTHY_RESET_S` | Nonnegative finite number, `600` seconds | Healthy interval that restores the restart budget, read at controller creation | `0` disables the reset. Negative values become zero. Invalid or nonfinite values warn and use the default. | Experimental |
+
 ### Serving and runtime
 
 | Name | Type and default | Applies to and read time | Precedence and invalid values | Lifecycle |

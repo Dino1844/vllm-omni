@@ -6,12 +6,13 @@ import queue
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 import vllm_omni.diffusion.ipc as diffusion_ipc
+from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
 from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
@@ -155,6 +156,16 @@ class TestReturnResultAsyncPath:
         assert item[0] is output
         assert item[1] == enqueued_msg.async_output_id
 
+    def test_async_output_keeps_its_existing_producer_event(self, mocker):
+        proc = _make_worker_proc(step_execution=False)
+        platform = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform")
+        output = DiffusionOutput()
+        producer = output._ready_event = MagicMock()
+        proc._return_result(output, rpc_id="ready")
+        result, _, event = proc._async_output_queue.get_nowait()
+        assert event is None and result._ready_event is producer
+        platform.record_device_event.assert_not_called()
+
     def test_batch_runner_output_triggers_async_path(self, mocker):
         """BatchRunnerOutput in request-mode should also go through async path."""
         proc = _make_worker_proc(step_execution=False)
@@ -279,11 +290,11 @@ class TestReturnResultSyncPath:
 class TestAsyncOutputLoopLogic:
     """Test _async_output_loop background thread logic (mocked, no device)."""
 
-    def test_bg_thread_enqueues_output_ready_after_pack(self, mocker):
+    @pytest.mark.parametrize("with_event", [True, False])
+    def test_bg_thread_enqueues_output_ready_after_pack(self, mocker, with_event):
         """The real _async_output_loop packs via SHM with d2h_stream and
         enqueues an OUTPUT_READY message."""
         import threading
-        import time
 
         proc = _make_worker_proc(step_execution=False)
 
@@ -302,19 +313,24 @@ class TestAsyncOutputLoopLogic:
         )
 
         output = DiffusionOutput(output="data")
-        gpu_event = mocker.MagicMock()
+        gpu_event, producer_event, tensor = mocker.MagicMock(), mocker.MagicMock(), mocker.MagicMock()
+        output._ready_event = producer_event if with_event else None
+        output._ready_tensors = (tensor,)
+        packed = []
+        mock_pack.side_effect = lambda result, **kw: packed.append((result._ready_event, result._ready_tensors))
         proc._async_output_queue.put((output, "abc123", gpu_event))
+        proc._async_output_queue.put(None)
 
-        # Run the real _async_output_loop in a background thread.
         t = threading.Thread(target=proc._async_output_loop, daemon=True)
         t.start()
-
-        # Give the loop time to process, then send the shutdown sentinel.
-        time.sleep(0.5)
-        proc._async_output_queue.put(None)
         t.join(timeout=2.0)
 
-        mock_pack.assert_called()
+        assert not t.is_alive()
+        mock_stream.wait_event.assert_called_once_with(gpu_event)
+        if with_event:
+            producer_event.wait.assert_called_once_with(mock_stream)
+        tensor.record_stream.assert_called_once_with(mock_stream)
+        assert packed == [(None, ())]
         # Verify an OUTPUT_READY with the correct async_output_id was enqueued.
         output_ready_enqueued = any(
             c[0][0].kind == AsyncOutputKind.OUTPUT_READY and c[0][0].async_output_id == "abc123"
@@ -493,11 +509,12 @@ class TestDrainAsyncOutputs:
         proc.worker = MagicMock()
 
         call_order: list[str] = []
-        mocker.patch.object(
-            proc,
-            "drain_async_outputs",
-            side_effect=lambda *a, **kw: call_order.append("drain") or True,
-        )
+
+        def drain(*a, **kw):
+            call_order.append("drain")
+            return True
+
+        mocker.patch.object(proc, "drain_async_outputs", side_effect=drain)
         proc.worker.execute_method.side_effect = lambda *a, **kw: call_order.append("sleep")
 
         proc._execute_rpc(
@@ -555,6 +572,35 @@ class TestWorkerProcShutdown:
         assert proc.mq is None
         assert proc.result_mq is None
 
+    def test_shared_shutdown_holds_resources_while_output_is_still_packing(self):
+        proc = _make_worker_proc(step_execution=False)
+        proc.worker = MagicMock()
+        proc.bootstrap_spec = BOOTSTRAP
+        proc._async_output_thread = MagicMock()
+        proc._async_output_thread.is_alive.return_value = True
+
+        proc.shutdown()
+        proc.worker.shutdown.assert_not_called()
+        proc.result_mq.shutdown.assert_not_called()
+
+    def test_terminal_dp_fault_closes_ipc_without_draining_a_failed_group(self):
+        proc = _make_worker_proc(step_execution=False)
+        proc.worker = MagicMock()
+        proc.bootstrap_spec = BOOTSTRAP
+        proc._fault_published = True
+        proc._control_mq_lock = threading.Lock()
+        broadcast = proc.mq = MagicMock()
+        control = proc.control_mq = MagicMock()
+        result = proc.result_mq
+
+        with patch("os._exit") as exit_process:
+            proc.shutdown()
+
+        proc.worker.shutdown.assert_not_called()
+        for mq in (broadcast, control, result):
+            mq.shutdown.assert_called_once_with()
+        exit_process.assert_called_once_with(1)
+
     def test_shutdown_releases_queues_when_worker_shutdown_fails(self):
         proc = _make_worker_proc(step_execution=True)
         proc.worker = MagicMock()
@@ -601,11 +647,12 @@ class TestSynchronizeDeviceBarrier:
         proc = _make_worker_proc(step_execution=False)
         proc.worker = MagicMock()
         call_order: list = []
-        mocker.patch.object(
-            proc,
-            "drain_async_outputs",
-            side_effect=lambda **kw: call_order.append(("drain", kw)) or True,
-        )
+
+        def drain(**kw):
+            call_order.append(("drain", kw))
+            return True
+
+        mocker.patch.object(proc, "drain_async_outputs", side_effect=drain)
         proc.worker.execute_method.side_effect = lambda *a, **kw: call_order.append(("sync", a, kw))
 
         _, should_reply = proc._execute_rpc(self._rpc(timeout))

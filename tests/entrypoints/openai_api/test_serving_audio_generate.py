@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+from http import HTTPStatus
 from inspect import Signature, signature
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +12,7 @@ import pytest
 import torch
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from vllm.exceptions import GracefulHTTPError
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
@@ -680,6 +682,20 @@ class TestErrorHandling:
 
 # End-to-End via TestClient
 class TestAudioGenerateAPI:
+    def test_stage_fault_returns_503(self):
+        engine = _make_engine_client()
+
+        async def failed_generate(*args, **kwargs):
+            raise GracefulHTTPError("coupled worker exited", HTTPStatus.SERVICE_UNAVAILABLE)
+            yield  # pragma: no cover
+
+        engine.generate = MagicMock(side_effect=failed_generate)
+        with TestClient(_make_api_server_test_app(_make_server(engine))) as client:
+            response = client.post("/v1/audio/generate", json={"input": "Hello"})
+
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["message"] == "coupled worker exited"
+
     def test_basic_success(self, client):
         payload = {"input": "ambient forest sounds"}
         response = client.post("/v1/audio/generate", json=payload)

@@ -15,6 +15,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 def build():
     o = Orchestrator.__new__(Orchestrator)
+    o._failing_coupled_requests = set()
     o.stage_pools = [
         SimpleNamespace(
             final_output=False,

@@ -707,6 +707,100 @@ def test_safetensors_name_filter_yields_only_selected_tensors(tmp_path, monkeypa
     ]
 
 
+@pytest.mark.parametrize("suffix", [".pt", ".pth", ".bin", ".safetensors"])
+def test_weight_filter_applies_once_to_prefixed_names_for_each_format(tmp_path, suffix):
+    checkpoint = tmp_path / f"model{suffix}"
+    weights = {"shared.weight": torch.ones(2, 2), "own.weight": torch.zeros(2, 2)}
+    if suffix == ".safetensors":
+        save_file(weights, checkpoint)
+    else:
+        torch.save(weights, checkpoint)
+    loader = DiffusersPipelineLoader(
+        LoadConfig(), _loader_config(parallel_config=SimpleNamespace(use_hsdp=False), quantization_config=None)
+    )
+    source = loader.ComponentSource(
+        str(tmp_path), None, None, prefix="transformer.", allow_patterns_overrides=[checkpoint.name]
+    )
+    checked = []
+
+    def is_shared(name):
+        checked.append(name)
+        return name == "transformer.shared.weight"
+
+    loaded = dict(loader.get_all_weights(nn.Module(), sources=[source], weight_name_filter=is_shared))
+    assert sorted(checked) == ["transformer.own.weight", "transformer.shared.weight"]
+    assert list(loaded) == ["transformer.own.weight"]
+    torch.testing.assert_close(loaded["transformer.own.weight"], weights["own.weight"])
+
+
+def test_weight_filter_uses_adapted_checkpoint_names(tmp_path):
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
+
+    class RemappedModel(_DummyPipelineModel):
+        def remap_checkpoint_key(self, name):
+            return name.replace("transformer.orig.", "transformer.")
+
+    save_file({"orig.weight": torch.ones(2, 2)}, tmp_path / "model.safetensors")
+    model = RemappedModel(source_prefix="transformer.")
+    loader = DiffusersPipelineLoader(
+        LoadConfig(), _loader_config(parallel_config=SimpleNamespace(use_hsdp=False), quantization_config=None)
+    )
+    loader.quant_config = ModelOptFp8Config("FP8", True, None, [])
+    source = loader.ComponentSource(str(tmp_path), None, None, prefix="transformer.")
+    assert list(dict(loader.get_all_weights(model, sources=[source]))) == ["transformer.weight"]
+    assert not list(loader.get_all_weights(model, [source], weight_name_filter=lambda n: n == "transformer.weight"))
+
+
+def test_safetensors_runtime_filter_skips_mmap_owned_tensor_before_materialization(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "diffusion_pytorch_model.safetensors"
+    save_file(
+        {
+            "mmap.weight": torch.ones(2, 2),
+            "ordinary.weight": torch.full((2, 2), 2.0),
+        },
+        checkpoint,
+    )
+    loader = DiffusersPipelineLoader(
+        LoadConfig(),
+        _loader_config(
+            parallel_config=SimpleNamespace(use_hsdp=False),
+            quantization_config=None,
+        ),
+    )
+    materialized = []
+
+    class ObservedReader:
+        def __init__(self, *args, **kwargs):
+            self.reader = safe_open(*args, **kwargs)
+
+        def __enter__(self):
+            self.reader.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.reader.__exit__(*args)
+
+        def keys(self):
+            return self.reader.keys()
+
+        def get_tensor(self, name):
+            materialized.append(name)
+            return self.reader.get_tensor(name)
+
+    monkeypatch.setattr("safetensors.safe_open", ObservedReader)
+    source = DiffusersPipelineLoader.ComponentSource(
+        model_or_path=str(tmp_path),
+        subfolder=None,
+        revision=None,
+        prefix="transformer.",
+    )
+
+    weights = list(loader._get_weights_iterator(source, weight_name_filter=lambda name: name.endswith("mmap.weight")))
+
+    assert [name for name, _tensor in weights] == ["transformer.ordinary.weight"]
+    assert materialized == ["ordinary.weight"]
+
+
 def test_safetensors_directory_source_selects_model_file_from_package_root(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1336,6 +1430,44 @@ def test_rank_local_encoder_quantization_does_not_mark_dit_mmap_plan_online(monk
     assert planned_online_quantization == [False]
 
 
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_dlo_root_checkpoint_filters_the_mapped_source_key(tmp_path, monkeypatch, device):
+    save_file({"original.weight": torch.ones(2, 2), "vae.weight": torch.zeros(2, 2)}, tmp_path / "model.safetensors")
+
+    class RootModel(_DummyPipelineModel):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+
+        @staticmethod
+        def _remap_ckpt_key(name):
+            return name.replace("original.", "transformer.")
+
+        def load_weights(self, weights):
+            ordinary = dict(weights)
+            assert list(ordinary) == ["vae.weight"]
+            return super().load_weights(ordinary.items())
+
+    model = RootModel(source_prefix="")
+    model.transformer.to(device)
+    model.weights_sources = [DiffusersPipelineLoader.ComponentSource(str(tmp_path), None, None)]
+    config = _loader_config(
+        model=str(tmp_path),
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config=None,
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=False,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_args, **_kwargs: model)
+    assert loader.load_model(load_device="cpu") is model
+    plan = loader.take_host_weight_plan()
+    assert plan is not None
+    assert plan.bindings["transformer.weight"].checkpoint_key == "original.weight"
+    torch.testing.assert_close(model.vae.weight, torch.zeros(2, 2))
+
+
 def test_dlo_plan_loads_component_sources_outside_planned_dit(monkeypatch):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
 
@@ -1380,8 +1512,8 @@ def test_dlo_plan_loads_component_sources_outside_planned_dit(monkeypatch):
     )
     requested_prefixes: list[str] = []
 
-    def get_weights(source, model=None):
-        del model
+    def get_weights(source, model=None, weight_name_filter=None):
+        assert weight_name_filter is None
         requested_prefixes.append(source.prefix)
         yield source.prefix + "weight", torch.ones(2, 2)
 
@@ -3640,11 +3772,11 @@ def test_one_shot_encoder_joins_the_mmap_plan_only_with_a_served_backing(
     model = Pipeline()
     requested_prefixes: list[str] = []
 
-    def get_weights(source, model=None):
+    get_weights_iterator = loader._get_weights_iterator
+
+    def get_weights(source, **kwargs):
         requested_prefixes.append(source.prefix)
-        with safe_open(Path(source.model_or_path) / "model.safetensors", framework="pt", device="cpu") as handle:
-            for key in handle.keys():
-                yield source.prefix + key, handle.get_tensor(key)
+        return get_weights_iterator(source, **kwargs)
 
     loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
     loader._get_weights_iterator = get_weights  # type: ignore[method-assign]
@@ -3918,6 +4050,17 @@ def test_meta_component_outside_a_partial_plan_is_rejected():
     assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == ["encoder"]
     encoder.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
     assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == []
+
+
+def test_root_plan_must_bind_every_meta_tensor():
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _meta_components_outside_plan
+
+    component = nn.Linear(2, 2, bias=False, device="meta")
+    component.register_buffer("scale", torch.empty(2, device="meta"))
+    plan = SimpleNamespace(planned_source_prefixes=frozenset({""}), bindings={"transformer.weight": object()})
+    assert _meta_components_outside_plan(plan, (("transformer", component),)) == ["transformer"]
+    plan.bindings["transformer.scale"] = object()
+    assert _meta_components_outside_plan(plan, (("transformer", component),)) == []
 
 
 def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path: Path):

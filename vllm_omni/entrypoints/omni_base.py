@@ -8,13 +8,14 @@ import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
 
 import huggingface_hub
 import vllm.envs as envs
 from omegaconf import OmegaConf
 from vllm.config.profiler import validate_profile_iteration_bounds
-from vllm.exceptions import RetryableRequestError
+from vllm.exceptions import GracefulHTTPError, RetryableRequestError
 from vllm.logger import init_logger
 from vllm.transformers_utils.repo_utils import file_or_path_exists
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
@@ -317,18 +318,20 @@ class OmniBase(PDDisaggregationMixin):
             return True
         return False
 
-    def _live_replica_count(self, pool: StagePool) -> int:
-        """Number of replicas in ``pool`` that are neither evicted nor dead.
-
-        A dead replica is evicted from its pool (slot set to ``None`` in
-        ``StagePool.clients``); a replica that died but has not been evicted
-        yet still carries an ``engine_dead`` flag. Both are excluded.
-        """
-        return sum(1 for client in pool.clients if not self._replica_is_dead(client))
-
-    def _stage_has_no_live_replica(self, pool: StagePool) -> bool:
-        """True when a non-empty stage pool has lost all of its replicas."""
-        return len(pool.clients) > 0 and self._live_replica_count(pool) == 0
+    def _check_stage_health(self, pool: StagePool) -> None:
+        """Probe a single snapshot so a recovery cannot mix client generations."""
+        clients = tuple(pool.clients)
+        if not clients:
+            return  # A distributed head may start before its first registration.
+        healthy = {
+            index: client
+            for index, client in enumerate(clients)
+            if client is not None and not self._replica_is_dead(client)
+        }
+        if not healthy:
+            raise EngineDeadError(f"Stage-{pool.stage_id} has no live replica")
+        if not self.engine.has_healthy_route(pool.stage_id, healthy):
+            raise EngineDeadError(f"Stage-{pool.stage_id} has no healthy route")
 
     @property
     def is_running(self) -> bool:
@@ -355,8 +358,7 @@ class OmniBase(PDDisaggregationMixin):
         if pools is None:
             return
         for pool in pools:
-            if self._stage_has_no_live_replica(pool):
-                raise EngineDeadError(f"Stage-{pool.stage_id} has no live replica")
+            self._check_stage_health(pool)
 
     def resolve_sampling_params_list(
         self,
@@ -582,6 +584,8 @@ class OmniBase(PDDisaggregationMixin):
         """Raise the exception for a non-fatal, request-scoped error message."""
         if msg.mm_cache_miss_hashes and msg.status_code == 503 and msg.error_type == "ServiceUnavailableError":
             raise RetryableRequestError(msg.error)
+        if msg.status_code == HTTPStatus.SERVICE_UNAVAILABLE and msg.error_type == "StageUnavailableError":
+            raise GracefulHTTPError(msg.error, HTTPStatus.SERVICE_UNAVAILABLE)
         raise_client_error_or(
             msg.error,
             status_code=msg.status_code,

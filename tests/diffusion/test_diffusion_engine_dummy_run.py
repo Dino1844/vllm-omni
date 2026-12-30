@@ -19,9 +19,10 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-@pytest.mark.parametrize("model_class_name", ["DreamZeroPipeline", "LingBotWorldCausalDMDPipeline"])
-def test_observation_conditioned_startup_skips_generic_warmup(model_class_name: str) -> None:
-    """Observation-conditioned pipelines must not receive generic text requests."""
+@pytest.mark.parametrize(
+    "model_class_name", ["DreamZeroPipeline", "LingBotWorldCausalDMDPipeline", "HunyuanImage3ForCausalMM"]
+)
+def test_wave_startup_respects_generic_warmup_skip(model_class_name: str) -> None:
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig.__new__(OmniDiffusionConfig)
     engine.od_config.model_class_name = model_class_name
@@ -38,10 +39,7 @@ def test_observation_conditioned_startup_skips_generic_warmup(model_class_name: 
 
 
 @pytest.mark.parametrize("step_execution", [False, True])
-def test_dummy_run_uses_enough_steps_for_execution_mode(
-    monkeypatch: pytest.MonkeyPatch,
-    step_execution: bool,
-) -> None:
+def test_dummy_run_uses_enough_steps_for_execution_mode(step_execution: bool) -> None:
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.od_config = type(
         "Config",
@@ -51,15 +49,6 @@ def test_dummy_run_uses_enough_steps_for_execution_mode(
     engine.step_execution = step_execution
     engine.pre_process_func = None
     captured_requests = []
-
-    monkeypatch.setattr(
-        "vllm_omni.diffusion.diffusion_engine.supports_multimodal_input",
-        lambda od_config: (False, False),
-    )
-    monkeypatch.setattr(
-        "vllm_omni.diffusion.diffusion_engine.get_dummy_run_num_frames",
-        lambda model_class_name, supports_audio_input: 1,
-    )
 
     def run_request(request):
         captured_requests.append(request)
@@ -261,13 +250,11 @@ def test_dense_mode_does_not_build_kv_profile_request() -> None:
     engine._make_dummy_request.assert_not_called()
 
 
-def test_explicit_profile_frames_preserve_warmup_skip(monkeypatch):
+def test_explicit_profile_frames_preserve_warmup_skip():
     engine = object.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig.__new__(OmniDiffusionConfig)
     engine.od_config.model_class_name = "HunyuanImage3ForCausalMM"
-    monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.supports_multimodal_input", lambda _: (True, False))
-    monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.image_color_format", lambda _: "RGB")
-    monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.get_dummy_run_num_frames", lambda *_: 0)
+    engine.od_config.diffusion_load_format = "default"
     kwargs = dict(height=1024, width=1024, guidance_scale=5.0, num_image_inputs=3)
 
     assert engine._make_dummy_request(**kwargs) is None
@@ -279,12 +266,12 @@ def test_explicit_profile_frames_preserve_warmup_skip(monkeypatch):
     assert len(request.prompt["multi_modal_data"]["image"]) == 3
 
 
-def test_dummy_request_disables_attention_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dummy_request_disables_attention_schedule() -> None:
     """Warmup and KV-profile requests run a fixed short step count, so they opt out of the service schedule."""
     engine = object.__new__(DiffusionEngine)
     engine.od_config = OmniDiffusionConfig.__new__(OmniDiffusionConfig)
     engine.od_config.model_class_name = "mock_model"
-    monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.supports_multimodal_input", lambda _: (False, False))
+    engine.od_config.diffusion_load_format = "default"
 
     request = engine._make_dummy_request(height=64, width=64, guidance_scale=1.0, num_frames=1)
 
@@ -458,3 +445,68 @@ def test_explicit_strategy_warmup_restores_serving_policy(failure):
     else:
         assert engine.warmup_attention_strategy([object()]) == status
     assert events == [True, False]
+
+
+def _replica_warmup_engine(model_name, custom_pipeline=None):
+    from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP
+
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(
+        model_class_name=model_name,
+        diffusion_load_format="default",
+        custom_pipeline_args={"pipeline_class": custom_pipeline} if custom_pipeline is not None else None,
+    )
+    engine.bootstrap_spec = BOOTSTRAP
+    engine.executor = Mock()
+    engine.close = Mock()
+    engine.pre_process_func = Mock(side_effect=lambda request: request)
+    return engine
+
+
+@pytest.mark.parametrize("frames,image", [(5, True), (3, False)])
+def test_cross_engine_warmup_respects_model_input_policy(frames, image):
+    class CustomPipeline:
+        dummy_run_num_frames = frames
+        support_image_input = image
+        color_format = "L"
+
+    engine = _replica_warmup_engine("QwenImagePipeline", CustomPipeline)
+    engine.run_startup_warmup()
+    call = engine.executor.collective_rpc.call_args
+    assert call.args == ("run_replica_warmup",)
+    assert call.kwargs["timeout"] == engine.bootstrap_spec.startup_timeout_s
+    (req,) = call.kwargs["args"]
+    assert req.sampling_params.num_frames == frames
+    assert ("image" in req.prompt.get("multi_modal_data", {})) == image
+    if image:
+        assert req.prompt["multi_modal_data"]["image"].mode == "L"
+
+
+@pytest.mark.parametrize("custom", [True, False])
+def test_cross_engine_rejects_skipped_warmup_without_an_explicit_replacement(custom):
+    class SkipGeneric:
+        dummy_run_num_frames = 0
+
+    engine = (
+        _replica_warmup_engine("QwenImagePipeline", SkipGeneric)
+        if custom
+        else _replica_warmup_engine("DreamZeroPipeline")
+    )
+    with pytest.raises(RuntimeError, match="requires a real forward"):
+        engine.run_startup_warmup()
+    engine.executor.collective_rpc.assert_not_called()
+    engine.pre_process_func.assert_not_called()
+    engine.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("model_name", ["HunyuanImage3ForCausalMM", "QwenImagePipeline"])
+def test_cross_engine_warmup_uses_declared_inputs(model_name):
+    engine = _replica_warmup_engine(model_name)
+    engine.run_startup_warmup()
+    (request,) = engine.executor.collective_rpc.call_args.kwargs["args"]
+    engine.pre_process_func.assert_called_once_with(request)
+    assert request.is_dummy_run()
+    assert "multi_modal_data" not in request.prompt
+    assert request.sampling_params.num_frames == 1
+    assert request.sampling_params.num_inference_steps == 2
+    engine.close.assert_not_called()

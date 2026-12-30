@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ from vllm_omni.diffusion.models.diffusers_adapter.pipeline_utils import resolve_
 from vllm_omni.diffusion.registry import DiffusionModelRegistry
 
 
-def supports_multimodal_input(od_config: OmniDiffusionConfig) -> tuple[bool, bool]:
+def supports_multimodal_input(od_config: OmniDiffusionConfig, *, pipeline_cls: type | None = None) -> tuple[bool, bool]:
     if (
-        od_config.diffusion_load_format == "diffusers"
+        pipeline_cls is None
+        and od_config.diffusion_load_format == "diffusers"
         and (pipe_cls := resolve_diffusers_pipeline_class(od_config)) is not None
     ):
         signature = inspect.signature(pipe_cls.__call__)
@@ -23,18 +24,14 @@ def supports_multimodal_input(od_config: OmniDiffusionConfig) -> tuple[bool, boo
         )  # ref. LTX-2 format
         return support_image_input, support_audio_input
 
-    supports_image_input = False
-    supports_audio_input = False
-
-    model_cls = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
-    if model_cls is not None:
-        supports_image_input = bool(getattr(model_cls, "support_image_input", False))
-        supports_audio_input = bool(getattr(model_cls, "support_audio_input", False))
-    return supports_image_input, supports_audio_input
+    model_cls = pipeline_cls or DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)
+    return bool(getattr(model_cls, "support_image_input", False)), bool(
+        getattr(model_cls, "support_audio_input", False)
+    )
 
 
-def image_color_format(model_class_name: str) -> str:
-    model_cls = DiffusionModelRegistry._try_load_model_cls(model_class_name)
+def image_color_format(model_class_name: str, *, pipeline_cls: type | None = None) -> str:
+    model_cls = pipeline_cls or DiffusionModelRegistry._try_load_model_cls(model_class_name)
     return getattr(model_cls, "color_format", "RGB")
 
 
@@ -55,13 +52,15 @@ def get_diffusion_output_type(model_class_name: str | None) -> str:
     return "image"
 
 
-def get_dummy_run_num_frames(model_class_name: str, supports_audio_input: bool) -> int:
+def get_dummy_run_num_frames(
+    model_class_name: str, supports_audio_input: bool, *, pipeline_cls: type | None = None
+) -> int:
     """Get num_frames for the dummy warmup run. Returns 0 to skip warmup."""
 
-    model_cls = DiffusionModelRegistry._try_load_model_cls(model_class_name)
+    model_cls = pipeline_cls or DiffusionModelRegistry._try_load_model_cls(model_class_name)
     if model_cls is not None and hasattr(model_cls, "dummy_run_num_frames"):
         return int(getattr(model_cls, "dummy_run_num_frames"))
-    return 2 if supports_audio_input or supports_audio_output(model_class_name) else 1
+    return 2 if supports_audio_input or getattr(model_cls, "support_audio_output", False) else 1
 
 
 def get_dummy_run_num_image_inputs(model_class_name: str) -> int:

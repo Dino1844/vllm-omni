@@ -269,24 +269,28 @@ def test_is_shared_checkpoint_name(adapter):
 
 
 @pytest.mark.parametrize("suffix", ["weight", "bias"])
-def test_private_load_filters_fused_shared_mlp(adapter, suffix):
+def test_private_load_filters_fused_shared_mlp(adapter, suffix, tmp_path):
+    from safetensors.torch import save_file
+
     loader_cls = load_class_methods(
         "vllm_omni/diffusion/model_loader/diffusers_loader.py",
         "DiffusersPipelineLoader",
-        ["load_weights"],
-        {"time": time, "logger": Mock()},
+        ["load_weights", "get_all_weights", "_get_weights_iterator"],
+        {"time": time, "logger": Mock(), "_natural_sort_key": str},
     )
     shared = f"model.layers.0.mlp.shared_mlp.gate_up_proj.{suffix}"
     checkpoint_key = f"model.layers.0.mlp.shared_mlp.gate_and_up_proj.{suffix}"
     private = "model.final_layer.weight"
     private_tensor = torch.tensor([7.0])
+    checkpoint = tmp_path / "weights.safetensors"
+    save_file({checkpoint_key: torch.ones(1), private: private_tensor}, checkpoint)
     model = Mock()
     model.named_parameters.return_value = []
 
     def load_weights(weights):
         received = dict(weights)
         assert set(received) == {private}
-        assert received[private] is private_tensor
+        torch.testing.assert_close(received[private], private_tensor)
         return {private}
 
     model.load_weights.side_effect = load_weights
@@ -294,7 +298,12 @@ def test_private_load_filters_fused_shared_mlp(adapter, suffix):
     loader.od_config = SimpleNamespace(lora_application="runtime")
     loader.counter_before_loading_weights = time.perf_counter()
     loader._get_expected_parameter_names = Mock(return_value={shared, private})
-    loader.get_all_weights = Mock(return_value=iter([(checkpoint_key, torch.ones(1)), (private, private_tensor)]))
+    # The filter runs inside the iterator before a shared tensor is fetched.
+    loader.load_config = SimpleNamespace(safetensors_load_strategy=None)
+    loader._get_weight_sources = Mock(return_value=[SimpleNamespace(prefix="", weight_name_patterns=None)])
+    loader._get_checkpoint_adapter = Mock(return_value=None)
+    loader.prepare_source = Mock(return_value=(str(tmp_path), [str(checkpoint)], True))
+    loader._notify_weight_source_resolved = Mock()
     loader.load_weights(
         model, planned_weights=[shared], disallow_weights=[shared], weight_name_filter=adapter.is_shared_checkpoint_name
     )

@@ -127,6 +127,85 @@ def _fuse_rows(slices: Sequence[torch.Tensor]) -> torch.Tensor:
     return torch.cat(tuple(slices), dim=0)
 
 
+def _cast_dense_weight(tensor: torch.Tensor, *, dtype: torch.dtype) -> torch.Tensor:
+    if tensor.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        raise ValueError(f"unsupported dense checkpoint dtype {tensor.dtype}")
+    return tensor.to(dtype=dtype)
+
+
+def _pack_dense_qkv(slices: Sequence[torch.Tensor], *, dtype: torch.dtype) -> torch.Tensor:
+    return _fuse_rows([_cast_dense_weight(tensor, dtype=dtype) for tensor in slices])
+
+
+class _DenseDiTAdapter:
+    """TP1 copies and equal-width QKV projections in Qwen-Image and Wan."""
+
+    def __init__(self, dits: dict[str, nn.Module]) -> None:
+        self.dits = dits
+
+    def policy_for(self, runtime_name: str, target: torch.Tensor) -> DirectMmapTensorPolicy | None:
+        root, _, local_name = runtime_name.partition(".")
+        dit = self.dits.get(root)
+        if dit is None or target.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            return None
+        projection, _, field = local_name.rpartition(".")
+        sources = dit.packed_modules_mapping.get(projection.rsplit(".", 1)[-1])
+        if sources is not None and field in ("weight", "bias"):
+            # Each source must have the right width. Checking the final
+            # concatenation alone would accept a shifted Q/K boundary.
+            rows, rest = divmod(target.shape[0], len(sources))
+            if rest:
+                raise ValueError(f"Invalid packed projection shape for {runtime_name}")
+            return DirectMmapTensorPolicy(
+                allow_custom_loader=True,
+                fused_sources=tuple(sources),
+                expected_shapes=((rows, *target.shape[1:]),) * len(sources),
+                fuse=partial(_pack_dense_qkv, dtype=target.dtype),
+            )
+        return DirectMmapTensorPolicy(
+            allow_custom_loader=True,
+            transform=partial(_cast_dense_weight, dtype=target.dtype),
+        )
+
+
+def get_dense_dit_mmap_adapter(
+    pipeline: nn.Module, dit_modules: Sequence[tuple[str, nn.Module]]
+) -> DirectMmapAdapter | None:
+    """Opt in only the dense pipelines whose ordinary loaders use these mappings."""
+    if not dit_modules or not all(callable(getattr(dit, "map_checkpoint_weight_name", None)) for _, dit in dit_modules):
+        return None
+
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
+    from vllm_omni.diffusion.models.qwen_image.qwen_image_transformer import QwenImageTransformer2DModel
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanTransformer3DModel
+
+    expected = {QwenImagePipeline: QwenImageTransformer2DModel, Wan22Pipeline: WanTransformer3DModel}.get(
+        type(pipeline)
+    )
+    if expected is None or any(type(dit) is not expected for _, dit in dit_modules):
+        return None
+    config = pipeline.od_config
+    if (
+        getattr(config, "quantization_config", None) is not None
+        or getattr(config.parallel_config, "pipeline_parallel_size", 1) != 1
+        or getattr(config, "lora_path", None)
+    ):
+        return None
+    for _, dit in dit_modules:
+        for module in dit.modules():
+            # Wan's optional VSA gates require its ordinary loader to decide
+            # which modules to keep. Offline quantizers also own post-load work.
+            method = getattr(module, "quant_method", None)
+            if getattr(module, "to_gate_compress", None) is not None or (
+                method is not None and type(method) is not UnquantizedLinearMethod
+            ):
+                return None
+    return _DenseDiTAdapter(dict(dit_modules))
+
+
 class _Cosmos3DirectMmapAdapter:
     """Preserve Cosmos3's existing TP1 direct-mmap load contract."""
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -288,6 +288,15 @@ def _make_runner(cache_backend, cache_backend_name: str | None, enable_cache_dit
     )
     runner._kv_prefetch_enabled = False
     return runner
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_cross_engine_requires_root_hooks_before_forward():
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.od_config.parallel_config.diffusion_dp_mode = "cross_engine"
+    with pytest.raises(RuntimeError, match="before root hook installation"):
+        runner.execute_model(_make_request())
 
 
 @pytest.mark.core_model
@@ -1308,6 +1317,29 @@ def test_execute_model_accepts_bare_diffusion_output_from_single_request_pipelin
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("independent", "rank", "expected_peak"),
+    [(False, 0, 64.0), (False, 1, 0.0), (True, 0, 0.0), (True, 1, 0.0)],
+)
+def test_request_peak_memory_requires_an_exclusive_measurement(monkeypatch, independent, rank, expected_peak):
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    runner.dp_forward = Mock() if independent else None
+    reset = Mock()
+    sample = Mock(return_value=64.0)
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(model_runner_module.current_omni_platform, "reset_peak_memory_stats", reset)
+    monkeypatch.setattr(runner, "_sample_peak_memory_mb", sample)
+
+    output = runner.execute_model(_make_request())
+
+    assert output.peak_memory_mb == expected_peak
+    assert reset.call_count == sample.call_count == int(expected_peak > 0)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_profile_run_executes_forward_without_scheduler_kv_validation(monkeypatch):
     runner = _make_runner(cache_backend=None, cache_backend_name="none")
     request = _make_request()
@@ -1913,6 +1945,35 @@ def test_vllm_set_forward_context_implementation(monkeypatch):
             ),
         ),
     ], ERROR_MESSAGE
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_independent_cancellation_stops_before_private_module_hooks():
+    from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
+    from vllm_omni.diffusion.data import DiffusionRequestAbortedError
+
+    runner = _make_runner(cache_backend=None, cache_backend_name="none")
+    pipeline = runner.pipeline
+    pipeline.transformer = torch.nn.Identity()
+    pipeline.text_encoder = torch.nn.Identity()
+    started = []
+    for module in (pipeline.text_encoder, pipeline.transformer):
+        module.register_forward_pre_hook(lambda mod, _: started.append(mod))
+
+    registry = RequestCancellationRegistry()
+    try:
+        with request_cancellation_scope([registry.create("req")], independent_dp=True):
+            with ExitStack() as guards:
+                runner._install_private_cancellation_hooks([pipeline.text_encoder], guards)
+                registry.cancel(["req"])
+                with pytest.raises(DiffusionRequestAbortedError):
+                    pipeline.text_encoder(1)
+                pipeline.transformer(1)
+            pipeline.text_encoder(1)
+        assert started == [pipeline.transformer, pipeline.text_encoder]
+    finally:
+        registry.close()
 
 
 @pytest.mark.core_model

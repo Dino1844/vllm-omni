@@ -79,6 +79,7 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
     check_scheduler_sigmas,
+    denoise_loop,
     get_forward_context,
     get_paged_kv_computed_tokens,
     is_forward_context_available,
@@ -1760,6 +1761,8 @@ class HunYuanSparseMoeBlock(nn.Module):
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
+            # Non-EP replicas own the complete expert set locally.
+            dp_size=None if enable_expert_parallel else 1,
             pcp_size=None if enable_expert_parallel else 1,
         )
         self.make_token_layout = getattr(self.experts, "make_token_layout", None)
@@ -2202,6 +2205,7 @@ class HunyuanImagePostprocessor(nn.Module):
 
 
 class HunyuanImage3Model(nn.Module):
+    _layerwise_offload_blocks_attrs = ["layers"]
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
         block_forward_patterns={
             "layers": ForwardPattern.Pattern_4,
@@ -3427,7 +3431,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             tc_prev_pred = None
             tc_cnt = 0
 
-        with self.progress_bar(total=num_inference_steps) as progress_bar, _clear_denoise_progress_on_exit():
+        with (
+            self.progress_bar(total=num_inference_steps) as progress_bar,
+            _clear_denoise_progress_on_exit(),
+            denoise_loop(enabled=tea_cache_config is None and callback_on_step_end is None),
+        ):
             for i, t in enumerate(timesteps):
                 if scheduled_total is None:
                     set_forward_context_denoise_step_idx(i)

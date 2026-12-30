@@ -103,6 +103,7 @@ async def test_segment_boundary_on_one_stage_does_not_build_metrics_on_another()
 
     talker_pool = _RecordingPool()
     orchestrator = object.__new__(Orchestrator)
+    orchestrator._failing_coupled_requests = set()
     orchestrator.request_states = {req_state.request_id: req_state}
     orchestrator.stage_pools = [_RecordingPool(), talker_pool]
 

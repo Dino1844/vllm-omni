@@ -25,7 +25,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 
-from .block_discovery import get_blocks_from_dit
+from .block_discovery import get_blocks_from_dit, get_submodule_groups
 from .component_utils import get_encoder_block_groups, validate_on_demand_component
 from .config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT, OffloadStrategy, validate_disk_backing
 from .module_collector import ModuleDiscovery
@@ -230,7 +230,7 @@ def _resolve_dit_children(
     dit_path: str,
     stack: BlockStack,
     declaration: OffloadPlan | None,
-    dit_module_ids: set[int],
+    separately_placed_module_ids: set[int],
     *,
     one_shot: bool,
     backing: BackingKind,
@@ -258,7 +258,7 @@ def _resolve_dit_children(
         if declared_attr is None and _module_size_mb(module) <= _NESTED_OFFLOAD_THRESHOLD_MB:
             continue
         path = f"{dit_path}.{name}"
-        if id(module) in dit_module_ids:
+        if id(module) in separately_placed_module_ids:
             # Its own component owns this submodule; the parent must not place it.
             children.append(
                 ResolvedComponent(
@@ -394,6 +394,70 @@ def _resolve_encoder_stacks(
     return tuple(BlockStack(blocks=tuple(blocks)) for blocks in groups)
 
 
+def _resolve_block_caches(
+    pipeline: nn.Module,
+    declaration: OffloadPlan | None,
+    dits: list[ResolvedComponent],
+    other_components: list[ResolvedComponent],
+    strategy: OffloadStrategy,
+) -> dict[nn.Module, set[nn.Module]]:
+    """Find the transfer units that reference each declared cache or its children."""
+    if declaration is None or not declaration.shared_block_caches:
+        return {}
+    owners: dict[nn.Module, str] = {}
+    units = {pipeline}
+    for dit in dits:
+        paths = declaration.shared_block_caches.get(dit.path)
+        if not paths:
+            continue
+        units.add(dit.module)
+        for stack in dit.stacks:
+            units.update(stack.blocks)
+            if strategy is OffloadStrategy.SUBMODULE:
+                for group in get_submodule_groups(stack.streaming):
+                    units.update(group)
+            for path in paths:
+                if not path:
+                    raise ValueError("A shared block cache must be a named submodule")
+                for block in stack.blocks:
+                    try:
+                        cache = block.get_submodule(path)
+                    except AttributeError as exc:
+                        # Pipeline-parallel placeholders have no local state.
+                        if next(block.parameters(), None) is None and next(block.buffers(), None) is None:
+                            continue
+                        raise ValueError(f"Shared block cache {path!r} not found in {dit.path!r}") from exc
+                    if cache not in owners:
+                        for module in cache.modules():
+                            owners.setdefault(module, dit.path)
+
+    # A cache cannot be made resident for one DiT while another component
+    # independently moves it to CPU or takes ownership of it.
+    if not owners:
+        return {}
+    children = [child for dit in dits for child in dit.children]
+    for component in (*dits, *children, *other_components):
+        for module in component.module.modules():
+            if module in owners and owners[module] != component.path:
+                raise ValueError(f"Shared block cache crosses component ownership at {component.path!r}")
+
+    # An alias can appear under another name, in a sibling hook, or outside
+    # the block stack. Stop at each boundary to count only direct readers.
+    users: dict[nn.Module, set[nn.Module]] = {module: set() for module in owners}
+    for unit in units:
+        pending = [unit]
+        seen: set[nn.Module] = set()
+        while pending:
+            module = pending.pop()
+            if module in seen:
+                continue
+            seen.add(module)
+            if module in users:
+                users[module].add(unit)
+            pending.extend(child for child in module.children() if child not in units)
+    return users
+
+
 def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> ResolvedOffloadPlan:
     """Resolve and validate one pipeline's offload topology.
 
@@ -448,7 +512,9 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
     vaes: list[ResolvedComponent] = []
     residents: list[ResolvedComponent] = []
 
-    dit_module_ids = {id(module) for module in modules.dits}
+    # A resident component has its own placement path too. Excluding it from
+    # nested discovery prevents a parent DiT ring from claiming the module.
+    separately_placed_module_ids = {id(module) for module in (*modules.dits, *modules.resident_modules)}
     for path, module in zip(modules.dit_names, modules.dits):
         one_shot, backing, backing_fallback_reason = _resolve_component_backing(
             component_type=DIT_COMPONENT,
@@ -470,7 +536,7 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
                     path,
                     stacks[0],
                     declaration,
-                    dit_module_ids,
+                    separately_placed_module_ids,
                     one_shot=one_shot,
                     backing=backing,
                     backing_fallback_reason=backing_fallback_reason,
@@ -569,7 +635,8 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
                 raise ValueError(f"Independent root not found: {path!r}") from exc
             if any(id(child) in block_ids for child in root.modules()):
                 raise ValueError("A whole block cannot be independently managed")
-    inventory = OffloadTensorInventory.resolve(pipeline, independent)
+    caches = _resolve_block_caches(pipeline, declaration, dits, encoders + vaes + residents, config.strategy)
+    inventory = OffloadTensorInventory.resolve(pipeline, independent, caches)
     retain = declaration is not None and declaration.retain_resident_storage
     if retain and (not independent or config.dlo_resident_layers <= 0):
         raise ValueError("Retained cores need CPU staging and positive residency")

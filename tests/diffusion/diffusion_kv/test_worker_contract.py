@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.diffusion.distributed.dp_group_helpers import make_mp_executor
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import (
@@ -62,12 +63,7 @@ def make_scheduler_output(*new_reqs: NewRequestData) -> DiffusionSchedulerOutput
 
 
 def make_executor() -> tuple[MultiprocDiffusionExecutor, list[tuple]]:
-    executor = object.__new__(MultiprocDiffusionExecutor)
-    executor.od_config = SimpleNamespace(
-        enable_distributed_layerwise_offload=False,
-        dlo_use_allgather=True,
-    )
-    executor._ensure_open = lambda: None
+    executor = make_mp_executor()
     calls: list[tuple] = []
 
     def collective_rpc(method, *, args, unique_reply_rank, exec_all_ranks, timeout=None):

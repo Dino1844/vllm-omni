@@ -247,6 +247,14 @@ coverage, shape, dtype, topology, or loader-callback compatibility cannot be
 proven, it runs the ordinary model loader instead. DLO consumes that result and
 does not make a second checkpoint-compatibility decision.
 
+For unquantized Qwen-Image and Wan2.2 at TP1, multi-rank DiT AllGather
+can read the original Diffusers safetensors directly. Startup packs Q/K/V
+and converts floating-point precision one block at a time. The ranks share
+read-only file pages during packing and retain their own weight shards.
+Both `wave` and `cross_engine` use this path. No converted checkpoint is
+required. See [host memory at startup](../parallelism/overview.md#host-memory-at-startup)
+for the budget and fallback rules.
+
 The shared-mmap optimization in this phase is supported only with TP1. TP
 greater than one falls back before model mutation to ordinary TP-aware loading.
 DLO may still consume those TP-local tensors, but this is a compatibility path:
@@ -484,11 +492,71 @@ undeclared auxiliary components remain resident.
 
 ## Data-parallel concurrency
 
-With `data_parallel_size > 1` and AllGather enabled, the scheduler can process
+By default, with `data_parallel_size > 1` and AllGather enabled, the scheduler can process
 up to `dp_size` requests per denoising step. Concurrent requests must resolve
 to the same denoise schedule, so every request must provide the same explicit
 `num_inference_steps`. Pipeline defaults are rejected because different request
 modes can resolve the same `None` value to different schedules.
+
+### Independent requests on one host
+
+The default `wave` mode groups compatible requests in one engine.
+With `cross_engine`, the stage pool routes to one engine per GPU and
+engines in each group share DLO weights. The stage launcher starts
+`num_replicas` independent groups of `data_parallel_size` engines each.
+
+This example is a stage fragment for two GPUs sharing DiT weights.
+
+```yaml
+devices: "0,1"
+parallel_config:
+  data_parallel_size: 2
+  diffusion_dp_mode: cross_engine
+enforce_eager: true
+max_num_seqs: 1
+step_execution: false
+diffusion_offload_config:
+  mode: layer
+  components: [dit]
+  layer_options:
+    dit:
+      weight_transfer: allgather
+```
+
+For a complete model on each GPU, use ordinary stage replicas.
+With the Python API, pass `diffusion_dp_mode` alongside `data_parallel_size`
+when constructing `AsyncOmni`.
+
+Requests can differ in step count, resolution and guidance scale. Once a
+short request finishes, its replica can accept another while a long
+request is still running. Shared weights still require transfers on every
+GPU, including idle GPUs. Different arrival times can require extra
+transfers even for otherwise identical requests. Keep `wave` available
+for workloads dominated by compatible batches.
+
+Each engine has a single running request and skips the batch admission
+delay. The `request_batch_max_wait_ms` setting has no effect on shared
+transfers. An idle GPU assists immediately.
+
+Independent execution currently requires local multiprocessing, eager
+request execution, and one GPU per replica. Keep TP, SP, CFG, PP, text
+encoder TP and VAE parallel sizes at one. Use `QwenImagePipeline` or a
+`Wan22Pipeline` such as Wan 2.1 T2V. Each active DiT needs a separate
+ring with at least two streamed blocks. Dual-DiT operation is experimental.
+Startup fails if warmup misses either role on either DiT.
+
+Leave denoising caches disabled. The built-in Wan and Qwen-Image
+pipelines do not support `cache_backend: step_cache`. The engine rejects
+this combination before launching workers. Block skipping remains unsupported.
+
+**Migrating an earlier cross-engine configuration.** If both the text
+encoder and DiT used AllGather, set `layer_options.text_encoder.weight_transfer`
+to `rank-local` or remove `text_encoder` from `components`. A configuration
+with only encoder AllGather fails at startup.
+
+DLO AllGather cannot be combined with HSDP or expert parallelism in
+`cross_engine` mode. See [independent requests](../parallelism/overview.md#independent-requests-on-one-host)
+for the common restrictions and failure behavior.
 
 ## Limitations
 
@@ -521,7 +589,9 @@ modes can resolve the same `None` value to different schedules.
   encoder group's first block, which the backend has already served and
   released, so the next pass would run on released placeholders. Send a single
   prompt (one window), or keep the text encoder off the offload components.
-- DP concurrency requires an explicit, identical inference-step count.
+- In the default `wave` mode, concurrent DP requests must specify the same
+  inference-step count. In `cross_engine` mode, one request can finish and
+  another can start while a peer is still denoising.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a
 normalized HWR producer is a follow-up design in

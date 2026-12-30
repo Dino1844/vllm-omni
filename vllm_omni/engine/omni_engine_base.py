@@ -14,7 +14,7 @@ import uuid
 import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import janus
 from vllm import envs as vllm_envs
@@ -70,6 +70,9 @@ from vllm_omni.inputs.data import OmniSamplingParams
 from vllm_omni.inputs.preprocess import build_omni_renderer
 from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.cohort_controller import DiffusionCohortController
 
 logger = init_logger(__name__)
 
@@ -161,6 +164,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    cohort_controller: DiffusionCohortController | None = None
 
     def __init__(
         self,
@@ -448,6 +452,18 @@ class OmniEngineBase:
             )
         return self._diffusion_od_config_view
 
+    def validate_control(self, method: str, stage_ids: Sequence[int] | None = None) -> None:
+        """Check control requests before the frontend changes admission or pause state."""
+        if self.cohort_controller is not None:
+            self.cohort_controller.validate_control(method, stage_ids)
+
+    def has_healthy_route(self, stage_id: int, healthy: Mapping[int, StageClient]) -> bool:
+        """An independent replica can serve alone. Coupled replicas must serve together."""
+        controller = self.cohort_controller
+        if controller is not None and controller.owns_stage(stage_id):
+            return controller.has_healthy_group(stage_id, healthy)
+        return bool(healthy)
+
     def _validate_single_stage_choice(self, stage_id: int, stage_configs: Sequence[StageConfigType]) -> None:
         """Reject a `stage_id` that is not a stage of the resolved pipeline."""
         if is_frontend_only(stage_id):
@@ -545,6 +561,8 @@ class OmniEngineBase:
             pd_config = self._detect_pd_config()
 
             membership_controller = self._runtime.create_membership_controller()
+            cohort_controller = self._runtime.create_cohort_controller()
+            self.cohort_controller = cohort_controller
 
             orchestrator = self._create_orchestrator(
                 request_async_queue=self.request_queue.async_q,
@@ -555,6 +573,7 @@ class OmniEngineBase:
                 async_chunk=self.async_chunk,
                 pd_config=pd_config,
                 membership_controller=membership_controller,
+                cohort_controller=cohort_controller,
                 running_counter=self._running_counter,
                 engines_waiting_counter=self._engines_waiting_counter,
                 transfer_emitter=self._transfer_emitter,
@@ -1049,14 +1068,17 @@ class OmniEngineBase:
                 logger.exception("[OmniEngine] Failed to close correlated RPC client")
 
         orchestrator_stopped = False
+        join_timeout = SHUTDOWN_JOIN_TIMEOUT_S
+        if self.cohort_controller is not None:
+            join_timeout = self._runtime.estimate_shutdown_timeout(join_timeout)
         try:
             if self.is_alive():
-                self.orchestrator_thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT_S)
+                self.orchestrator_thread.join(timeout=join_timeout)
             orchestrator_stopped = not self.is_alive()
             if not orchestrator_stopped:
                 logger.error(
                     "[OmniEngine] Orchestrator did not stop within %.1f seconds; continuing cleanup",
-                    SHUTDOWN_JOIN_TIMEOUT_S,
+                    join_timeout,
                 )
         except Exception:
             logger.exception("[OmniEngine] Failed to join Orchestrator thread")

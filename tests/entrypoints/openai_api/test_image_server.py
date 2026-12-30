@@ -24,6 +24,8 @@ from PIL import Image
 from pytest_mock import MockerFixture
 from vllm import SamplingParams
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+from vllm.exceptions import GracefulHTTPError
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -821,6 +823,21 @@ def test_generate_images_guardrail_error_returns_400(test_client, mock_async_dif
     )
     assert response.status_code == 400
     assert response.json()["detail"] == "Input was blocked by Cosmos3 guardrails."
+
+
+def test_generate_images_stage_fault_returns_503(test_client, mock_async_diffusion):
+    test_client.app.state.args.log_error_stack = False
+    init_exception_handler(test_client.app)
+
+    async def failed_generate(**kwargs):
+        raise GracefulHTTPError("coupled worker exited", HTTPStatus.SERVICE_UNAVAILABLE)
+        yield MockGenerationResult([])  # pragma: no cover
+
+    mock_async_diffusion.generate = failed_generate
+    response = test_client.post("/v1/images/generations", json={"prompt": "a cat", "size": "256x256"})
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["message"] == "coupled worker exited"
 
 
 def test_generate_images_async_omni_sampling_params(async_omni_test_client):

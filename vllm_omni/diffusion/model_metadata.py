@@ -54,6 +54,12 @@ class DiffusionModelMetadata:
     uses_model_fps_for_video_duration: bool = False
     native_transformer_config_path: str | None = None
     image_only_references: bool = False
+    # Dedicated DiT subfolders whose materialization can wait for the loader's
+    # binding plan. Other pipelines keep the full pre-spawn memory check.
+    deferred_dit_sources: tuple[str, ...] = ()
+    # The pipeline loads only a single unprefixed source at the model root.
+    # A sharing adapter, if present, filters those same checkpoint keys.
+    single_root_checkpoint: bool = False
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
@@ -106,6 +112,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=FLUX2_KLEIN_MAX_INPUT_IMAGES,
     ),
+    "QwenImagePipeline": DiffusionModelMetadata(deferred_dit_sources=("transformer",)),
     "QwenImageEditPlusPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=QWEN_IMAGE_EDIT_PLUS_MAX_INPUT_IMAGES,
@@ -117,6 +124,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         max_multimodal_image_inputs=QWEN_IMAGE_21_MAX_INPUT_IMAGES,
     ),
     "HunyuanImage3Pipeline": DiffusionModelMetadata(
+        single_root_checkpoint=True,
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=HUNYUAN_IMAGE3_MAX_INPUT_IMAGES,
     ),
@@ -219,6 +227,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
     ),
     "WanPipeline": DiffusionModelMetadata(
+        deferred_dit_sources=("transformer", "transformer_2"),
         attention_mask_free=True,
         final_output_type="video",
     ),

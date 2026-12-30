@@ -15,7 +15,7 @@ import pytest
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
-from tests.helpers.stage_metadata import stage_metadata_for_client
+from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for_client
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
 from vllm_omni.engine.orchestrator import (
     Orchestrator,
@@ -100,6 +100,7 @@ class FakePrewarmPool:
     """Single-replica pool double that binds requests only on submission."""
 
     stage_type = "llm"
+    is_stage_unavailable = False
     get_payload_sender_info = StagePool.get_payload_sender_info
 
     route_by_reference = False
@@ -232,6 +233,7 @@ async def test_async_prewarm_skips_outgoing_only_stage(payload_sender_info) -> N
     if payload_sender_info is not None:
         stage1.stage_client.get_payload_sender_info = MagicMock(return_value=payload_sender_info)
     orchestrator.stage_pools = [stage0, stage1, stage2]
+    orchestrator.stage_metadata = [make_stage_metadata(stage_id=i) for i in range(3)]
     orchestrator._emit_tx_edge = lambda **_kwargs: None
     orchestrator._on_stage_submitted = MagicMock()
     max_frames = [256]
@@ -294,6 +296,7 @@ async def test_async_prewarm_skips_stage_with_custom_process_input_func() -> Non
     )
     stage2 = FakePrewarmPool("receiver")
     orchestrator.stage_pools = [stage0, stage1, stage2]
+    orchestrator.stage_metadata = [make_stage_metadata(stage_id=i) for i in range(3)]
     orchestrator._emit_tx_edge = lambda **_kwargs: None
     orchestrator._on_stage_submitted = MagicMock()
     req_state = OrchestratorRequestState(

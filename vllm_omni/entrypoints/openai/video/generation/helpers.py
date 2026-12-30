@@ -41,6 +41,7 @@ from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 from vllm.entrypoints.launchers.launcher import terminate_if_errored
 from vllm.entrypoints.serve import create_error_response
+from vllm.exceptions import GracefulHTTPError
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
@@ -354,7 +355,7 @@ def _video_error_from_exception(exc: Exception) -> VideoError:
     if isinstance(exc, OmniClientError):
         return VideoError(code=exc.status_code, message=exc.message)
 
-    if isinstance(exc, (EngineGenerateError, EngineDeadError)):
+    if isinstance(exc, (EngineGenerateError, EngineDeadError, GracefulHTTPError)):
         err = create_error_response(exc)
         return VideoError(code=err.error.code, message=err.error.message)
 

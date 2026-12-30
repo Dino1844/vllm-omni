@@ -276,6 +276,11 @@ DENOISE_STEP_LATENCY_S = METRIC_PREFIX + DENOISE_STEP_LATENCY + "_s"
 DIFFUSION_KV_LOAD_S = METRIC_PREFIX + "diffusion_kv_load_s"
 IMAGE_TTFP_S = METRIC_PREFIX + "image_ttfp_s"
 STAGE_IN_QUEUE_S = METRIC_PREFIX + "stage_in_queue_s"
+DP_REAL_STEPS = METRIC_PREFIX + "dp_real_steps_total"
+DP_ASSIST_STEPS = METRIC_PREFIX + "dp_assist_steps_total"
+DP_COLLECTIVE_ROUNDS = METRIC_PREFIX + "dp_collective_rounds_total"
+DP_VOTE_WAIT = METRIC_PREFIX + "dp_vote_wait_seconds_total"
+DP_ASSIST_TIME = METRIC_PREFIX + "dp_assist_seconds_total"
 
 
 # ============================================================================
@@ -298,6 +303,7 @@ STAGE_LABELS = ("model_name", "stage", "replica")
 
 STAGE_GEN_TIME_LABELS = ("model_name", "stage", "stage_type")
 DIFFUSION_LABELS = ("model_name", "stage")
+DIFFUSION_DP_LABELS = (*DIFFUSION_LABELS, "backend", "rank", "root")
 FAILED_LABELS = ("model_name", "reason")
 KV_WAIT_LABELS = ("model_name", "connector_type")
 

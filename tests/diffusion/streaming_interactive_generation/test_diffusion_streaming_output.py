@@ -233,8 +233,7 @@ class TestPipelineStreamingOutputToStageDiffusionClient:
         client._encoder = OmniMsgpackEncoder()
         client._decoder = OmniMsgpackDecoder()
         client._output_queue = asyncio.Queue[OmniRequestOutput]()
-        client._rpc_results = {}
-        client._pending_rpcs = set()
+        client._pending_rpcs = {}
         client._tasks = {}
         client._shutting_down = False
         client._engine_dead = False

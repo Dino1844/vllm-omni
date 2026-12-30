@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
@@ -288,9 +289,12 @@ class StagePool:
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
         first_frame_codec_stage_id: int | None = None,
+        prefer_idle_replica: bool = False,
     ) -> None:
         self.stage_id = stage_id
         self.first_frame_codec_stage_id = first_frame_codec_stage_id
+        self._prefer_idle_replica = bool(prefer_idle_replica)
+        self._stage_unavailable_reason: str | None = None
         # A slot is empty after a startup failure or dynamic removal. Keep its
         # index reserved so routing and metrics use the original replica IDs.
         # Distributed heads can also start with no slots and add clients later.
@@ -505,10 +509,18 @@ class StagePool:
                 return addr
         return None
 
-    def _notify_membership_changed(self) -> None:
+    def notify_membership_changed(self) -> None:
+        """Wake readers once all changes to a batch of slots are visible."""
         listener = self.membership_listener
         if listener is not None:
             listener()
+
+    def _check_replica_address(self, replica_id: int, input_addr: str) -> None:
+        existing = self._addr_to_replica_id.get(input_addr)
+        if existing is not None and existing != replica_id:
+            raise ValueError(
+                f"input address {input_addr!r} is already assigned to replica {existing}, not {replica_id}"
+            )
 
     def _set_replica_address(self, replica_id: int, input_addr: str) -> None:
         """Update the stable replica/address bijection in both directions."""
@@ -536,13 +548,10 @@ class StagePool:
         if replica_id is not None and replica_id < 0:
             raise ValueError("replica_id must be non-negative")
 
-        existing = self._addr_to_replica_id.get(input_addr)
-        if replica_id is not None and existing is not None and existing != replica_id:
-            raise ValueError(
-                f"input address {input_addr!r} is already assigned to replica {existing}, not {replica_id}"
-            )
-        if replica_id is None:
-            replica_id = existing
+        if replica_id is not None:
+            self._check_replica_address(replica_id, input_addr)
+        else:
+            replica_id = self._addr_to_replica_id.get(input_addr)
         if replica_id is None:
             replica_id = next(
                 (index for index, existing_client in enumerate(self.clients) if existing_client is None),
@@ -555,7 +564,7 @@ class StagePool:
         self.clients[replica_id] = client
         self._set_replica_address(replica_id, input_addr)
         self._unavailable_replicas.discard(replica_id)
-        self._notify_membership_changed()
+        self.notify_membership_changed()
         return replica_id
 
     def remove_client(self, input_addr: str) -> Any | None:
@@ -568,7 +577,7 @@ class StagePool:
             return None
         client = self.clients[replica_id]
         self.clients[replica_id] = None
-        self._notify_membership_changed()
+        self.notify_membership_changed()
         return client
 
     def get_client_by_addr(self, input_addr: str) -> Any | None:
@@ -1031,7 +1040,7 @@ class StagePool:
         """Evict a failed replica from admission and release its bindings."""
         if 0 <= replica_id < self.num_replicas:
             self._unavailable_replicas.add(replica_id)
-            self._notify_membership_changed()
+            self.notify_membership_changed()
         return self.release_replica_bindings(replica_id)
 
     def is_replica_available(self, replica_id: int) -> bool:
@@ -1264,6 +1273,9 @@ class StagePool:
             live = [r for r in self.live_replica_ids() if self.is_replica_available(r)]
             if not live:
                 raise StageUnavailableError(f"stage {self.stage_id} has no live replicas")
+            if self._prefer_idle_replica and len(live) > 1:
+                load = self._replica_load()
+                live = [r for r in live if not load[r]] or live
             chosen = self._select_talker_replica(live)
             if chosen is None:
                 if len(live) == 1:
@@ -1728,6 +1740,7 @@ class StagePool:
         expected_replica_id: int | None = None,
     ) -> int:
         """Submit a stage-entry request into this pool."""
+        self._check_stage_admission()
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
         params = params_override if params_override is not None else req_state.sampling_params_list[self.stage_id]
         # Direct engine callers may provide plain vLLM SamplingParams.
@@ -1778,6 +1791,7 @@ class StagePool:
                     session_id=session_id,
                 )
 
+            self._check_stage_admission()
             if session_id is not None:
                 # One ledger: whatever replica this request runs on becomes the
                 # session's holder (an explicit pin included).
@@ -1891,6 +1905,7 @@ class StagePool:
         submit_kwargs: DiffusionSubmitKwargs | None = None,
     ) -> int:
         """Submit a streaming update to an already admitted request."""
+        self._check_stage_admission()
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
         submit_kwargs = submit_kwargs or DiffusionSubmitKwargs()
         params = req_state.sampling_params_list[self.stage_id]
@@ -1907,6 +1922,7 @@ class StagePool:
             else:
                 replica_id = bound_replica_id
 
+        self._check_stage_admission()
         client = self.clients[replica_id]
         if client is None:
             raise StageUnavailableError(f"stage {self.stage_id} replica {replica_id} is not attached")
@@ -2237,7 +2253,9 @@ class StagePool:
 
     # ---- Stage-local control plane ----
 
-    async def abort_requests(self, request_ids: list[str]) -> list[tuple[str, Any]]:
+    async def abort_requests(
+        self, request_ids: list[str], *, ignore_dead_replicas: bool = False
+    ) -> list[tuple[str, Any]]:
         """Abort the given requests in this stage pool.
 
         Request-bound abort routing stays inside the pool because route affinity
@@ -2292,7 +2310,14 @@ class StagePool:
             watermark_abort_ids.extend(engine_abort_ids)
             client = self.clients[replica_id]
             if client is not None:
-                await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
+                try:
+                    await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
+                except EngineDeadError:
+                    if not ignore_dead_replicas:
+                        raise
+                    logger.warning(
+                        "[StagePool] Skipping abort RPC for dead stage-%s replica %s", self.stage_id, replica_id
+                    )
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
             if not is_diffusion and self._output_processor is not None:
@@ -2380,6 +2405,60 @@ class StagePool:
             if ready != [True]:
                 return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
         return None
+
+    def _check_stage_admission(self) -> None:
+        if self._stage_unavailable_reason is not None:
+            raise StageUnavailableError(f"Stage {self.stage_id} is unavailable: {self._stage_unavailable_reason}")
+
+    @property
+    def is_stage_unavailable(self) -> bool:
+        return self._stage_unavailable_reason is not None
+
+    @property
+    def stage_unavailable_reason(self) -> str | None:
+        return self._stage_unavailable_reason
+
+    def set_stage_unavailable(self, reason: str) -> None:
+        self._stage_unavailable_reason = reason
+
+    def clear_stage_unavailable(self) -> None:
+        self._stage_unavailable_reason = None
+
+    def detach_replica_slot(self, replica_id: int) -> list[str]:
+        """Synchronously detach one slot and return request IDs bound to it."""
+        affected = self.release_replica_bindings(replica_id)
+        self.clients[replica_id] = None
+        self._unavailable_replicas.discard(replica_id)
+        addr = self._replica_id_to_addr.pop(replica_id, None)
+        if addr is not None:
+            self._addr_to_replica_id.pop(addr, None)
+        return affected
+
+    def _check_reserved_slot(self, replica_id: int, client: StagePoolClient) -> str | None:
+        if not 0 <= replica_id < self.num_replicas or self.clients[replica_id] is not None:
+            raise ValueError(f"Replica slot {replica_id} is not vacant")
+        addr = self._client_input_addr(client)
+        if addr is not None:
+            self._check_replica_address(replica_id, addr)
+        return addr
+
+    def validate_replica_slots(self, replica_ids: Sequence[int], clients: Sequence[StagePoolClient]) -> None:
+        """Check a replacement batch against both active slots and its own peers."""
+        addresses: set[str] = set()
+        for replica_id, client in zip(replica_ids, clients, strict=True):
+            addr = self._check_reserved_slot(replica_id, client)
+            if addr is not None:
+                if addr in addresses:
+                    raise ValueError(f"Duplicate input address {addr!r} in replacement batch")
+                addresses.add(addr)
+
+    def attach_replica_slot(self, replica_id: int, client: StagePoolClient) -> None:
+        """Install a live client into an existing reserved slot."""
+        addr = self._check_reserved_slot(replica_id, client)
+        self.clients[replica_id] = client
+        self._unavailable_replicas.discard(replica_id)
+        if addr is not None:
+            self._set_replica_address(replica_id, addr)
 
     async def collective_rpc(
         self,
@@ -2516,4 +2595,4 @@ class StagePool:
             raise ValueError(f"evict_replica: replica_id {replica_id} out of range (num_replicas={len(self.clients)})")
         self.shutdown_replica(replica_id)
         self.clients[replica_id] = None
-        self._notify_membership_changed()
+        self.notify_membership_changed()

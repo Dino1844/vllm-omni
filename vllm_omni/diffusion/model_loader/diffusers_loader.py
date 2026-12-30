@@ -5,11 +5,11 @@ import dataclasses
 import fnmatch
 import glob
 import inspect
-import json
 import os
 import re
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -68,6 +68,12 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
+from vllm_omni.diffusion.startup_memory_guard import HostMemoryBudget, ordinary_weight_load_guard
+from vllm_omni.diffusion.utils.hf_utils import (
+    PT_INDEX_FILES,
+    SAFETENSORS_INDEX_FILES,
+    read_weight_index,
+)
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
@@ -142,11 +148,6 @@ def _is_serialized_fp8_or_nvfp4(quant_config: object) -> bool:
     )
 
 
-DIFFUSION_MODEL_WEIGHTS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
-TRANSFORMER_WEIGHTS_INDEX = "model.safetensors.index.json"
-DIFFUSION_MODEL_BIN_WEIGHTS_INDEX = "diffusion_pytorch_model.bin.index.json"
-SAFETENSORS_INDEX_FILES = [DIFFUSION_MODEL_WEIGHTS_INDEX, TRANSFORMER_WEIGHTS_INDEX]
-PT_INDEX_FILES = [DIFFUSION_MODEL_BIN_WEIGHTS_INDEX]
 SHARDED_SAFETENSORS_PATTERN = re.compile(r"^(?P<family>.+)-\d+-of-(?P<count>\d+)\.safetensors$")
 
 
@@ -253,6 +254,85 @@ def _dit_modules_for_mmap_plan(
     )
 
 
+def _admit_host_weight_plan(
+    budget: HostMemoryBudget,
+    pipeline: nn.Module,
+    config: OmniDiffusionConfig,
+    plan: HostWeightPlan | None,
+) -> None:
+    """Price actual rank shards before materializing the selected backing."""
+    from vllm_omni.diffusion.offloader.base import OffloadConfig
+    from vllm_omni.diffusion.offloader.chunked_transport import build_part_manifest, dtype_element_size
+    from vllm_omni.diffusion.offloader.plan_resolver import resolve_offload_plan
+    from vllm_omni.diffusion.offloader.tensor_utils import physical_storage_numel
+
+    # A pipeline can deliberately omit one expert. The remaining sources
+    # are priced in full until each one proves its dedicated shard plan.
+    sources = getattr(pipeline, "weights_sources", ())
+    active = {source.prefix for source in sources}
+    private = budget.checkpoint_bytes
+    for name, size in budget.dit_bytes.items():
+        if f"{name}." not in active and getattr(pipeline, name, pipeline) is None:
+            private -= size
+    if plan is None or plan.backing_kind != "checkpoint_mmap":
+        budget.check(private, "ordinary loading, private copy per worker")
+        return
+    offload = OffloadConfig.from_od_config(config)
+    if not offload.uses_allgather(DIT_COMPONENT) or offload.dp_size <= 1:
+        budget.check(private, "no sharded DiT plan")
+        return
+
+    resolved = resolve_offload_plan(pipeline, offload)
+    dedicated = {
+        source.subfolder
+        for source in sources
+        if source.prefix == f"{source.subfolder}."
+        and source.model_or_path == config.model
+        and source.allow_patterns_overrides is None
+        and source.weight_name_patterns is None
+    }
+    shards = largest_block = 0
+    for dit in resolved.dits:
+        # Never discount root sources, pinned components or unplanned experts.
+        if (
+            not dit.selected
+            or dit.backing is not BackingKind.CHECKPOINT_MMAP
+            or dit.path not in budget.dit_bytes
+            or dit.path not in dedicated
+            or f"{dit.path}." not in plan.planned_source_prefixes
+        ):
+            continue
+        private -= budget.dit_bytes[dit.path]
+        streamed: set[int] = set()
+        for stack in dit.stacks:
+            for index, block in enumerate(stack.streaming):
+                owned = resolved.tensor_inventory.owned(block)
+                specs = [(name, tensor, False) for name, tensor in owned.parameters.items()]
+                specs.extend((name, tensor, True) for name, tensor in owned.buffers.items())
+                streamed.update(id(tensor) for _, tensor, _ in specs)
+                # All transport ranks have equal padded lengths. Read metadata
+                # only, including the allocator alignment and last partial chunk.
+                manifest = build_part_manifest(
+                    specs,
+                    block_id=index,
+                    part_id="block",
+                    weight_shard_size=offload.dp_size,
+                    weight_shard_rank=0,
+                    chunk_size_bytes=offload.chunk_size_bytes,
+                )
+                shards += sum(m.local_numel * dtype_element_size(m.dtype) for m in manifest.dtypes)
+                block_bytes = sum(m.total_numel * dtype_element_size(m.dtype) for m in manifest.dtypes)
+                largest_block = max(largest_block, block_bytes)
+
+        for tensor in chain(dit.module.parameters(), dit.module.buffers()):
+            if id(tensor) not in streamed:
+                private += physical_storage_numel(tensor) * tensor.element_size()
+
+    # A cast and the concatenated projection can coexist while one block
+    # is packed. Read-only file pages remain reclaimable across local ranks.
+    budget.check(private + shards + 2 * largest_block, "verified DLO checkpoint shards")
+
+
 def _meta_components_outside_plan(
     plan: HostWeightPlan,
     component_modules: Sequence[tuple[str, nn.Module]],
@@ -263,7 +343,12 @@ def _meta_components_outside_plan(
         prefix
         for prefix, module in component_modules
         if f"{prefix}." not in planned
-        and any(getattr(tensor, "is_meta", False) for tensor in (*module.parameters(), *module.buffers()))
+        # A root checkpoint can supply a component under remapped names.
+        # Require an actual binding for each of its meta tensors.
+        and any(
+            tensor.is_meta and ("" not in planned or f"{prefix}.{name}" not in plan.bindings)
+            for name, tensor in (*module.named_parameters(), *module.named_buffers())
+        )
     ]
 
 
@@ -363,15 +448,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if not index_paths:
             return None
 
-        index_file, index_path = index_paths[0]
-        with open(index_path) as f:
-            index = json.load(f)
-        weight_map = index.get("weight_map") if isinstance(index, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError(f"Weight index {index_file} must contain a non-empty `weight_map`")
-        if not all(isinstance(filename, str) and filename for filename in weight_map.values()):
-            raise ValueError(f"Weight index {index_file} contains an invalid shard filename")
-        return sorted(set(weight_map.values()))
+        return read_weight_index(index_paths[0][1])
 
     def _prepare_weights(
         self,
@@ -477,6 +554,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             )
         return source._prepared_weights
 
+    def _collective_dit_files(self, source: "ComponentSource") -> Sequence[str]:
+        if source.weight_name_patterns is not None:
+            raise ValueError("filtered sources require ordinary loading")
+        _, files, _ = self.prepare_source(source)
+        return files
+
     @staticmethod
     def _notify_weight_source_resolved(
         model: nn.Module | None, prefix: str, weights_dir: str, weight_files: Sequence[str] | None
@@ -489,14 +572,28 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         self,
         source: "ComponentSource",
         model: nn.Module | None = None,
+        weight_name_filter: Callable[[str], bool] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
         source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
+        checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors) if model is not None else None
+        if checkpoint_adapter is not None and getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+            raise ValueError("startup-merge requires original floating checkpoints without quantized adapters")
+        # Only plain safetensors expose final names before materialization.
+        # Adapters may rename tensors or need several entries to produce one weight.
+        early_filter = (
+            weight_name_filter
+            if use_safetensors
+            and checkpoint_adapter is None
+            and self.load_config.safetensors_load_strategy != "torchao"
+            else None
+        )
         use_multithread = (
             use_safetensors
             and source.weight_name_patterns is None
+            and early_filter is None
             and self.od_config.enable_multithread_weight_load
             and self.load_config.safetensors_load_strategy != "torchao"
         )
@@ -517,7 +614,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 self.load_config.use_tqdm_on_load,
                 self.load_config.pt_load_map_location,
             )
-        elif use_safetensors and source.weight_name_patterns is not None:
+        elif source.weight_name_patterns is not None or early_filter is not None:
             if self.load_config.safetensors_load_strategy == "torchao":
                 raise ValueError("Tensor-name filtered loading does not support safetensors_load_strategy='torchao'.")
 
@@ -529,8 +626,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 for filename in sorted(hf_weights_files, key=_natural_sort_key):
                     with safe_open(filename, framework="pt") as handle:
                         for name in handle.keys():  # noqa: SIM118
-                            if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
-                                yield name, handle.get_tensor(name)
+                            if patterns is not None and not any(
+                                fnmatch.fnmatchcase(name, pattern) for pattern in patterns
+                            ):
+                                continue
+                            if early_filter is not None and early_filter(source.prefix + name):
+                                continue
+                            yield name, handle.get_tensor(name)
 
             weights_iterator = filtered_safetensors_iterator()
         else:
@@ -542,15 +644,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
-        # Apply the prefix.
-        prefixed_weights_iterator = ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
-        if model is not None:
-            checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors)
-            if checkpoint_adapter is not None:
-                if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
-                    raise ValueError("startup-merge requires original floating checkpoints without quantized adapters")
-                return checkpoint_adapter.adapt(prefixed_weights_iterator)
-        return prefixed_weights_iterator
+        weights = ((source.prefix + name, tensor) for name, tensor in weights_iterator)
+        if checkpoint_adapter is not None:
+            weights = checkpoint_adapter.adapt(weights)
+        if weight_name_filter is not None and early_filter is None:
+            return ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
+        return weights
 
     def _get_source_quant_config(self, source: "ComponentSource") -> object | None:
         quant_config = self.quant_config
@@ -576,11 +675,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         self,
         model: nn.Module,
         sources: Sequence["ComponentSource"] | None = None,
+        weight_name_filter: Callable[[str], bool] | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         if sources is None:
             sources = self._get_weight_sources(model)
         for source in sources:
-            yield from self._get_weights_iterator(source, model=model)
+            yield from self._get_weights_iterator(source, model=model, weight_name_filter=weight_name_filter)
 
     @staticmethod
     def _stream_online_quant_weights_to_cpu(
@@ -878,6 +978,16 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         target_device = torch.device(load_device)
 
         shared_group = self._get_shared_weight_group()
+        budget = getattr(self.od_config, "_host_memory_budget", None)
+        if budget is not None and (
+            shared_group is not None
+            or self.parallel_config.use_hsdp
+            or load_format != "default"
+            or self.quant_config is not None
+            or self._force_canonical_load
+        ):
+            budget.check(budget.checkpoint_bytes, "private copy per worker")
+            budget = None
         if shared_group is not None:
             if weight_sharing_backend is None:
                 raise ValueError("shared-backbone loading requires a runner-owned weight-sharing backend")
@@ -915,8 +1025,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
                 tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
                 use_hsdp = bool(self.parallel_config.use_hsdp)
-                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
-                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
+                data_parallel_size = int(self.parallel_config.data_parallel_size or 1)
+                sequence_parallel_size = int(self.parallel_config.sequence_parallel_size or 1)
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -1049,10 +1159,19 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
                             has_distilled_lora=has_distilled_lora,
                             encoder_modules=encoder_mmap_modules,
+                            collective_dit_files=(
+                                self._collective_dit_files
+                                if resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                                and dit_uses_allgather
+                                and dlo_group_size > 1
+                                else None
+                            ),
                         )
                         self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
+                if budget is not None:
+                    _admit_host_weight_plan(budget, model, self.od_config, host_weight_plan)
 
                 if host_weight_plan is not None:
                     stranded = _meta_components_outside_plan(
@@ -1084,7 +1203,26 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         for source in weight_sources
                         if source.prefix not in host_weight_plan.planned_source_prefixes
                     )
-                    if ordinary_sources:
+                    if "" in host_weight_plan.planned_source_prefixes:
+                        # Root sources mix ordinary tensors with planned ones.
+                        # Filter the original keys before the pipeline remaps or
+                        # fuses them, and account for the runtime names below.
+                        planned_keys = {
+                            key
+                            for binding in host_weight_plan.bindings.values()
+                            for key in (
+                                (binding.checkpoint_key,)
+                                if isinstance(binding, TensorBinding)
+                                else binding.checkpoint_keys
+                            )
+                        }
+                        self.load_weights(
+                            model,
+                            sources=weight_sources,
+                            planned_weights=host_weight_plan.bindings,
+                            weight_name_filter=planned_keys.__contains__,
+                        )
+                    elif ordinary_sources:
                         logger.info(
                             "Loading %d component weight source(s) outside the DLO host-weight plan",
                             len(ordinary_sources),
@@ -1123,22 +1261,23 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if dit_distributed_offload and startup_merge:
                         logger.info("DLO startup LoRA uses the ordinary loader to fuse weights before offload")
                     logger.debug("Loading weights on %s ...", load_device)
-                    if offload_after_quant:
-                        marked = self._request_offload_after_quant(model)
-                        if marked:
-                            logger.info(
-                                "Online quantization will return each of %d layers to CPU as it is quantized",
-                                marked,
-                            )
-                    if load_format == "diffusers":
-                        cast(DiffusersAdapterPipeline, model).load_weights()
-                    else:
+                    with ordinary_weight_load_guard(enabled=dit_distributed_offload):
                         if offload_after_quant:
-                            self.load_weights(model, stream_online_quant_to_cpu=True)
+                            marked = self._request_offload_after_quant(model)
+                            if marked:
+                                logger.info(
+                                    "Online quantization will return each of %d layers to CPU as it is quantized",
+                                    marked,
+                                )
+                        if load_format == "diffusers":
+                            cast(DiffusersAdapterPipeline, model).load_weights()
                         else:
-                            self.load_weights(model)
-                    self._maybe_fuse_distilled_lora(model)
-                    self._process_weights_after_loading(model, post_load_device or target_device)
+                            if offload_after_quant:
+                                self.load_weights(model, stream_online_quant_to_cpu=True)
+                            else:
+                                self.load_weights(model)
+                        self._maybe_fuse_distilled_lora(model)
+                        self._process_weights_after_loading(model, post_load_device or target_device)
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
@@ -1515,9 +1654,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 raise ValueError(f"startup-merge is not supported by {model_class.__name__}")
             prepare()
         weights_to_load = self._get_expected_parameter_names(model)
-        weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
-        if weight_name_filter is not None:
-            weights = ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
+        if sources is None and weight_name_filter is None:
+            weights = self.get_all_weights(model)
+        else:
+            weights = self.get_all_weights(model, sources=sources, weight_name_filter=weight_name_filter)
         if stream_online_quant_to_cpu:
             weights = self._stream_online_quant_weights_to_cpu(model, weights)
         loaded_weights = model.load_weights(weights)
