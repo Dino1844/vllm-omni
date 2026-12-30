@@ -101,13 +101,20 @@ Before it decides whether ordinary weight materialization can be skipped, the
 diffusion loader builds one `HostWeightPlan`. A direct-checkpoint mmap plan is
 accepted only when preflight proves all of the following:
 
-- every required DiT parameter and persistent buffer has exactly one source;
-- runtime names, checkpoint keys, shapes, and dtypes match;
-- the runtime topology is TP1 without HSDP or online quantization;
-- the model does not require a load-time weight transformation (for example,
-  fused LoRA adapters such as VDN-H3); and
-- every custom loader operation is represented by a loader-owned checkpoint
-  adapter.
+- each required DiT parameter and persistent buffer has one complete binding
+  to a checkpoint entry or an ordered set of slices,
+- the binding produces the required runtime shape and dtype,
+- the runtime topology is TP1 without HSDP or online quantization, and
+- a loader adapter covers any custom loading operations. Load-time LoRA
+  fusion still requires ordinary loading.
+
+For Qwen-Image and Wan2.2, multi-rank DiT AllGather can use the same file
+selection and name mapping as ordinary loading. Preflight checks every
+projection slice, including Q/K/V boundaries, using tensor metadata. The
+backend converts and fuses one streaming block before packing its local
+shard. It realizes any resident bindings before device placement. This
+keeps conversions out of the denoising loop. Wan cross-attention retains
+its separate projections.
 
 The exact plan object is handed to DLO. The backend does not rescan checkpoint
 files, repeat the capability decision, or reconstruct names from its block

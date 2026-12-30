@@ -378,14 +378,21 @@ event support finish the producer before returning the output.
 
 ### Multiproc backend
 
-`MultiprocDiffusionExecutor`:
+The MP executor creates the shared broadcast queue and reserves a result
+ring for each worker before spawning it. A `cross_engine` worker also gets a
+separate control ring. Each worker attaches its writer to the supplied ring
+and publishes the reply handle when ready. Once all readers have attached,
+the executor unlinks the names. Existing mappings stay usable until the last
+endpoint closes.
 
-1. creates a broadcast queue shared by all workers;
-2. spawns one worker process per configured device;
-3. waits until every worker reports ready;
-4. sends generation and control calls as RPC messages;
-5. applies rank-aware reply rules so only expected ranks respond; and
-6. monitors worker process sentinels and fails the executor if a worker dies.
+A worker that exits before reporting ready cannot strand an unreported ring.
+The executor retains its ownership records through startup rollback until it
+confirms the worker has exited. An interrupted release can be retried. This
+guarantee assumes the stage survives to perform cleanup. Request payloads
+use their own ownership and disposal rules.
+
+After startup the executor sends generation and control calls as RPC
+messages, applies rank-aware reply rules and monitors process sentinels.
 
 In request mode on this backend, each async output produces two correlated
 messages keyed by `async_output_id`:
@@ -481,11 +488,25 @@ In `wave` mode, the pipeline's dummy-run policy determines whether to run
 warmup. Enabling DLO AllGather alone does not skip it.
 
 In `cross_engine` mode, each worker must run a real forward and assist a
-peer on every shared root before the stage accepts requests. During `run_replica_warmup`, rank
-zero runs the first request while the others assist. The remaining ranks
-then run their requests while rank zero assists. All workers wait for
-outstanding device work to finish. A pipeline that normally skips the
-dummy run must still support a text-only warmup in this mode.
+peer on every shared root before the stage accepts requests. The engine
+uses the pipeline's normal dummy inputs unless it declares
+`independent_dp_warmup`. A pipeline that skips the generic dummy run must
+provide this declaration. HunyuanImage 3 requests a single frame without
+a reference image to exercise text-to-image generation.
+
+During `run_replica_warmup`, rank zero runs the first request while the
+others assist. The remaining ranks then run their requests while rank zero
+assists. A loaded pipeline can use `replica_warmup_context(request)` to
+adjust the startup request before the normal worker forward. Wan checks
+the actual scheduler and boundary when both DiTs are loaded. It tries
+step counts from the requested count through the model default and uses
+the first schedule that starts at index zero and visits both DiTs. If
+none qualifies, it tries a two-step schedule with a solver and shift
+specific to the warmup request. It restores the serving scheduler on exit.
+DMD keeps its fixed timesteps. If all three select the same DiT, the
+pipeline places the boundary between the first and last timesteps for
+warmup only. The worker verifies both roles on every root and drains
+outstanding device work before readiness.
 
 If startup fails, the launcher stops all peers concurrently. It retains
 the rendezvous store until it has confirmed that every process has exited.
@@ -520,6 +541,11 @@ output-stream consumer removes that consumer's queue. It does not take
 ownership of scheduler cleanup.
 
 ### Shutdown and worker failure
+
+The orchestrator marks stage clients as shutting down to silence the process
+monitor. The diffusion client keeps its control channel open while
+`SharingRuntime.close()` quiesces the consumer and collects release receipts.
+Transport shutdown marks the engine dead and stops further polling.
 
 For shared-weight consumers, the worker closes and drops its LoRA manager
 before detaching the runner and closing imported weights. The default manager

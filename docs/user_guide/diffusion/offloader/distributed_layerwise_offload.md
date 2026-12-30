@@ -247,6 +247,14 @@ coverage, shape, dtype, topology, or loader-callback compatibility cannot be
 proven, it runs the ordinary model loader instead. DLO consumes that result and
 does not make a second checkpoint-compatibility decision.
 
+For unquantized Qwen-Image and Wan2.2 at TP1, multi-rank DiT AllGather
+can read the original Diffusers safetensors directly. Startup packs Q/K/V
+and converts floating-point precision one block at a time. The ranks share
+read-only file pages during packing and retain their own weight shards.
+Both `wave` and `cross_engine` use this path. No converted checkpoint is
+required. See [host memory at startup](../parallelism/overview.md#host-memory-at-startup)
+for the budget and fallback rules.
+
 The shared-mmap optimization in this phase is supported only with TP1. TP
 greater than one falls back before model mutation to ordinary TP-aware loading.
 DLO may still consume those TP-local tensors, but this is a compatibility path:
@@ -537,10 +545,9 @@ encoder TP and VAE parallel sizes at one. Use `QwenImagePipeline` or a
 ring with at least two streamed blocks. Dual-DiT operation is experimental.
 Startup fails if warmup misses either role on either DiT.
 
-For non-distilled Wan, `cache_backend: step_cache` can skip a complete
-prediction before either CFG branch enters the DiT. The history resets at
-a DiT switch and at each request. Compare against an independent run using
-the same thresholds. Block skipping remains unsupported.
+Leave denoising caches disabled. The built-in Wan and Qwen-Image
+pipelines do not support `cache_backend: step_cache`. The engine rejects
+this combination before launching workers. Block skipping remains unsupported.
 
 **Migrating an earlier cross-engine configuration.** If both the text
 encoder and DiT used AllGather, set `layer_options.text_encoder.weight_transfer`

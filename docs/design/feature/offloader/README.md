@@ -106,6 +106,16 @@ independent CPU staging plus positive DiT residency. Parameter bindings still
 become placeholders outside the scope. Disable restores CPU bindings and
 releases the retained backing before weights can change.
 
+`shared_block_caches` identifies read-only cache modules by their paths
+within each DiT block. HunyuanImage-3.0 declares `self_attn.rotary_emb`
+under `model`. Attention layers keep their normal module registrations.
+When multiple transfer units use the same cache, the offloader places its
+non-persistent buffers once on the device and excludes them from per-block
+packing and eviction. Disable and startup rollback restore the original
+bindings. The resolver checks actual module identity and rejects parameters,
+persistent buffers and storage aliases across owners. A non-persistent
+buffer alone does not establish that the cache is read-only.
+
 Two component-agnostic declaration fields govern where a component's offloaded
 blocks live between GPU residency windows. `one_shot_component_paths` marks a
 component that runs one forward per prompt, so its weights only need to be
