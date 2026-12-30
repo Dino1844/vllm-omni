@@ -35,6 +35,13 @@ launcher's visible list and resolve to a distinct device across the stage.
 Each group has its own store and local ranks 0 and 1. For a full model
 copy per GPU, use ordinary replicas with DP 1.
 
+Before starting or rebuilding a group, the launcher checks available host
+memory once for the whole group. For a local checkpoint, the default estimate
+is `1.25 × checkpoint size × workers in the group + 32 GiB`. DLO can fall
+back to ordinary loading on every worker. The estimate therefore includes
+one copy per worker even when the final weights will be sharded. The check
+is skipped when the checkpoint size cannot be determined.
+
 The encoder and VAE stay on each rank. Startup rejects encoder AllGather.
 [Layerwise AllGather](../offloader/distributed_layerwise_offload.md#independent-requests-on-one-host)
 supports Qwen-Image and Wan. Dual-DiT Wan requires separate rings and
@@ -68,9 +75,11 @@ This value means that the per-request peak is unavailable.
 
 A cancelled request finishes any shared call it has already joined.
 An engine can remain idle indefinitely. During warmup, the watchdog uses
-the remaining startup budget (`startup_timeout_s`). After warmup, set
-`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT` in seconds to adjust the stall timeout
-(default 600). This applies to DLO, HSDP and EP. The watchdog checks each
+the remaining startup budget (`startup_timeout_s`). The stall timeout
+after warmup defaults to 600 seconds for DLO, HSDP and EP. To change it,
+set `VLLM_OMNI_DLO_DP_WAVE_TIMEOUT` to a finite positive number of seconds
+before starting the engine. The MP executor resolves the value once and
+passes it to its workers. The watchdog checks each
 shared round, outstanding GPU event and interval of local work, including
 prompt encoding before the first shared call and VAE decoding after the
 last one. The executor bounds queue publication separately. Once published,

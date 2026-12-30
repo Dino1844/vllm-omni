@@ -51,16 +51,18 @@ def test_host_memory_guard_allows_when_budget_fits(monkeypatch, tmp_path):
     assert entered
 
 
-def test_host_memory_guard_can_use_effective_copy_count(monkeypatch, tmp_path):
+def test_serializing_ordinary_loads_still_budgets_each_worker(monkeypatch, tmp_path):
     model = _write_checkpoint(tmp_path / "model", 100)
     monkeypatch.setattr(guard, "_read_available_memory_bytes", lambda: 250)
+    monkeypatch.setenv("VLLM_OMNI_HOST_LOAD_SERIALIZE", "1")
     monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD_LOCK_PATH", str(tmp_path / "guard.lock"))
     monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD_MULTIPLIER", "2")
     monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD_RESERVE_GIB", "0.000000001")
 
-    with guard.host_memory_guard(model, worker_count=2, effective_copies=1):
-        entered = True
-    assert entered
+    with guard.host_memory_guard(model, worker_count=1):
+        pass
+    with pytest.raises(MemoryError, match="workers=2"), guard.host_memory_guard(model, worker_count=2):
+        pytest.fail("both workers can retain their own weights")
 
 
 def test_host_memory_guard_skips_unknown_model(monkeypatch, tmp_path):
@@ -179,111 +181,48 @@ def test_stage_diffusion_proc_skips_local_guard_for_coupled_cohort(monkeypatch):
         proc._executor.shutdown(wait=True)
 
 
-def test_stage_runtime_admits_coupled_group_once(monkeypatch):
+@pytest.mark.parametrize(("group_size", "groups"), [(4, 1), (2, 1), (2, 2)])
+def test_stage_runtime_admits_each_coupled_group_once(monkeypatch, group_size, groups):
     import vllm_omni.engine.stage_runtime as stage_runtime
     from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 
-    runtime = object.__new__(stage_runtime.StageRuntime)
-    runtime._model = "local-model"
-    runtime._diffusion_cohorts = {}
-    runtime._init_cancelled = lambda: False
-    runtime._get_omni_master_server = lambda: None
-    bootstrap = BootstrapSpec(
-        generation=0,
-        master_addr="127.0.0.1",
-        master_port=29501,
-        dp_rank=0,
-        dp_size=4,
+    runtime = stage_runtime.StageRuntime(
+        stage_configs=[], model="local-model", config_path=None, stage_init_timeout=5, async_chunk=False
     )
     plans = [
         SimpleNamespace(
-            bootstrap_spec=bootstrap,
-            stage_cfg=object(),
+            bootstrap_spec=BootstrapSpec(
+                generation=0,
+                master_addr="127.0.0.1",
+                master_port=0,
+                dp_rank=replica_id % group_size,
+                dp_size=group_size,
+            ),
             replica_id=replica_id,
-            dp_group_id="group-0",
-            metadata=SimpleNamespace(stage_id=0, runtime_cfg={}),
+            dp_group_id=f"group-{replica_id // group_size}",
+            metadata=SimpleNamespace(stage_id=0),
         )
-        for replica_id in range(4)
+        for replica_id in range(groups * group_size)
     ]
-    calls: dict[str, object] = {}
+    calls = []
 
     @contextmanager
-    def fake_guard(model, worker_count, **kwargs):
-        calls["guard"] = (model, worker_count, kwargs)
+    def fake_guard(model, worker_count):
+        assert model == "local-model"
+        calls.append(("enter", worker_count))
         yield
+        calls.append(("exit", worker_count))
 
-    class FakeCohort:
-        def __init__(self, stage_id, group_id=None):
-            self.group_id = group_id
-            self.has_pending_exits = False
-
-        def start(self, group_plans, *_args):
-            calls["members"] = len(group_plans)
-            return [object() for _ in group_plans]
-
-        def shutdown(self):
-            calls["shutdown"] = True
+    def start(self, group_plans, *_args):
+        calls.append(("start", len(group_plans)))
+        return [object() for _ in group_plans]
 
     monkeypatch.setattr(stage_runtime, "host_memory_guard", fake_guard)
-    monkeypatch.setattr(stage_runtime, "DiffusionCohort", FakeCohort)
+    monkeypatch.setattr(stage_runtime.DiffusionCohort, "start", start)
 
     clients = runtime._initialize_local_diffusion_cohort(plans, 5)
-    assert len(clients) == 4
-    assert calls == {"guard": ("local-model", 4, {"effective_copies": None}), "members": 4}
-
-
-def test_stage_runtime_admission_counts_all_coupled_workers(monkeypatch):
-    import vllm_omni.engine.stage_runtime as stage_runtime
-    from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
-
-    runtime = object.__new__(stage_runtime.StageRuntime)
-    runtime._model = "local-model"
-    runtime._diffusion_cohorts = {}
-    runtime._init_cancelled = lambda: False
-    runtime._get_omni_master_server = lambda: None
-    plans = []
-    for replica_rank in range(2):
-        bootstrap = BootstrapSpec(
-            generation=0,
-            master_addr="127.0.0.1",
-            master_port=29501,
-            dp_rank=replica_rank,
-            dp_size=2,
-        )
-        plans.append(
-            SimpleNamespace(
-                bootstrap_spec=bootstrap,
-                stage_cfg=object(),
-                replica_id=replica_rank,
-                dp_group_id=f"group-{replica_rank}",
-                metadata=SimpleNamespace(stage_id=0, runtime_cfg={}),
-            )
-        )
-    calls: dict[str, object] = {}
-
-    @contextmanager
-    def fake_guard(model, worker_count, **kwargs):
-        calls["guard"] = (model, worker_count, kwargs)
-        yield
-
-    class FakeCohort:
-        def __init__(self, stage_id, group_id=None):
-            self.group_id = group_id
-            self.has_pending_exits = False
-
-        def start(self, group_plans, *_args):
-            calls.setdefault("members", []).append(len(group_plans))
-            return [object() for _ in group_plans]
-
-        def shutdown(self):
-            pass
-
-    monkeypatch.setattr(stage_runtime, "host_memory_guard", fake_guard)
-    monkeypatch.setattr(stage_runtime, "DiffusionCohort", FakeCohort)
-
-    clients = runtime._initialize_local_diffusion_cohort(plans, 5)
-    assert len(clients) == 2
-    assert calls == {"guard": ("local-model", 2, {"effective_copies": None}), "members": [2]}
+    assert len(clients) == len(plans)
+    assert calls == [("enter", group_size), ("start", group_size), ("exit", group_size)] * groups
 
 
 def test_cgroup_v2_available_bytes_respects_tightest_ancestor_and_reclaimable(tmp_path):

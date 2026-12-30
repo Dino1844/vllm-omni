@@ -127,6 +127,52 @@ def test_legacy_none_dp_mode_keeps_wave():
     assert plan.replicas[0].bootstrap_spec is None
 
 
+@pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
+@pytest.mark.parametrize("compact", [False, True], ids=["flag", "compact"])
+def test_dlo_cohort_budgets_ordinary_load_on_start_and_recovery(monkeypatch, tmp_path, typed, compact):
+    from vllm_omni.diffusion import startup_memory_guard as guard
+
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, "0,1")
+    options = {
+        "parallel_config": {"data_parallel_size": 2, "diffusion_dp_mode": "cross_engine"},
+        "enforce_eager": True,
+        "step_execution": False,
+    }
+    if compact:
+        options["diffusion_offload_config"] = {
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        }
+    else:
+        options["enable_distributed_layerwise_offload"] = True
+    if typed:
+        stage = StageConfigFactory.create_typed_default_diffusion("test-model", options).stage_configs[0]
+    else:
+        stage = _legacy_stage(options, "0,1")
+    runtime = _runtime(stage)
+    (plan,) = runtime._build_logical_stage_init_plans(None, *compute_replica_layout([stage]))
+
+    # One copy fits in 50 GiB. Two workers falling back to ordinary loading need 57 GiB.
+    monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD", "1")
+    monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD_LOCK_PATH", str(tmp_path / "guard.lock"))
+    monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD_MULTIPLIER", "1.25")
+    monkeypatch.setenv("VLLM_OMNI_HOST_MEMORY_GUARD_RESERVE_GIB", "32")
+    monkeypatch.setattr(guard, "_checkpoint_bytes", lambda _: 10 * 2**30)
+    monkeypatch.setattr(guard, "_read_available_memory_bytes", Mock(side_effect=[gib * 2**30 for gib in (50, 57, 50)]))
+    start = Mock(return_value=[Mock(), Mock()])
+    monkeypatch.setattr(DiffusionCohort, "start", start)
+
+    with pytest.raises(MemoryError, match="estimated_required=57.0 GiB"):
+        runtime._initialize_local_diffusion_cohort(plan.replicas, 5)
+    start.assert_not_called()
+    runtime._initialize_local_diffusion_cohort(plan.replicas, 5)
+    (original,) = runtime._diffusion_cohorts[0]
+    with pytest.raises(MemoryError, match="estimated_required=57.0 GiB"):
+        runtime.recover_diffusion_cohort(0, original, 1)
+    start.assert_called_once()
+
+
 @pytest.mark.parametrize("key", ["quantization", "diffusion_quantization_config", "quantization_config"])
 def test_legacy_ep_rejects_quantization_during_planning(key):
     stage = _legacy_ep_stage(**{key: "fp8"})

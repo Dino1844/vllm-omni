@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
 import diffusers
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 ULYSSES_A2A_BACKENDS = ("auto", "nccl", "copy_engine")
+DEFAULT_DP_WAVE_TIMEOUT_S = 600.0
 
 # Accepted values for ``OmniDiffusionConfig.vae_fast_path``.
 VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last")
@@ -1607,6 +1609,20 @@ class OmniDiffusionConfig:
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
     weight_sharing: "SharedWeightGroupConfig | None" = field(default=None, init=False, repr=False, compare=False)
+
+    @cached_property
+    def dp_wave_timeout_s(self) -> float:
+        """Freeze the MP execution budget on this config before it is sent to workers."""
+        raw = os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT")
+        if raw is None:
+            return DEFAULT_DP_WAVE_TIMEOUT_S
+        try:
+            timeout = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"VLLM_OMNI_DLO_DP_WAVE_TIMEOUT must be a number, got {raw!r}") from exc
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f"VLLM_OMNI_DLO_DP_WAVE_TIMEOUT must be finite and positive, got {raw!r}")
+        return timeout
 
     @property
     def is_moe(self) -> bool:

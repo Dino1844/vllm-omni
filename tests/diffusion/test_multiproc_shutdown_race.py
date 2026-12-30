@@ -314,7 +314,7 @@ def test_late_reply_respects_rpc_deadline(delay, mocker):
     unpack = mocker.spy(ipc, "_array_from_shm")
     clock = mocker.patch.object(module, "time")
     clock.monotonic.return_value = 0.0
-    mocker.patch.object(module, "_DLO_DP_WAVE_TIMEOUT_S", 1.0)
+    executor._dp_wave_timeout_s = 1.0
 
     try:
         if delay == "buffer":

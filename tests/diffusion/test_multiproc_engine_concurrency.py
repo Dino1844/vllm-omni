@@ -251,7 +251,7 @@ def test_wave_timeout_only_closes_workers_after_publication(dispatch, published,
     clock = SimpleNamespace(monotonic=lambda: 0.0 if requests.empty() else 2.0)
     with monkeypatch.context() as patch:
         patch.setattr(executor_module, "time", clock)
-        patch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 1.0)
+        executor._dp_wave_timeout_s = 1.0
         if not published:
             patch.setattr(executor_module, "_BROADCAST_ENQUEUE_TIMEOUT_S", 0)
         if dispatch in ("step", "batch"):
@@ -275,9 +275,7 @@ def test_wave_timeout_only_closes_workers_after_publication(dispatch, published,
 
 
 class TestStepModeTimeout:
-    def test_missing_reply_closes_executor_and_prevents_dispatch(self, monkeypatch):
-        from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-
+    def test_missing_reply_closes_executor_and_prevents_dispatch(self):
         executor, req_q, res_q = _make_executor(num_gpus=2)
 
         def dequeue(timeout=None):
@@ -292,7 +290,7 @@ class TestStepModeTimeout:
         executor._finalizer = weakref.finalize(executor, lambda: None)
         failure_callback = Mock()
         executor.register_failure_callback(failure_callback)
-        monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 0.05)
+        executor._dp_wave_timeout_s = 0.05
 
         # No worker replies: exercise the real RPC deadline and shutdown path.
         with pytest.raises(TimeoutError, match="timed out"):
@@ -656,9 +654,7 @@ class TestRequestModeDispatch:
         with pytest.raises(ValueError, match="identical extra_args"):
             executor.execute_request(scheduler_output)
 
-    def test_dlo_dp_partial_reply_times_out_and_fails_closed(self, monkeypatch):
-        from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-
+    def test_dlo_dp_partial_reply_times_out_and_fails_closed(self):
         executor, req_q, res_q = _make_executor(num_gpus=2)
         executor.od_config = SimpleNamespace(
             step_execution=False,
@@ -668,7 +664,7 @@ class TestRequestModeDispatch:
             dlo_use_allgather=True,
         )
         executor._fail_closed_on_dp_wave_timeout = Mock()
-        monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 0.05)
+        executor._dp_wave_timeout_s = 0.05
 
         def reply_from_only_one_dp_rank():
             request = req_q.get(timeout=2.0)
@@ -694,8 +690,6 @@ class TestRequestModeDispatch:
         assert isinstance(executor._fail_closed_on_dp_wave_timeout.call_args.args[0], TimeoutError)
 
     def test_single_allgather_request_times_out_and_fails_closed(self):
-        from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-
         executor, _, _ = _make_executor(num_gpus=2)
         executor.od_config = SimpleNamespace(
             step_execution=False,
@@ -713,7 +707,7 @@ class TestRequestModeDispatch:
         result = executor.execute_request(_make_sched_output("A"))
 
         assert result.runner_outputs[0].result.error == "timed out"
-        assert executor.collective_rpc.call_args.kwargs["timeout"] == executor_module._DLO_DP_WAVE_TIMEOUT_S
+        assert executor.collective_rpc.call_args.kwargs["timeout"] == executor._dp_wave_timeout_s
         executor._fail_closed_on_dp_wave_timeout.assert_called_once()
 
     def test_single_rank_local_request_times_out_and_fails_closed(self):
@@ -722,8 +716,6 @@ class TestRequestModeDispatch:
         Without a timeout the dequeue deadline is ``None``, so a rank that
         never replies leaves ``collective_rpc()`` retrying forever.
         """
-        from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-
         executor, _, _ = _make_executor(num_gpus=2)
         executor.od_config = SimpleNamespace(
             step_execution=False,
@@ -740,7 +732,7 @@ class TestRequestModeDispatch:
         result = executor.execute_request(_make_sched_output("A"))
 
         assert result.runner_outputs[0].result.error == "timed out"
-        assert executor.collective_rpc.call_args.kwargs["timeout"] == executor_module._DLO_DP_WAVE_TIMEOUT_S
+        assert executor.collective_rpc.call_args.kwargs["timeout"] == executor._dp_wave_timeout_s
         executor._fail_closed_on_dp_wave_timeout.assert_called_once()
 
     def test_rank_local_batch_wave_times_out_and_fails_closed(self):
@@ -749,8 +741,6 @@ class TestRequestModeDispatch:
         That path had no timeout at all, which is why the report only
         reproduced with concurrency.
         """
-        from vllm_omni.diffusion.executor import multiproc_executor as executor_module
-
         executor, _, _ = _make_executor(num_gpus=2)
         executor.od_config = SimpleNamespace(
             step_execution=False,
@@ -768,7 +758,7 @@ class TestRequestModeDispatch:
             executor.execute_batch(_make_sched_output("A", "B"))
 
         assert executor.collective_rpc.call_args.args[0] == "execute_model_batch"
-        assert executor.collective_rpc.call_args.kwargs["timeout"] == executor_module._DLO_DP_WAVE_TIMEOUT_S
+        assert executor.collective_rpc.call_args.kwargs["timeout"] == executor._dp_wave_timeout_s
         executor._fail_closed_on_dp_wave_timeout.assert_called_once()
 
 

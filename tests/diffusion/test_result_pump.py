@@ -1232,7 +1232,7 @@ def test_cross_engine_transport_failure_retires_request(request_endpoint, failur
     if failure == "enqueue":
         endpoint._broadcast_mq.enqueue.side_effect = OSError("partial write")
     elif failure in ("reply", "late"):
-        monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 1)
+        endpoint._dp_wave_timeout_s = 1
         clock = SimpleNamespace(monotonic=lambda: 0.0)
         monkeypatch.setattr(executor_module, "time", clock)
 
@@ -1257,7 +1257,7 @@ def test_cohort_forward_progress_renews_only_the_compute_wait(request_endpoint, 
     endpoint, scheduled = request_endpoint
     clock = SimpleNamespace(monotonic=lambda: 0.0)
     monkeypatch.setattr(executor_module, "time", clock)
-    monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 1)
+    endpoint._dp_wave_timeout_s = 1
     endpoint._forward_progress = SimpleNamespace(value=0.0)
 
     def enqueue(request, timeout):
@@ -1278,9 +1278,9 @@ def test_cohort_forward_progress_renews_only_the_compute_wait(request_endpoint, 
         assert reply.async_output_id == "done"
 
 
-def test_cross_engine_expired_request_does_not_fail_peers(request_endpoint, monkeypatch):
+def test_cross_engine_expired_request_does_not_fail_peers(request_endpoint):
     endpoint, scheduled = request_endpoint
-    monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 0)
+    endpoint._dp_wave_timeout_s = 0
     reply = endpoint.execute_batch(scheduled).get_request_output("one")
     assert reply.finished and reply.result.error
     endpoint._broadcast_mq.enqueue.assert_not_called()

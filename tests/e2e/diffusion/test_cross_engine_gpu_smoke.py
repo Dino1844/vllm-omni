@@ -6,7 +6,7 @@
 These tests intentionally run each model in a fresh subprocess.  A model
 process owns CUDA allocations that a pytest worker cannot reliably reclaim, so
 the parent checks ``nvidia-smi`` after the child exits.  The suite is opt-in
-because the three model tests load large local checkpoints and are unsuitable
+because the model tests load large local checkpoints and are unsuitable
 for the normal CPU or unit-test jobs.
 
 Run the complete local smoke with::
@@ -18,11 +18,13 @@ Run the complete local smoke with::
     pytest -s tests/e2e/diffusion/test_cross_engine_gpu_smoke.py
 
 The Hunyuan case uses four visible GPUs by default.  Override per-model device
-sets with ``VLLM_OMNI_{QWEN,WAN,HUNYUAN}_DEVICES``.
+sets with ``VLLM_OMNI_{QWEN,WAN,HUNYUAN}_DEVICES``. The Qwen HSDP recovery
+case uses ``VLLM_OMNI_QWEN_DP_DEVICES`` (default ``0,1``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -32,7 +34,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = [pytest.mark.gpu, pytest.mark.diffusion, pytest.mark.slow]
+from tests.helpers.mark import hardware_marks, hardware_test
+
+pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
 _RUN_ENV = "VLLM_OMNI_RUN_GPU_SMOKE"
 _MEMORY_TOLERANCE_MIB = int(os.environ.get("VLLM_OMNI_GPU_RELEASE_TOLERANCE_MIB", "64"))
@@ -121,6 +125,7 @@ def _run_child(command: list[str], devices: str, artifact_dir: Path, timeout_s: 
     _assert_gpu_release(visible_devices, before)
 
 
+@hardware_test(res={"cuda": "L4"})
 def test_small_gpu_component_releases_memory(tmp_path: Path) -> None:
     """A fresh worker allocation must disappear after process teardown."""
 
@@ -129,7 +134,7 @@ def test_small_gpu_component_releases_memory(tmp_path: Path) -> None:
     script = (
         "import torch; "
         "x=torch.empty((64,1024,1024),dtype=torch.float16,device='cuda'); "
-        "x.fill_(1); torch.cuda.synchronize(); "
+        "x.fill_(1); torch.accelerator.synchronize(); "
         "print(int(x.numel()), flush=True)"
     )
     _run_child([sys.executable, "-c", script], devices, tmp_path / "component", timeout_s=120)
@@ -138,7 +143,7 @@ def test_small_gpu_component_releases_memory(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "model_env", "default_devices", "command_builder"),
     [
-        (
+        pytest.param(
             "qwen_image",
             "VLLM_OMNI_QWEN_MODEL",
             "0",
@@ -160,8 +165,9 @@ def test_small_gpu_component_releases_memory(tmp_path: Path) -> None:
                 "--output",
                 str(output),
             ],
+            marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
         ),
-        (
+        pytest.param(
             "wan22",
             "VLLM_OMNI_WAN_MODEL",
             "0",
@@ -189,8 +195,9 @@ def test_small_gpu_component_releases_memory(tmp_path: Path) -> None:
                 "--output",
                 str(output),
             ],
+            marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
         ),
-        (
+        pytest.param(
             "hunyuan_image3",
             "VLLM_OMNI_HUNYUAN_MODEL",
             "0,1,2,3",
@@ -217,6 +224,7 @@ def test_small_gpu_component_releases_memory(tmp_path: Path) -> None:
                 "--output",
                 str(output),
             ],
+            marks=hardware_marks(res={"cuda": "H100"}, num_cards=4),
         ),
     ],
     ids=["qwen-image", "wan22", "hunyuan-image3"],
@@ -239,3 +247,102 @@ def test_model_e2e_releases_gpu_memory(
     output = tmp_path / f"{name}{output_suffix}"
     _run_child(command_builder(model, output), devices, tmp_path / name, timeout_s=1200)
     assert output.is_file() and output.stat().st_size > 0
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+def test_qwen_hsdp_cohort_recovery(tmp_path: Path) -> None:
+    """Exercise failure detection, 503 admission, real restart and GPU release."""
+    _require_opt_in()
+    if not os.environ.get("VLLM_OMNI_QWEN_MODEL"):
+        pytest.skip("set VLLM_OMNI_QWEN_MODEL to a local checkpoint path")
+    devices = os.environ.get("VLLM_OMNI_QWEN_DP_DEVICES", "0,1")
+    device_ids = _device_ids(devices)
+    if len(device_ids) != 2 or device_ids[0] == device_ids[1]:
+        pytest.skip("Qwen HSDP recovery requires two distinct devices")
+    script = (
+        "import asyncio; "
+        "from tests.e2e.diffusion.test_cross_engine_gpu_smoke import _run_qwen_recovery; "
+        "asyncio.run(_run_qwen_recovery())"
+    )
+    _run_child([sys.executable, "-c", script], devices, tmp_path / "qwen_recovery", timeout_s=3900)
+
+
+async def _run_qwen_recovery() -> None:
+    from vllm.exceptions import GracefulHTTPError
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+    from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
+    from vllm_omni.engine.cohort_controller import CohortState
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    os.environ["VLLM_OMNI_COHORT_MAX_RESTARTS"] = "1"
+    os.environ["VLLM_OMNI_COHORT_RECOVERY_BACKOFF_S"] = "1"
+    service = AsyncOmni(
+        model=os.environ["VLLM_OMNI_QWEN_MODEL"],
+        enforce_eager=True,
+        step_execution=False,
+        max_num_seqs=1,
+        parallel_config=DiffusionParallelConfig(
+            data_parallel_size=2,
+            diffusion_dp_mode="cross_engine",
+            use_hsdp=True,
+            hsdp_data_parallel=True,
+            hsdp_replicate_size=1,
+            hsdp_shard_size=2,
+        ),
+        init_timeout=1800,
+        stage_init_timeout=1800,
+    )
+
+    async def generate(request_id: str):
+        params = OmniDiffusionSamplingParams(
+            height=256, width=256, seed=42, num_inference_steps=3, guidance_scale=1.0, true_cfg_scale=1.0
+        )
+        prompt = {"prompt": "a blue boat on the water under a cloudless sky", "modalities": ["image"]}
+        outputs = [out async for out in service.generate(prompt, request_id=request_id, sampling_params_list=[params])]
+        images = extract_images_from_outputs(outputs)
+        assert len(images) == 1 and images[0].size == (256, 256)
+        return images[0]
+
+    try:
+        engine = service.engine
+        controller = engine.cohort_controller
+        assert controller is not None
+        pool = engine.stage_pools[0]
+        (original,) = controller.cohorts_for_stage(0)
+        old_procs = [client._proc_manager.proc for client in pool.clients]
+        before = await generate("before")
+
+        # Only stop this child's first local stage process. Its monitor must
+        # detect the exit and the controller must retire the surviving peer.
+        assert len(old_procs) == 2 and all(proc.is_alive() for proc in old_procs)
+        old_procs[0].terminate()
+
+        async def wait_for_state(expected: CohortState) -> None:
+            while True:
+                state = controller.cohort_states(0)[original.group_id]
+                assert state is not CohortState.FAILED, pool.stage_unavailable_reason
+                if state is expected:
+                    return
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(wait_for_state(CohortState.RECOVERING), timeout=90)
+        assert not original.has_pending_exits and original._store is None
+        assert all(not proc.is_alive() for proc in old_procs)
+        assert not pool.live_replica_ids() and pool.is_stage_unavailable
+        with pytest.raises(GracefulHTTPError) as exc:
+            await asyncio.wait_for(generate("during"), timeout=10)
+        assert exc.value.http_status == 503
+        await asyncio.wait_for(wait_for_state(CohortState.ACTIVE), timeout=1850)
+        (replacement,) = controller.cohorts_for_stage(0)
+        assert replacement.generation == original.generation + 1
+        assert pool.live_replica_ids() == [0, 1] and not pool.is_stage_unavailable
+        new_procs = [client._proc_manager.proc for client in pool.clients]
+        assert all(proc.is_alive() for proc in new_procs)
+        assert {proc.pid for proc in old_procs}.isdisjoint(proc.pid for proc in new_procs)
+        after = await generate("after")
+        print(f"Recovered generation {replacement.generation}, identical pixels: {before.tobytes() == after.tobytes()}")
+    finally:
+        service.shutdown()
+    assert not replacement.has_pending_exits and replacement._store is None

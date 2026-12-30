@@ -28,13 +28,13 @@ from vllm.v1.executor.multiproc_executor import set_multiprocessing_worker_envs
 from vllm.v1.utils import shutdown
 
 from vllm_omni.diffusion.data import (
+    DEFAULT_DP_WAVE_TIMEOUT_S,
     SHUTDOWN_MESSAGE,
     AsyncDiffusionOutput,
     AsyncOutputKind,
     DiffusionOutput,
     uses_rank_local_dp_concurrency,
 )
-from vllm_omni.diffusion.distributed.bootstrap import DLO_DP_WAVE_TIMEOUT_S as _DLO_DP_WAVE_TIMEOUT_S
 from vllm_omni.diffusion.distributed.cohort_control import GenerationFault
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
@@ -189,9 +189,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     _active_step_queue: MessageQueue | None = None
     bootstrap_spec: BootstrapSpec | None = None
     _forward_progress: c_double | None = None
+    _dp_wave_timeout_s: float = DEFAULT_DP_WAVE_TIMEOUT_S
 
     def __init__(self, od_config: OmniDiffusionConfig, *, bootstrap_spec: BootstrapSpec | None = None) -> None:
         self.bootstrap_spec = bootstrap_spec
+        self._dp_wave_timeout_s = od_config.dp_wave_timeout_s
         super().__init__(od_config)
 
     @property
@@ -642,7 +644,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             return
         logger.error(
             "DLO DP collective wave timed out after %.1fs; shutting down the worker group: %s",
-            _DLO_DP_WAVE_TIMEOUT_S,
+            self._dp_wave_timeout_s,
             exc,
         )
         self._is_failed = True
@@ -751,7 +753,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             try:
                 results = self.collective_rpc(
                     "execute_model",
-                    timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                    timeout=self._dp_wave_timeout_s,
                     args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job),
                     unique_reply_rank=None,
                     exec_all_ranks=True,
@@ -795,7 +797,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     args=args,
                     unique_reply_rank=0,
                     exec_all_ranks=True,
-                    timeout=_DLO_DP_WAVE_TIMEOUT_S if self.bootstrap_spec is None else None,
+                    timeout=self._dp_wave_timeout_s if self.bootstrap_spec is None else None,
                 )
                 if isinstance(result, AsyncDiffusionOutput) and result.kind == AsyncOutputKind.COMPUTE_DONE:
                     if self.bootstrap_spec is not None and not result.async_output_id:
@@ -863,7 +865,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 args=(scheduler_output, self.od_config),
                 unique_reply_rank=0,
                 exec_all_ranks=True,
-                timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                timeout=self._dp_wave_timeout_s,
             )
         except TimeoutError as exc:
             # A rank that never replied leaves the process group unusable, so
@@ -924,7 +926,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 args=(scheduler_output,),
                 unique_reply_rank=0,
                 exec_all_ranks=True,
-                timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                timeout=self._dp_wave_timeout_s,
             )
         except TimeoutError as exc:
             self._fail_closed_on_dp_wave_timeout(exc)
@@ -977,7 +979,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         ):
             track_progress = self.bootstrap_spec is not None and timeout is None and method == "execute_model"
             if track_progress:
-                deadline = time.monotonic() + _DLO_DP_WAVE_TIMEOUT_S
+                deadline = time.monotonic() + self._dp_wave_timeout_s
             rpc_id = self._next_rpc_id()
             rpc_request["rpc_id"] = rpc_id
             fut: concurrent.futures.Future[AsyncDiffusionOutput] = concurrent.futures.Future()
@@ -998,7 +1000,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 if track_progress and self._forward_progress is not None:
                     assert deadline is not None
                     while True:
-                        deadline = max(deadline, self._forward_progress.value + _DLO_DP_WAVE_TIMEOUT_S)
+                        deadline = max(deadline, self._forward_progress.value + self._dp_wave_timeout_s)
                         remaining = deadline - time.monotonic()
                         if fut.done() or remaining <= 0:
                             break

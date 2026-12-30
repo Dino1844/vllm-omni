@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import runpy
 import threading
 from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
@@ -16,7 +17,7 @@ import torch.distributed as dist
 
 from tests.diffusion.distributed.dp_group_helpers import BOOTSTRAP, require_loopback, run_ranks
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
-from vllm_omni.diffusion.distributed import parallel_state
+from vllm_omni.diffusion.distributed import bootstrap, parallel_state
 from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerProc, WorkerWrapperBase
@@ -46,6 +47,38 @@ def test_bootstrap_spec_validates_rank_assignment():
     ]:
         with pytest.raises(ValueError, match=field):
             replace(spec, **changes)
+
+
+def test_bootstrap_does_not_read_execution_timeout(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "invalid")
+    # Exercise module initialization without replacing shared BootstrapSpec identities.
+    spec_class = runpy.run_path(bootstrap.__file__)["BootstrapSpec"]
+    spec = spec_class(generation=0, master_addr="localhost", master_port=0, dp_rank=0, dp_size=2)
+    assert spec.startup_timeout_s == 300.0
+
+
+@pytest.mark.parametrize("value", ["invalid", "", "0", "-1", "nan", "inf"])
+def test_mp_rejects_invalid_execution_timeout_before_launch(monkeypatch, value):
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", value)
+    config = OmniDiffusionConfig()
+    launch = Mock()
+    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_executor", launch)
+    with pytest.raises(ValueError, match="VLLM_OMNI_DLO_DP_WAVE_TIMEOUT"):
+        MultiprocDiffusionExecutor(config, bootstrap_spec=_spec())
+    launch.assert_not_called()
+
+
+def test_mp_freezes_execution_timeout_per_config(monkeypatch):
+    monkeypatch.setattr(MultiprocDiffusionExecutor, "_init_executor", lambda self: None)
+    monkeypatch.delenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", raising=False)
+    assert MultiprocDiffusionExecutor(OmniDiffusionConfig())._dp_wave_timeout_s == 600
+    config = OmniDiffusionConfig()
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "17.5")
+    executor = MultiprocDiffusionExecutor(config, bootstrap_spec=_spec())
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "42")
+    assert config.dp_wave_timeout_s == executor._dp_wave_timeout_s == 17.5
+    assert executor.bootstrap_spec.startup_timeout_s == 10
+    assert MultiprocDiffusionExecutor(OmniDiffusionConfig())._dp_wave_timeout_s == 42
 
 
 def test_bootstrap_scopes_rendezvous_keys_to_the_stage():
@@ -94,7 +127,8 @@ def test_bootstrap_executors_use_local_worker_indexes(monkeypatch):
     assert executor.collective_rpc("probe", exec_all_ranks=True) == ["reply", "reply"]
 
 
-def _external_bootstrap_gloo_worker(rank: int, spec: BootstrapSpec) -> None:
+def _external_bootstrap_gloo_worker(rank: int, spec: BootstrapSpec, config: OmniDiffusionConfig) -> None:
+    assert config.dp_wave_timeout_s == 17.5
     torch.set_num_threads(1)
     timeout = timedelta(seconds=30)
     spec = replace(spec, dp_rank=rank)
@@ -144,8 +178,13 @@ def _external_bootstrap_gloo_worker(rank: int, spec: BootstrapSpec) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
-def test_external_bootstrap_gloo():
+def test_external_bootstrap_gloo(monkeypatch):
     require_loopback()
     store = dist.TCPStore("127.0.0.1", 0, world_size=None, is_master=True, wait_for_workers=False)
     spec = replace(_spec(port=store.port), startup_timeout_s=45)
-    run_ranks(_external_bootstrap_gloo_worker, spec, nprocs=spec.dp_size)
+    # A spawned worker must inherit the resolved execution budget even if its environment changes.
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "17.5")
+    config = OmniDiffusionConfig()
+    assert config.dp_wave_timeout_s == 17.5
+    monkeypatch.setenv("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", "42")
+    run_ranks(_external_bootstrap_gloo_worker, spec, config, nprocs=spec.dp_size)
