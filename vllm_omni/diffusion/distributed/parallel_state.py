@@ -31,6 +31,7 @@ If you only need to use the distributed environment without model parallelism,
 
 import inspect
 import sys
+from datetime import timedelta
 from math import prod
 
 import torch
@@ -43,6 +44,7 @@ from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.platforms import current_omni_platform
 
 from .group_coordinator import (
+    DataParallelGroupCoordinator,
     GroupCoordinator,
     PipelineGroupCoordinator,
     SequenceParallelGroupCoordinator,
@@ -60,7 +62,7 @@ _WORLD: GroupCoordinator | None = None
 _SP: SequenceParallelGroupCoordinator | None = None
 _PP: PipelineGroupCoordinator | None = None
 _CFG: GroupCoordinator | None = None
-_DP: GroupCoordinator | None = None
+_DP: DataParallelGroupCoordinator | None = None
 _FS: GroupCoordinator | None = None  # Fully Sharded (HSDP shard dimension)
 _HSDP_REPLICATE: GroupCoordinator | None = None  # HSDP replica dimension
 _TEXT_ENCODER_TP: GroupCoordinator | None = None  # generic HF text-encoder TP
@@ -345,8 +347,8 @@ def get_classifier_free_guidance_rank():
 
 
 # DP
-def get_dp_group() -> GroupCoordinator:
-    assert _DP is not None, "pipeline model parallel group is not initialized"
+def get_dp_group() -> DataParallelGroupCoordinator:
+    assert _DP is not None, "data model parallel group is not initialized"
     return _DP
 
 
@@ -441,6 +443,9 @@ def init_distributed_environment(
     distributed_init_method: str = "env://",
     local_rank: int = -1,
     backend: str | None = None,
+    *,
+    store: torch.distributed.Store | None = None,
+    timeout: timedelta | None = None,
 ):
     if backend is None:
         backend = current_omni_platform.dist_backend
@@ -453,18 +458,18 @@ def init_distributed_environment(
         backend,
     )
     if not torch.distributed.is_initialized():
-        assert distributed_init_method is not None, (
-            "distributed_init_method must be provided when initializing distributed environment"
-        )
-        # this backend is used for WORLD
+        rendezvous = {"store": store} if store is not None else {"init_method": distributed_init_method}
         torch.distributed.init_process_group(
             backend=backend,
-            init_method=distributed_init_method,
             world_size=world_size,
             rank=rank,
+            **rendezvous,
+            **({"timeout": timeout} if timeout is not None else {}),
         )
-        device_id = torch.distributed.get_rank() % current_omni_platform.get_device_count()
-        current_omni_platform.set_device(current_omni_platform.get_torch_device(device_id))
+        device_ordinal = local_rank
+        if device_ordinal < 0:
+            device_ordinal = torch.distributed.get_rank() % current_omni_platform.get_device_count()
+        current_omni_platform.set_device(current_omni_platform.get_torch_device(device_ordinal))
     # set the local rank
     # local_rank is not available in torch ProcessGroup,
     # see https://github.com/pytorch/pytorch/issues/122816
@@ -523,6 +528,12 @@ def init_model_parallel_group(
         "classifier_free_guidance",
         "fully_shard",
     ], f"parallel_mode {parallel_mode} is not supported"
+    if parallel_mode == "data":
+        return DataParallelGroupCoordinator(
+            group_ranks=group_ranks,
+            local_rank=local_rank,
+            torch_distributed_backend=backend,
+        )
     if parallel_mode == "pipeline":
         return PipelineGroupCoordinator(
             group_ranks=group_ranks,
@@ -1036,7 +1047,7 @@ def _initialize_model_parallel(
     sp_group_ranks = get_rank_groups("sp")
     global _DP
     assert _DP is None, "data parallel group is already initialized"
-    _DP = init_model_parallel_group(
+    _DP = init_model_parallel_group(  # type: ignore[assignment]
         group_ranks=get_rank_groups("dp"),
         local_rank=get_world_group().local_rank,
         backend=backend,

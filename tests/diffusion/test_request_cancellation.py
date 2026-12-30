@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import timedelta
 from multiprocessing.shared_memory import SharedMemory
 from unittest.mock import patch
@@ -16,6 +17,8 @@ import pytest
 from vllm_omni.diffusion.cancellation import (
     RequestCancellationRegistry,
     check_request_cancellation,
+    defer_request_cancellation,
+    is_local_request_cancelled,
     request_cancellation_scope,
 )
 from vllm_omni.diffusion.data import DiffusionRequestAbortedError, OmniDiffusionConfig
@@ -65,6 +68,21 @@ def test_scope_restores_outer_state_and_does_not_leak_to_threads(registry):
         with pytest.raises(DiffusionRequestAbortedError):
             check_request_cancellation()
     check_request_cancellation()
+
+
+def test_termination_unwinds_a_deferred_call_after_its_signal_is_closed(registry):
+    name = registry.create("interrupted")
+    registry.cancel(["interrupted"])
+    with pytest.raises(SystemExit), ExitStack() as call, request_cancellation_scope([name]):
+        assert is_local_request_cancelled()
+        call.enter_context(defer_request_cancellation())
+        assert not is_local_request_cancelled()
+        check_request_cancellation()
+        raise SystemExit
+    assert not is_local_request_cancelled()
+    check_request_cancellation()
+    with request_cancellation_scope([name]):
+        assert is_local_request_cancelled()
 
 
 def test_mixed_batch_keeps_uncancelled_request_running(registry):
