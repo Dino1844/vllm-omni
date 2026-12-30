@@ -22,10 +22,11 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed
@@ -81,6 +82,9 @@ from .tensor_utils import (
     dtype_size as _dtype_size,
 )
 
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.hooks.component import ForwardOrder
+
 logger = init_logger(__name__)
 
 # A backend normally owns both objects below. This process-lifetime safety
@@ -99,6 +103,16 @@ _PINNED_HOST_ALLOCATOR_SETTINGS = {
     "pinned_use_cuda_host_register": "True",
     "pinned_num_register_threads": "8",
 }
+
+
+def _synchronize_streams_or_device(*streams: Any) -> None:
+    """Drain the streams that own the weights, or the device if a stream cannot be synchronized."""
+    unique = {id(stream): stream for stream in streams if stream is not None}
+    if not unique or any(not callable(getattr(stream, "synchronize", None)) for stream in unique.values()):
+        current_omni_platform.synchronize()
+        return
+    for stream in unique.values():
+        stream.synchronize()
 
 
 def _configure_pinned_host_allocator() -> None:
@@ -324,6 +338,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # weights, even if is_materialized sees a non-empty tensor left by
         # the other group.
         self._is_group_first: bool = False
+        self._check_block: Callable[[nn.Module, bool], None] | None = None
 
         # Group ID for per-slot contamination tracking.  Shared across all
         # hooks in the same group.  When a hook prefetches into a slot, it
@@ -556,7 +571,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         alignment_bytes = 256 if self.device.type != "cpu" else 1
         manifest = build_part_manifest(
             specs,
-            block_id=id(self.next_block),
+            block_id=0,
             part_id="block",
             weight_shard_size=self.dp_size,
             weight_shard_rank=self.rank,
@@ -729,9 +744,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             if callable(synchronize):
                 synchronize()
             else:
-                # Platform events normally expose synchronize().  Retain a
-                # correctness fallback for test and non-CUDA platform shims.
-                current_omni_platform.synchronize()
+                _synchronize_streams_or_device(self.copy_stream)
             self.cpu_staging_events[slot] = None
 
         slot_buffers = self.cpu_staging_buffers[slot]
@@ -767,14 +780,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
     @torch.compiler.disable
     def prefetch_layer(self, slot: int, non_blocking: bool = True) -> None:
-        """Prepare next block's weights into the shared device buffer for *slot*.
-
-        Uses the pre-allocated ``self.gpu_buffers[slot]`` instead of
-        allocating fresh tensors every layer.  This enforces the fixed
-        double-buffer memory bound (exactly 2 blocks on device).
-        """
+        """Copy and optionally gather the next block into the other device slot."""
         self.copy_stream.wait_stream(current_omni_platform.current_stream())
-
         evt = current_omni_platform.Event()
         gpu_weights = self.gpu_buffers[slot]
         assert gpu_weights is not None, f"gpu_buffers[{slot}] not allocated"
@@ -866,13 +873,10 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self._prefetch_done = evt
         self._prefetched_slot = slot
 
-        # Stamp the slot with this hook's group ID so that group-first
-        # hooks can detect whether another group has overwritten the slot.
         if self._shared_slot_group is not None:
             self._shared_slot_group[slot] = self._group_id
         if self._shared_slot_owner is not None:
             self._shared_slot_owner[slot] = id(self)
-
         self._bind_next_block(gpu_weights)
 
     def _bind_next_block(self, gpu_weights: dict[torch.dtype, torch.Tensor]) -> None:
@@ -967,7 +971,23 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     #  ModelHook interface                                                #
     # ------------------------------------------------------------------ #
 
+    def transfer_layout(self) -> object:
+        if self.manifest is not None:
+            return self.manifest.digest
+        return [
+            (
+                str(dtype),
+                self._ag_output_sizes[dtype],
+                self.cpu_shards[dtype].numel(),
+                [(m["name"], m["offset"], m["numel"], list(m["shape"]), list(m["stride"])) for m in metas],
+            )
+            for dtype, metas in self.metadata.items()
+        ]
+
     def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
+        if self._check_block is not None:
+            self._check_block(module, True)
+
         # Dynamic slot tracking: read current_slot from the previous hook's
         # _prefetched_slot (the slot where this block's data was actually
         # loaded).  This corrects the initial i%2 assignment for odd block
@@ -985,15 +1005,12 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # overwritten by another group since our last forward.  If the
         # slot still contains our own data (from the tail hook's async
         # prefetch), skip the sync-prefetch and just wait for the event.
-        # A later offload_layer() can release that prefetch without clearing
-        # the group stamp, so an unmaterialized block must re-fetch.
         if self._is_group_first and self._prev_hook is not None:
             slot_contaminated = True
             if self._shared_slot_group is not None:
                 slot_contaminated = weights_overwritten or self._shared_slot_group[self.current_slot] != self._group_id
-            if slot_contaminated or not self.is_materialized:
-                # Another group wrote this slot, or the stamped weights were released.
-                self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
+            if slot_contaminated:
+                self._prev_hook.prefetch_layer(self.current_slot, non_blocking=self._check_block is not None)
             elif not self.is_materialized:
                 # Component offload can clear the bindings while the tail's
                 # prefetch still owns this slot (e.g. a retry before denoise).
@@ -1003,6 +1020,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             # Always wait for data to be ready (handles both sync and async paths)
             self._prev_hook._wait_for_weights(self.current_slot)
         elif (not self.is_materialized or weights_overwritten) and self._prev_hook is not None:
+            if self._check_block is not None:
+                raise RuntimeError("DLO lost prefetched weights mid-pass")
             # A predecessor was skipped, or this block's retained view points
             # at a slot overwritten since its previous prefetch.
             self._prev_hook.prefetch_layer(self.current_slot, non_blocking=False)
@@ -1021,6 +1040,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
     def post_forward(self, module: nn.Module, output: Any) -> Any:
         self.offload_layer()
+        if self._check_block is not None:
+            self._check_block(module, False)
         return output
 
 
@@ -1111,10 +1132,13 @@ class PinnedResidentLayerGroup:
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
         retain_device_storage: bool = False,
         fused_sources: dict[int, Any] | None = None,
+        stream_scoped_offload: bool = False,
     ) -> None:
         self.device = device
         self.copy_stream = copy_stream
         self.loaded = False
+        self.stream_scoped_offload = stream_scoped_offload
+        self._loaded_stream: Any | None = None
         self.rank_local_mmap = rank_local_mmap
         self.registered_mmap = False
         self.pin_memory = pin_memory
@@ -1197,6 +1221,16 @@ class PinnedResidentLayerGroup:
                         ),
                     )
 
+    def _drain_for_offload(self) -> None:
+        if self.stream_scoped_offload:
+            _synchronize_streams_or_device(
+                current_omni_platform.current_stream(),
+                self.copy_stream,
+                self._loaded_stream,
+            )
+        else:
+            current_omni_platform.synchronize()
+
     def load(self) -> None:
         if self._load_error is not None:
             raise RuntimeError(self._load_error)
@@ -1210,7 +1244,7 @@ class PinnedResidentLayerGroup:
             self._bind_device_buffers(gpu_buffers)
         except BaseException:
             try:
-                current_omni_platform.synchronize()
+                self._drain_for_offload()
                 clear_tensor_storage(target for state in self._states for target in state["targets"].values())
             except BaseException as rollback_error:
                 # Keep transfers' backing alive until disable can drain and restore it.
@@ -1221,8 +1255,10 @@ class PinnedResidentLayerGroup:
                 )
                 raise
             gpu_buffers.clear()
+            self._loaded_stream = None
             raise
         self._gpu_buffers = gpu_buffers
+        self._loaded_stream = current_omni_platform.current_stream()
         self.loaded = True
 
     def _allocate_device_buffers(self) -> list[dict[torch.dtype, torch.Tensor]]:
@@ -1264,7 +1300,7 @@ class PinnedResidentLayerGroup:
                         if callable(synchronize):
                             synchronize()
                         else:
-                            current_omni_platform.synchronize()
+                            _synchronize_streams_or_device(self.copy_stream)
                     cpu_weights = DistributedLayerwiseOffloadHook._pack_mmap_sources(
                         state["cpu_sources"],
                         state["metadata"],
@@ -1290,15 +1326,13 @@ class PinnedResidentLayerGroup:
         if not self.loaded:
             return
 
-        # Denoise kernels consume these buffers on the current compute stream.
-        # Synchronize once at the stage boundary; no D2H copy is necessary
-        # because the pinned CPU master weights were never overwritten.
-        current_omni_platform.synchronize()
+        self._drain_for_offload()
         for state in self._states:
             for target in state["targets"].values():
                 set_tensor_storage(target, make_offload_placeholder(target))
         if release_storage or not self.retain_device_storage:
             self._gpu_buffers.clear()
+        self._loaded_stream = None
         self.loaded = False
 
     def restore_to_cpu(self) -> None:
@@ -1310,7 +1344,7 @@ class PinnedResidentLayerGroup:
         later enable cycle safe.
         """
         if self._load_error is not None:
-            current_omni_platform.synchronize()
+            self._drain_for_offload()
         self.offload()
 
         for state in self._states:
@@ -1361,11 +1395,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         self.copy_stream = current_omni_platform.Stream()
         self.comm_stream = current_omni_platform.Stream()
+        self.local_copy_stream = current_omni_platform.Stream() if config.independent_requests else self.copy_stream
         self.dp_group: torch.distributed.ProcessGroup | None = None
         self.dp_size = config.dp_size
         self.rank = 0
         self._blocks: list[list[nn.Module]] = []
         self._all_hook_groups: list[list[DistributedLayerwiseOffloadHook]] = []
+        self._dit_rings: list[tuple[list[DistributedLayerwiseOffloadHook], ForwardOrder]] = []
         self._tensor_inventory = OffloadTensorInventory()
         self._resident_blocks: list[nn.Module] = []
         self._resident_layer_group: PinnedResidentLayerGroup | None = None
@@ -1777,19 +1813,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_data_parallel_world_size,
             get_dp_group,
+            get_sp_group,
         )
 
-        # Determine which parallel group to use for sharding.
-        # When data_parallel_size > 1, use the DP group.
-        # When data_parallel_size == 1 but dp_size > 1 (set from sp_size in
-        # OffloadConfig), use the SP group for weight sharding.
         dp_world = get_data_parallel_world_size()
-        if dp_world > 1:
-            coord = get_dp_group()
-        else:
-            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
-
-            coord = get_sp_group()
+        coord = get_dp_group() if dp_world > 1 else get_sp_group()
+        if dp_world == 1:
             logger.info(
                 "Distributed layerwise offload: DP=1, using SP group (world_size=%d) for weight sharding",
                 coord.world_size,
@@ -1911,12 +1940,62 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 f"uses a {group_size}-rank collective (first fused tensor: {fused[0]!r})"
             )
 
+    def bind_dit_ring(self, dit: nn.Module, ranks: list[int], guards: ExitStack) -> list[object]:
+        """Check the installed AllGather ring and guard its native block hooks."""
+        from vllm_omni.diffusion.hooks.component import ForwardOrder
+
+        if not self.enabled or not self.config.independent_requests:
+            raise RuntimeError("Independent DLO requires an enabled, unbound backend with isolated buffers")
+        rings = [hooks for hooks in self._all_hook_groups if hooks and hooks[0].dp_size > 1]
+        paths = {module: name for name, module in dit.named_modules()}
+        matches = [ring for ring in rings if ring[0].next_block in paths]
+        if len(matches) != 1 or len(matches[0]) < 2 or any(ring is matches[0] for ring, _ in self._dit_rings):
+            raise ValueError("cross_engine requires one unbound AllGather ring per DiT with at least two blocks")
+        if self.dp_group is None or torch.distributed.get_process_group_ranks(self.dp_group) != ranks:
+            raise ValueError("DLO AllGather ranks differ from DP ranks")
+        hooks = matches[0]
+        order = ForwardOrder([hook.next_block for hook in hooks])
+        layout: list[object] = []
+        for index, hook in enumerate(hooks):
+            if hook.dp_group is not self.dp_group or hook.dp_size != len(ranks):
+                raise ValueError("All DLO hooks must use the same DP group")
+            if hook._prev_hook is not hooks[index - 1] or hook._is_group_first != (index == 1):
+                raise ValueError(f"Invalid DLO ring at step {index}")
+            if hook.next_block not in paths:
+                raise ValueError("DLO ring contains a block outside the final DiT")
+            registry = getattr(hook.next_block, "_hook_registry", None)
+            if registry is None or registry.get_hook(hook._HOOK_NAME) is not hooks[(index + 1) % len(hooks)]:
+                raise ValueError(f"Missing or replaced DLO hook on {paths[hook.next_block]}")
+            layout.append((paths[hook.next_block], hook.transfer_layout()))
+        for hook in hooks:
+            hook._check_block = order.check_block
+            guards.callback(setattr, hook, "_check_block", None)
+        self._dit_rings.append((hooks, order))
+        guards.callback(self._dit_rings.clear)
+        return layout
+
+    def dit_forward(self, index: int = 0) -> AbstractContextManager[None]:
+        """Check order in the selected ring before any prefetch."""
+        if not 0 <= index < len(self._dit_rings):
+            raise RuntimeError("Unbound DLO forward")
+        return self._dit_rings[index][1].traverse()
+
+    def prefetch_dit(self, index: int = 0) -> None:
+        """Advance the selected native ring, including its tail prefetch."""
+        with self.dit_forward(index):
+            hooks = self._dit_rings[index][0]
+            for index, source in enumerate(hooks, start=1):
+                hook = hooks[index % len(hooks)]
+                hook.pre_forward(source.next_block)
+                hook.post_forward(source.next_block, None)
+
     def _install_hook_group(
         self,
         blocks: Sequence[nn.Module] | nn.ModuleList,
         component: str,
         *,
         use_dit_mmap: bool = False,
+        force_rank_local: bool = False,
     ) -> list[DistributedLayerwiseOffloadHook]:
         """Install one circular block ring with the shared slot protocol.
 
@@ -1931,7 +2010,17 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if len(block_list) <= 1:
             raise ValueError("A distributed layerwise hook group requires at least two blocks")
 
-        group, group_size, group_rank = self._component_transport(component)
+        if force_rank_local:
+            group, group_size, group_rank = None, 1, 0
+        else:
+            group, group_size, group_rank = self._component_transport(component)
+        is_collective = group_size > 1 and group is not None
+        if self.config.independent_requests and not is_collective:
+            copy_stream = self.local_copy_stream
+            comm_stream = self.local_copy_stream
+        else:
+            copy_stream = self.copy_stream
+            comm_stream = self.comm_stream
         global_rank = self._global_worker_rank()
         rank_local_mmap = use_dit_mmap
         hooks: list[DistributedLayerwiseOffloadHook] = []
@@ -1969,8 +2058,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     group,
                     group_size,
                     group_rank,
-                    self.copy_stream,
-                    self.comm_stream,
+                    copy_stream,
+                    comm_stream,
                     self.config.pin_cpu_memory,
                     shared_buffers=[None, None],
                     rank_local_mmap=rank_local_mmap,
@@ -2090,7 +2179,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             stack.attrs[0],
             len(stack.blocks),
             sum(p.nelement() * p.element_size() for p in component.module.parameters()) / 1048576,
-            self._component_transport(DIT_COMPONENT)[1],
+            1 if self.config.independent_requests else self._component_transport(DIT_COMPONENT)[1],
         )
         # Keep the submodule's own non-block state resident by block identity,
         # so an attribute aliasing a streamed block is not placed with it.
@@ -2101,7 +2190,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             tensor_inventory=self._tensor_inventory,
         )
         self._install_hook_group(
-            stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+            stack.blocks,
+            DIT_COMPONENT,
+            use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT),
+            force_rank_local=self.config.independent_requests,
         )
 
     def _prepare_dit_non_block_modules(
@@ -2225,6 +2317,21 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # One resolver call validates the whole topology; an explicit selection
         # has already failed by the time any of the checks below run.
         resolved = resolve_offload_plan(pipeline, self.config)
+        if self.config.independent_requests:
+            if self.config.offloads(TEXT_ENCODER_COMPONENT) and self.config.uses_allgather(TEXT_ENCODER_COMPONENT):
+                raise ValueError("cross_engine requires rank-local text_encoder transfer")
+            seen: set[nn.Module] = set()
+            for dit in resolved.dits:
+                modules = set(dit.module.modules())
+                if seen & modules:
+                    raise ValueError("Independent DLO requires disjoint DiT roots")
+                seen.update(modules)
+            if (
+                not resolved.dits
+                or any(not dit.selected or len(dit.stacks) != 1 or not dit.stacks[0].streaming for dit in resolved.dits)
+                or not self.config.uses_allgather(DIT_COMPONENT)
+            ):
+                raise ValueError("cross_engine DLO requires one streamed AllGather stack per DiT")
         if self.host_weight_plan is not None and resolved.tensor_inventory.contains_independent(pipeline):
             raise ValueError("Independent CPU roots cannot use loader-owned host plans")
         self._tensor_inventory = resolved.tensor_inventory
@@ -2393,7 +2500,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._resident_layer_group = PinnedResidentLayerGroup(
                 self._resident_blocks,
                 self.device,
-                self.copy_stream,
+                self.local_copy_stream,
                 self.config.pin_cpu_memory,
                 rank_local_mmap=next(iter(resident_eligibility))
                 if resident_eligibility
@@ -2403,6 +2510,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 tensor_inventory=self._tensor_inventory,
                 retain_device_storage=resolved.retain_resident_storage,
                 fused_sources=self._mmap_fused_by_tensor_id,
+                stream_scoped_offload=self.config.independent_requests,
             )
             pipeline._dlo_residency_controller = self
             self._residency_pipeline_ref = weakref.ref(pipeline)
@@ -2423,65 +2531,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             )
             return
 
-        # Unified allocation: 2 shared output buffers + 2 shared shard buffers
-        # sized to the max block across ALL module groups (gen_layers +
-        # language_model).  Groups execute sequentially, so 2 buffers suffice.
-        unified_buffers = self._allocate_shared_buffers(all_hooks)
-        packed_hooks = [
-            (hook, payload.numel()) for hook in all_hooks if (payload := getattr(hook, "packed_bf16", None)) is not None
-        ]
-        if packed_hooks:
-            scratch_size = max(size for _, size in packed_hooks)
-            scratch = torch.empty(scratch_size, dtype=torch.uint8, device=self.device)
-            for hook, _ in packed_hooks:
-                hook.packed_bf16_scratch = scratch
-            original_bytes = sum(2 * hook._ag_output_sizes[torch.bfloat16] for hook, _ in packed_hooks)
-            logger.info(
-                "Packed rank-local BF16 weights for %d hooks from %.2f to %.2f GiB",
-                len(packed_hooks),
-                original_bytes / 1024**3,
-                sum(size for _, size in packed_hooks) / 1024**3,
-            )
-        allgather_hooks = [hook for hook in all_hooks if hook.dp_size > 1]
-        mmap_hooks = [hook for hook in all_hooks if hook.rank_local_mmap]
-        unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
-        unified_cpu_staging = None
-        cpu_staging_events = None
-        needs_staging = bool(mmap_hooks) or (
-            self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap
-        )
-        if needs_staging and not self._using_registered_mmap:
-            unified_cpu_staging = self._allocate_shared_cpu_staging_buffers(
-                mmap_hooks,
-                self._resident_layer_group,
-            )
-            cpu_staging_events = [None, None]
-            if self._resident_layer_group is not None:
-                # Resident and streamed layers execute in the same stage and
-                # reuse the same host slots. Events serialize slot reuse.
-                self._resident_layer_group._cpu_staging_buffers = [
-                    buffers for buffers in unified_cpu_staging if buffers is not None
-                ]
-                self._resident_layer_group._cpu_staging_events = cpu_staging_events
-
-        # Shared slot-group tracker: _shared_slot_group[slot] = group_id
-        # that last wrote to that slot.  Group-first hooks use this to
-        # skip sync-prefetch when the slot still contains their own data.
-        shared_slot_group = [-1, -1]
-        shared_slot_owner = [-1, -1]
-
-        for group_idx, group in enumerate(self._all_hook_groups):
-            for hook in group:
-                hook.gpu_buffers = unified_buffers
-                hook._owns_buffers = False
-                if unified_shard_buffers is not None and hook.dp_size > 1:
-                    hook.gpu_shard_buffers = unified_shard_buffers
-                if hook.rank_local_mmap and unified_cpu_staging is not None and cpu_staging_events is not None:
-                    hook.cpu_staging_buffers = unified_cpu_staging
-                    hook.cpu_staging_events = cpu_staging_events
-                hook._group_id = group_idx
-                hook._shared_slot_group = shared_slot_group
-                hook._shared_slot_owner = shared_slot_owner
+        groups = list(enumerate(self._all_hook_groups))
+        if self.config.independent_requests:
+            collective = [(idx, group) for idx, group in groups if group[0].dp_size > 1]
+            local = [(idx, group) for idx, group in groups if group[0].dp_size <= 1]
+            self._bind_hook_pool(collective, stage_mmap=False)
+            self._bind_hook_pool(local, stage_mmap=True)
+        else:
+            self._bind_hook_pool(groups, stage_mmap=True)
 
         # Defer every group's first prefetch until its first forward. DP ranks
         # may intentionally own different rank-local groups (for example only
@@ -2508,13 +2565,68 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._cleanup_after_loading()
         logger.info(
             "Distributed layer-wise offloading enabled on %d blocks across %d group(s), "
-            "transfers={%s}, unified shared_buffers=2, finalization=%.1fs, global_rank=%d",
+            "transfers={%s}, buffer_pools=%s, buffers_per_pool=2, finalization=%.1fs, global_rank=%d",
             total_blocks,
             len(self._all_hook_groups),
             transfer_summary,
+            "separate local and collective" if self.config.independent_requests else "unified",
             time.monotonic() - finalization_started,
             global_rank,
         )
+
+    def _bind_hook_pool(
+        self,
+        groups: list[tuple[int, list[DistributedLayerwiseOffloadHook]]],
+        *,
+        stage_mmap: bool,
+    ) -> None:
+        """Allocate and attach the shared slots for one transfer pool."""
+        hooks = [hook for _, group in groups for hook in group]
+        packed_hooks = [
+            (hook, payload.numel()) for hook in hooks if (payload := getattr(hook, "packed_bf16", None)) is not None
+        ]
+        if packed_hooks:
+            scratch_size = max(size for _, size in packed_hooks)
+            scratch = torch.empty(scratch_size, dtype=torch.uint8, device=self.device)
+            for hook, _ in packed_hooks:
+                hook.packed_bf16_scratch = scratch
+            original_bytes = sum(2 * hook._ag_output_sizes[torch.bfloat16] for hook, _ in packed_hooks)
+            logger.info(
+                "Packed rank-local BF16 weights for %d hooks from %.2f to %.2f GiB",
+                len(packed_hooks),
+                original_bytes / 1024**3,
+                sum(size for _, size in packed_hooks) / 1024**3,
+            )
+        allgather_hooks = [hook for hook in hooks if hook.dp_size > 1]
+        buffers = self._allocate_shared_buffers(hooks) if hooks else []
+        shards = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else []
+        staging = None
+        staging_events: list[Any | None] = [None, None]
+        if stage_mmap and not self._using_registered_mmap:
+            mmap_hooks = [hook for hook in hooks if hook.rank_local_mmap]
+            resident = self._resident_layer_group
+            if resident is not None and not resident.rank_local_mmap:
+                resident = None
+            if mmap_hooks or resident is not None:
+                staging = self._allocate_shared_cpu_staging_buffers(mmap_hooks, resident)
+                if resident is not None:
+                    resident._cpu_staging_buffers = [slot for slot in staging if slot is not None]
+                    resident._cpu_staging_events = staging_events
+
+        slot_group = [-1, -1]
+        slot_owner = [-1, -1]
+        for group_id, group in groups:
+            for hook in group:
+                hook.gpu_buffers = buffers
+                hook._owns_buffers = False
+                hook._group_id = group_id
+                hook._shared_slot_group = slot_group
+                hook._shared_slot_owner = slot_owner
+                if hook.dp_size > 1:
+                    hook.gpu_shard_buffers = shards
+                if hook.rank_local_mmap and staging is not None:
+                    hook.cpu_staging_buffers = staging
+                    hook.cpu_staging_events = staging_events
 
     def _release_mmap_handles(self) -> None:
         """Release source handles and the transport-owned HWR lease."""
@@ -2591,6 +2703,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             return
 
         self._clear_residency_controller()
+        self._dit_rings.clear()
 
         # A hook can leave the circular tail prefetch queued after the final
         # forward. Drain every transport before releasing hook-owned host or
