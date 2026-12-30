@@ -240,10 +240,13 @@ def _shared_lock(lock_path: Path) -> Iterator[int]:
 def host_memory_guard(
     model: str | os.PathLike[str] | None,
     worker_count: int,
-    *,
-    effective_copies: float | None = None,
 ) -> Iterator[None]:
-    """Reserve host memory for a diffusion startup while workers are created.
+    """Budget one host checkpoint per local worker before spawning the group.
+
+    Only the worker can verify which weights are covered by mmap or a host
+    weight plan. Even with DLO AllGather, ordinary loading can materialize a
+    private copy on every rank. Serializing those reads bounds transient
+    allocations while the loaded weights can stay resident together.
 
     The check is intentionally fail-closed for known local checkpoints.  A
     remote model identifier has no local size to inspect and is logged then
@@ -264,10 +267,9 @@ def host_memory_guard(
         yield
         return
 
-    copies = workers if effective_copies is None else max(1.0, float(effective_copies))
     multiplier = _env_float("VLLM_OMNI_HOST_MEMORY_GUARD_MULTIPLIER", _DEFAULT_MULTIPLIER)
     reserve_gib = _env_float("VLLM_OMNI_HOST_MEMORY_GUARD_RESERVE_GIB", _DEFAULT_RESERVE_GIB)
-    required_bytes = int(checkpoint_bytes * copies * multiplier + reserve_gib * _GIB)
+    required_bytes = int(checkpoint_bytes * workers * multiplier + reserve_gib * _GIB)
     lock_path = Path(os.environ.get("VLLM_OMNI_HOST_MEMORY_GUARD_LOCK_PATH", _DEFAULT_LOCK_PATH))
 
     with _shared_lock(lock_path) as lock_fd:
@@ -280,19 +282,18 @@ def host_memory_guard(
                 "Insufficient host memory for diffusion startup: "
                 f"available={available_bytes / _GIB:.1f} GiB, "
                 f"estimated_required={required_bytes / _GIB:.1f} GiB, "
-                f"checkpoint={checkpoint_bytes / _GIB:.1f} GiB, workers={workers}, copies={copies:.1f}, "
+                f"checkpoint={checkpoint_bytes / _GIB:.1f} GiB, workers={workers}, "
                 f"multiplier={multiplier:.2f}, reserve={reserve_gib:.1f} GiB. "
-                "Reduce local worker count, stop other launches, or enable DLO direct checkpoint mmap."
+                "Reduce the local worker count or free host memory before retrying."
             )
         else:
             logger.info(
                 "Host memory admission passed for diffusion startup: available=%.1f GiB, "
-                "estimated_required=%.1f GiB, checkpoint=%.1f GiB, workers=%d, copies=%.1f",
+                "estimated_required=%.1f GiB, checkpoint=%.1f GiB, workers=%d",
                 available_bytes / _GIB,
                 required_bytes / _GIB,
                 checkpoint_bytes / _GIB,
                 workers,
-                copies,
             )
         try:
             yield

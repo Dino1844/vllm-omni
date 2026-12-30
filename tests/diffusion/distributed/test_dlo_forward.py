@@ -55,6 +55,7 @@ def _start_worker(pipeline, backend, device) -> tuple[DiffusionWorker, Mock]:
     runner.pipeline = pipeline
     runner.offload_backend = backend
     worker = object.__new__(DiffusionWorker)
+    worker.od_config = runner.od_config
     worker.model_runner = runner
     worker.device = device
     worker.bootstrap_spec = replace(BOOTSTRAP, generation=0, dp_rank=torch.distributed.get_rank())

@@ -1815,7 +1815,14 @@ class DiffusionWorker:
         with torch.inference_mode(False):
             binding = self.model_runner.bind_dp_forward(group, self.bootstrap_spec.generation, stream)
         try:
-            self._dp = DPProgress(group, self.bootstrap_spec, self.device, binding, stream)
+            self._dp = DPProgress(
+                group,
+                self.bootstrap_spec,
+                self.device,
+                binding,
+                stream,
+                wave_timeout_s=self.od_config.dp_wave_timeout_s,
+            )
             self._dp.start()
         except BaseException:
             self._stop_dp()

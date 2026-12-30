@@ -199,7 +199,6 @@ class _CohortLaunchRecipe:
     group_id: str
     plans: tuple[ReplicaInitPlan, ...]
     stage_init_timeout: int
-    dlo_enabled: bool
 
 
 class StageRuntime:
@@ -1717,24 +1716,13 @@ class StageRuntime:
                 remaining = deadline - time.monotonic() if stage_init_timeout > 0 else stage_init_timeout
                 if stage_init_timeout > 0 and remaining <= 0:
                     raise TimeoutError("Diffusion cohort startup deadline expired")
-                diffusion_cfg = getattr(members[0].stage_cfg, "diffusion_config", members[0].stage_cfg)
-                dlo_enabled = bool(
-                    getattr(diffusion_cfg, "enable_distributed_layerwise_offload", False)
-                    or getattr(diffusion_cfg, "enable_submodule_offload", False)
-                    or getattr(diffusion_cfg, "host_weight_runtime_mode", "disabled") != "disabled"
-                )
                 recipes[(stage_id, group_id)] = _CohortLaunchRecipe(
                     stage_id=stage_id,
                     group_id=group_id,
                     plans=tuple(members),
                     stage_init_timeout=stage_init_timeout,
-                    dlo_enabled=dlo_enabled,
                 )
-                with host_memory_guard(
-                    self._model,
-                    len(members),
-                    effective_copies=1.0 if dlo_enabled else None,
-                ):
+                with host_memory_guard(self._model, len(members)):
                     clients.extend(group.start(members, spawn, self._init_cancelled, remaining))
         except BaseException:
             for group in groups:
@@ -1760,11 +1748,7 @@ class StageRuntime:
             return self._spawn_diffusion_cohort_member(stage_id, recipe.stage_init_timeout, plan, spec)
 
         try:
-            with host_memory_guard(
-                self._model,
-                len(rebuilt_plans),
-                effective_copies=1.0 if recipe.dlo_enabled else None,
-            ):
+            with host_memory_guard(self._model, len(rebuilt_plans)):
                 raw_clients = new_group.start(rebuilt_plans, spawn, self._init_cancelled, recipe.stage_init_timeout)
             new_clients = [client for client in raw_clients if client is not None]
             if len(new_clients) != len(rebuilt_plans):

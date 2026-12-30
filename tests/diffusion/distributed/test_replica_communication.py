@@ -283,6 +283,7 @@ def test_dp_work_precedes_barriers_and_idle_keys_are_reclaimed(dp_group, monkeyp
 def test_one_dp_role_per_exchange(dp_group, monkeypatch, arrival):
     """Force the publication race on either side of the worker's role decision."""
     worker = object.__new__(DiffusionWorker)
+    worker.od_config = SimpleNamespace(dp_wave_timeout_s=90)
     worker.device = torch.device("cpu")
     worker.model_runner = Mock()
     monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_worker.get_dp_group", lambda: dp_group)
@@ -322,6 +323,7 @@ def test_one_dp_role_per_exchange(dp_group, monkeypatch, arrival):
     worker.bootstrap_spec = replace(BOOTSTRAP, generation=37)
     worker._start_dp()
     try:
+        assert worker._dp._wave_timeout_s == 90
         worker.model_runner.bind_dp_forward.assert_called_once_with(dp_group, 37, None)
         assert publish.wait(5)
         with request_cancellation_scope([registry.create("request")], independent_dp=True):
@@ -385,7 +387,11 @@ def _run_early_shutdown(rank: int, port: int) -> None:
         for generation, case in enumerate(("cold", "partial", "timeout", "warmup_timeout", "different_phases")):
             runner = Mock(roots=[None])
             progress = DPProgress(
-                group, replace(BOOTSTRAP, generation=generation, dp_rank=rank), torch.device("cpu"), runner
+                group,
+                replace(BOOTSTRAP, generation=generation, dp_rank=rank),
+                torch.device("cpu"),
+                runner,
+                wave_timeout_s=30,
             )
             callback = Mock()
             progress.set_fault_callback(callback)
@@ -446,9 +452,10 @@ def test_worker_leaves_busy_loop_when_dp_shutdown_times_out():
 def test_watchdog_uses_configured_phase_budget(monkeypatch, warmup_done, age, expired):
     from vllm_omni.diffusion.worker import dp_progress
 
-    monkeypatch.setattr(dp_progress, "DLO_DP_WAVE_TIMEOUT_S", 400)
     monkeypatch.setattr(dp_progress, "time", SimpleNamespace(monotonic=lambda: age))
-    progress = DPProgress(Mock(), replace(BOOTSTRAP, startup_timeout_s=200), torch.device("cpu"), Mock())
+    progress = DPProgress(
+        Mock(), replace(BOOTSTRAP, startup_timeout_s=200), torch.device("cpu"), Mock(), wave_timeout_s=400
+    )
     progress._stopped.wait = Mock(side_effect=[False, True])
     progress._warmup_done = warmup_done
     progress._local_since = 0
@@ -457,13 +464,13 @@ def test_watchdog_uses_configured_phase_budget(monkeypatch, warmup_done, age, ex
 
 
 def test_warmup_requires_a_real_forward():
-    progress = DPProgress(Mock(is_first_rank=True), BOOTSTRAP, torch.device("cpu"), Mock())
+    progress = DPProgress(Mock(is_first_rank=True), BOOTSTRAP, torch.device("cpu"), Mock(), wave_timeout_s=30)
     with pytest.raises(RuntimeError, match="missed the real"):
         progress.warmup(lambda: None, timeout_s=1)
 
 
 def test_warmup_waits_for_trailing_gpu_events():
-    progress = DPProgress(Mock(), BOOTSTRAP, torch.device("cpu"), Mock())
+    progress = DPProgress(Mock(), BOOTSTRAP, torch.device("cpu"), Mock(), wave_timeout_s=30)
     progress._events.append((Mock(query=Mock(return_value=False)), time.monotonic()))
     with pytest.raises(TimeoutError, match="GPU"):
         progress._drain(time.monotonic() + 0.01)
@@ -472,7 +479,7 @@ def test_warmup_waits_for_trailing_gpu_events():
 def test_fault_releases_local_waiter_before_blocked_notification():
     from threading import Event, Thread
 
-    progress = DPProgress(Mock(), BOOTSTRAP, torch.device("cpu"), Mock())
+    progress = DPProgress(Mock(), BOOTSTRAP, torch.device("cpu"), Mock(), wave_timeout_s=30)
     entered, release, done = Event(), Event(), Event()
     observed = []
 

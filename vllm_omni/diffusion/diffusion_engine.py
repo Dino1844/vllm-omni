@@ -117,7 +117,7 @@ def _async_output_timeout() -> float:
     result pump are surfaced by the worker monitor and ``check_health``); it
     only aborts renders that are still making progress, throwing away the
     denoise that already completed. The default matches
-    ``_DLO_DP_WAVE_TIMEOUT_S`` in the same subsystem.
+    ``DEFAULT_DP_WAVE_TIMEOUT_S`` in the same subsystem.
 
     Resolved here rather than at import so a malformed value degrades to the
     default instead of raising on the request path: this runs inside

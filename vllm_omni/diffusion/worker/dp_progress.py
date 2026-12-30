@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.distributed.bootstrap import DLO_DP_WAVE_TIMEOUT_S, BootstrapSpec
+from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.diffusion.distributed.cohort_control import GenerationFault
 from vllm_omni.diffusion.distributed.group_coordinator import DataParallelGroupCoordinator, DPPhase
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
@@ -38,9 +38,12 @@ class DPProgress:
         device: torch.device,
         binding: BoundDPForward,
         stream: Any | None = None,
+        *,
+        wave_timeout_s: float,
     ) -> None:
         self._group = group
         self._bootstrap = bootstrap
+        self._wave_timeout_s = wave_timeout_s
         self.device = device
         self._binding = binding
         self.fault: GenerationFault | None = None
@@ -263,7 +266,7 @@ class DPProgress:
     def _monitor(self) -> None:
         while not self._stopped.wait(0.25):
             try:
-                timeout = DLO_DP_WAVE_TIMEOUT_S if self._warmup_done else self._bootstrap.startup_timeout_s
+                timeout = self._wave_timeout_s if self._warmup_done else self._bootstrap.startup_timeout_s
                 for label, start in (
                     ("commit", self._active_since),
                     ("pipeline", self._local_since),
