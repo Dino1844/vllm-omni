@@ -10,7 +10,10 @@ native ``F.silu(F.group_norm(...))`` when Triton is unavailable.
 
 from torch import nn
 
-from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia._cudnn import cudnn_settings
+from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia._cudnn import (
+    cudnn_settings,
+    effective_cudnn_benchmark,
+)
 from vllm_omni.model_executor.models.common.ops import fused_group_norm_silu
 
 
@@ -37,7 +40,7 @@ class ResnetBlock(nn.Module):
         # lowest-res mid, down/up-samplers, conv_in/out) whose activations are
         # negligible. A process-wide flag would instead silently change every
         # other model's conv behaviour in the same process.
-        with cudnn_settings(benchmark=self.cudnn_benchmark, deterministic=True):
+        with cudnn_settings(benchmark=effective_cudnn_benchmark(self.cudnn_benchmark), deterministic=True):
             h = x
             h = fused_group_norm_silu(
                 h, self.norm1.weight, self.norm1.bias, num_groups=self.norm1.num_groups, eps=self.norm1.eps

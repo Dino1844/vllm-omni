@@ -545,6 +545,8 @@ class OmniEngineBase:
             pd_config = self._detect_pd_config()
 
             membership_controller = self._runtime.create_membership_controller()
+            cohort_controller = self._runtime.create_cohort_controller()
+            self.cohort_controller = cohort_controller
 
             orchestrator = self._create_orchestrator(
                 request_async_queue=self.request_queue.async_q,
@@ -555,6 +557,7 @@ class OmniEngineBase:
                 async_chunk=self.async_chunk,
                 pd_config=pd_config,
                 membership_controller=membership_controller,
+                cohort_controller=cohort_controller,
                 running_counter=self._running_counter,
                 engines_waiting_counter=self._engines_waiting_counter,
                 transfer_emitter=self._transfer_emitter,

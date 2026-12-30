@@ -20,6 +20,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.config.stage_config import DiffusionStageRole, resolve_diffusion_stage_role
+from vllm_omni.diffusion.cache.stepcache.backend import is_stepcache_active
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
@@ -31,6 +32,7 @@ from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
     check_scheduler_sigmas,
     clear_scheduled_denoise_step_on_exit,
+    denoise_loop,
     get_forward_context,
     is_forward_context_available,
 )
@@ -454,6 +456,7 @@ class Wan22Pipeline(
     # Both CFG branches share latents, timestep and the active expert; UMT5
     # prompts are zero-padded back to max_sequence_length.
     supports_cfg_batching = True
+    independent_dp_backends: ClassVar = frozenset({"dlo"})
     supports_request_batch = True
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -733,7 +736,11 @@ class Wan22Pipeline(
         # length; None without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
         sigma_scheduled = is_forward_context_available() and bool(get_forward_context().attention_sigma_schedule)
-        with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
+        with (
+            self.progress_bar(total=len(timesteps)) as pbar,
+            clear_scheduled_denoise_step_on_exit(total_steps),
+            denoise_loop(enabled=not is_stepcache_active(self)),
+        ):
             for step_idx, t in enumerate(timesteps):
                 self._current_timestep = t
                 self.record_denoise_step(

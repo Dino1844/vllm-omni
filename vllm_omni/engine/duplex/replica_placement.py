@@ -141,6 +141,7 @@ class DuplexReplicaPlacement:
         self._sessions: dict[str, ReplicaReservation] = {}
         self._owners: dict[tuple[int, int], set[str]] = {replica: set() for replica in owned_replicas}
         self._unavailable: set[tuple[int, int]] = set()
+        self._lost_sessions: set[str] = set()
         self._cursor = 0
 
     @property
@@ -278,6 +279,7 @@ class DuplexReplicaPlacement:
 
     def release(self, session_id: str) -> None:
         """Release the whole session, independent of its request/turn lifetime."""
+        self._lost_sessions.discard(session_id)
         reservation = self._sessions.pop(session_id, None)
         if reservation is None:
             return
@@ -291,6 +293,12 @@ class DuplexReplicaPlacement:
             raise DuplexSessionError(
                 f"Unknown replica reservation for duplex session {session_id}",
                 code="unknown_session",
+                session_id=session_id,
+            )
+        if session_id in self._lost_sessions:
+            raise DuplexSessionError(
+                f"Replica state for duplex session {session_id} was lost during recovery",
+                code="replica_unavailable",
                 session_id=session_id,
             )
         unavailable = self._unavailable.intersection(reservation.replicas.items())
@@ -313,6 +321,14 @@ class DuplexReplicaPlacement:
             return set()
         self._unavailable.add(replica)
         return set(self._owners[replica])
+
+    def mark_recovered(self, stage_id: int, members: tuple[int, ...]) -> None:
+        """Reopen slots for new sessions while fencing owners of the previous generation."""
+        for member in members:
+            replica = (stage_id, member)
+            if replica in self._unavailable:
+                self._lost_sessions.update(self._owners[replica])
+                self._unavailable.remove(replica)
 
     def snapshot(self) -> ReplicaPlacementSnapshot:
         """Detached state for structured logs, metrics and diagnostics."""

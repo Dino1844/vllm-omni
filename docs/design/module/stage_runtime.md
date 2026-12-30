@@ -21,6 +21,8 @@ primary_code_paths:
   - vllm_omni/engine/stage_pool.py
   - vllm_omni/engine/stage_client.py
   - vllm_omni/engine/membership_controller.py
+  - vllm_omni/engine/cohort_controller.py
+  - vllm_omni/engine/diffusion_cohort.py
   - vllm_omni/engine/stage_engine_startup.py
   - vllm_omni/engine/stage_engine_core_client.py
   - vllm_omni/engine/stage_engine_core_proc.py
@@ -40,6 +42,9 @@ depends_on:
 validation_paths:
   - tests/engine/test_async_omni_engine_stage_init.py
   - tests/engine/test_membership_controller.py
+  - tests/engine/test_cohort_auto_recovery.py
+  - tests/engine/test_dlo_group_terminal_failure.py
+  - tests/diffusion/distributed/test_bootstrap_and_cohort_control.py
   - tests/engine/test_orchestrator.py
   - tests/engine/test_orchestrator_error_handling.py
   - tests/engine/test_single_stage_mode.py
@@ -141,6 +146,28 @@ for affected requests. The [`test_unregister_awaits_async_removal_handler_before
 checks that orchestration observes the removal before request cleanup.
 
 The implementation was checked at the revision in `last_verified_commit`.
+
+### Coupled diffusion groups
+
+In local `cross_engine` mode, engines accept requests independently but
+share collectives within each group. `StageRuntime` builds the groups and
+retains their launch plans. Once the pools are ready it transfers the
+groups to a single `DiffusionCohortController`. Ordinary stages keep their
+existing replica lifecycle. The controller validates control RPCs before
+any target receives a mixed-stage operation.
+
+When a member dies, the controller moves its group from `ACTIVE` to
+`RETIRING` and detaches every member synchronously. Only losing the last
+group closes stage admission. A group can enter `RECOVERING` only after
+all old peers have exited. Each attempt uses a new rendezvous generation.
+A complete replacement returns to `ACTIVE` in the original slots and
+wakes the output readers. Queued outputs and death notices carry their
+source client so a delayed event cannot target a replacement.
+
+Unconfirmed exits and exhausted restart budgets leave the group `FAILED`.
+Shutdown interrupts backoff, joins ongoing startup and closes unpublished
+peers. After the loop exits, synchronous teardown retries unconfirmed
+exits. See [recovery settings](../../user_guide/diffusion/parallelism/overview.md#group-failure-and-recovery).
 
 ## Candidate invariants
 

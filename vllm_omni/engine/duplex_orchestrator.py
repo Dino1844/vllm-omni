@@ -132,6 +132,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 frontend_count=frontend_count,
                 frontend_index=frontend_index,
             )
+            if self._cohorts is not None:
+                self._cohorts.on_recovered = self.replica_placement.mark_recovered
             # Replicas that exited before READY never emit a runtime death notification.
             for stage_id, pool in enumerate(self.stage_pools):
                 for replica_id, client in enumerate(pool.clients):
@@ -213,12 +215,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             and stage_id in self.plugin.resumable_downstream_stage_ids(stage_count=len(self.stage_pools))
         )
 
-    async def _retire_replica(self, stage_id: int, replica_id: int, reason: str) -> None:
-        """Mark a replica unavailable, stop dispatch to it, and fail its sessions.
-
-        Shared by the in-process engine-death path and the membership-detach path so
-        both reach the same placement/eviction/session-failure sequence.
-        """
+    def _detach_replica_sessions(self, stage_id: int, replica_id: int) -> set[str]:
+        """Capture owners before any await can replace the client in this slot."""
         owners = getattr(self, "_window_replicas", {})
         window_sessions = [sid for sid, (index, _) in owners.items() if stage_id == 0 and index == replica_id]
         for sid in window_sessions:
@@ -228,14 +226,16 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 # A timed-out utility call still belongs to the retired client.
                 if not release.cancel() and not release.cancelled():
                     release.exception()
-        if self.replica_placement is None:
-            if window_sessions:
-                pool = self.stage_pools[stage_id]
-                if 0 <= replica_id < pool.num_replicas and pool.clients[replica_id] is not None:
-                    pool.evict_replica(replica_id)
-                await self.session_manager.fail_sessions(window_sessions, reason=reason)
+        affected = set(window_sessions)
+        if self.replica_placement is not None:
+            affected.update(self.replica_placement.mark_unavailable(stage_id, replica_id))
+        return affected
+
+    async def _retire_replica(self, stage_id: int, replica_id: int, reason: str) -> None:
+        """Evict an independent replica and fail its sessions."""
+        affected = self._detach_replica_sessions(stage_id, replica_id)
+        if self.replica_placement is None and not affected:
             return
-        affected = set(self.replica_placement.mark_unavailable(stage_id, replica_id)) | set(window_sessions)
         pool = self.stage_pools[stage_id]
         if 0 <= replica_id < pool.num_replicas and pool.clients[replica_id] is not None:
             # Prevent dispatch before any cleanup await. Preserve request bindings
@@ -251,6 +251,18 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         *,
         failed_request_id: str | None = None,
     ) -> None:
+        if self._cohorts is not None and self._cohorts.owns_stage(stage_id):
+            affected: set[str] = set()
+            for member in self._cohorts.failure_members(stage_id, replica_id):
+                affected.update(self._detach_replica_sessions(stage_id, member))
+            # Only the controller may detach these slots. They may already
+            # contain a new generation when request cleanup returns.
+            await super()._handle_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
+            if affected:
+                await self.session_manager.fail_sessions(
+                    affected, reason=f"Coupled stage-{stage_id} is unavailable: {error}"
+                )
+            return
         await self._retire_replica(
             stage_id,
             replica_id,
@@ -566,6 +578,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         abort: bool = False,
         release_owners: bool = False,
         trace_error: str | None = None,
+        ignore_dead_replicas: bool = False,
     ) -> list[OutputMessage]:
         if not request_ids:
             return []
@@ -588,7 +601,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             cleanup_ids = list(dict.fromkeys(cleanup_ids))
         try:
             outputs = await super()._cleanup_request_ids(
-                cleanup_ids, abort=abort, release_owners=release_owners, trace_error=trace_error
+                cleanup_ids,
+                abort=abort,
+                release_owners=release_owners,
+                trace_error=trace_error,
+                ignore_dead_replicas=ignore_dead_replicas,
             )
             if closing_session_ids:
                 await self.session_manager.finalize_closed_sessions(closing_session_ids)

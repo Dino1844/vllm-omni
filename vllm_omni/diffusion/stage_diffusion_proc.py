@@ -44,6 +44,7 @@ from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.stage_control import HOST_LOCAL_METHODS, ensure_cohort_control_supported
+from vllm_omni.diffusion.startup_memory_guard import host_memory_guard
 from vllm_omni.distributed.omni_connectors.utils.serialization import (
     OmniMsgpackDecoder,
     OmniMsgpackEncoder,
@@ -168,7 +169,14 @@ class StageDiffusionProc:
     def initialize(self) -> None:
         """Enrich config, create DiffusionEngine and thread pool."""
         self._enrich_config()
-        self._engine = DiffusionEngine.make_engine(self._od_config, bootstrap_spec=self._bootstrap_spec)
+        # The parent StageRuntime holds the admission lock for a coupled group
+        # while all ranks are spawned. Child ranks must not reacquire it.
+        if self._bootstrap_spec is not None:
+            self._engine = DiffusionEngine.make_engine(self._od_config, bootstrap_spec=self._bootstrap_spec)
+        else:
+            worker_count = int(getattr(self._od_config, "num_gpus", None) or 1)
+            with host_memory_guard(self._od_config.model or self._model, worker_count):
+                self._engine = DiffusionEngine.make_engine(self._od_config, bootstrap_spec=self._bootstrap_spec)
         self._executor = ThreadPoolExecutor(max_workers=1)
         logger.info("StageDiffusionProc initialized with model: %s", self._model)
 

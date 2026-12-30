@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from contextlib import contextmanager
 
 import torch
+from vllm import envs
+
+
+def effective_cudnn_benchmark(requested: bool) -> bool:
+    """Disable cuDNN autotuning when batch-invariant execution is enabled."""
+    return bool(requested) and not envs.VLLM_BATCH_INVARIANT
 
 
 @contextmanager

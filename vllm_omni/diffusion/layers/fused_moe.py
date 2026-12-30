@@ -48,7 +48,11 @@ def _set_forward_context_dp_metadata(num_tokens: int) -> None:
     with torch.inference_mode(False):
         local = torch.tensor([num_tokens], dtype=torch.int64, device="cpu")
         counts = torch.empty(dp_group.world_size, dtype=torch.int64, device="cpu")
-        torch.distributed.all_gather_single(counts, local, group=dp_group.cpu_group)
+        all_gather_single = getattr(torch.distributed, "all_gather_single", None)
+        if all_gather_single is not None:
+            all_gather_single(counts, local, group=dp_group.cpu_group)
+        else:
+            torch.distributed.all_gather_into_tensor(counts, local, group=dp_group.cpu_group)
     forward_context.dp_metadata = _vllm_fc.DPMetadata(counts)
 
 
@@ -64,6 +68,7 @@ class FusedMoE:
         if runner is not None:
             return runner
         current_omni_platform.prepare_diffusion_op_runtime("fused_moe")
+        use_dp_metadata = kwargs.get("dp_size") != 1
 
         # Current vLLM FusedMoE handles output reduction internally.
         kwargs.pop("reduce_results", None)
@@ -82,7 +87,8 @@ class FusedMoE:
                 hidden_states = args[0]
             if hidden_states is not None:
                 _set_forward_context_num_tokens(hidden_states.shape[0])
-                _set_forward_context_dp_metadata(hidden_states.shape[0])
+                if use_dp_metadata:
+                    _set_forward_context_dp_metadata(hidden_states.shape[0])
 
         moe_runner.register_forward_pre_hook(_num_tokens_pre_hook, with_kwargs=True)
         current_omni_platform.register_additional_diffusion_fused_moe_hooks(moe_runner)
@@ -217,7 +223,7 @@ def check_expert_forward(
             rows = hidden.shape[0]
         for tensor, spec in zip((hidden, logits), inputs[order.modules[index]], strict=True):
             if (
-                not rows
+                rows is None
                 or tensor.shape != (rows, spec.shape[1])
                 or tensor.dtype != spec.dtype
                 or tensor.device != spec.device
@@ -232,6 +238,11 @@ def run_empty_experts(
     order: "ForwardOrder", inputs: dict[nn.Module, tuple[torch.Tensor, torch.Tensor]], config: VllmConfig
 ) -> None:
     """Dispatch peer tokens to local experts and combine results through vLLM."""
-    with order.traverse(), _vllm_fc.set_forward_context(None, config):
+    # The independent-EP warmup deliberately sends zero rows to every rank.
+    # Passing the token count still matters because vLLM's native MoE runner
+    # requires DPMetadata before its all-to-all dispatch.  Without it the
+    # startup warmup reaches ``all2all._get_sizes`` with no metadata and the
+    # whole cohort is torn down before the first real request.
+    with order.traverse(), _vllm_fc.set_forward_context(None, config, num_tokens=0):
         for runner, (hidden, logits) in inputs.items():
             runner(hidden_states=hidden, router_logits=logits)

@@ -1408,14 +1408,19 @@ class TestStageDiffusionClientErrorPropagation:
         client = self._make_client()
         client.check_health()
 
-    def test_local_shutdown_uses_existing_signal_path(self):
+    @pytest.mark.parametrize("backend", ["uni", "mp"])
+    def test_local_shutdown_signals_after_worker_grace(self, backend):
         client = self._make_client()
         client._zmq_ctx = MagicMock()
-        client._proc_manager.distributed_executor_backend = "mp"
-        client._proc_manager.wait_for_shutdown = MagicMock()
+        client._proc_manager.distributed_executor_backend = backend
+        client._proc_manager.uses_multiproc = backend == "mp"
+        client._proc_manager.wait_for_shutdown = MagicMock(return_value=False)
         client._proc_manager.shutdown = MagicMock()
         client.shutdown()
-        client._proc_manager.wait_for_shutdown.assert_not_called()
+        if backend == "mp":
+            client._proc_manager.wait_for_shutdown.assert_called_once()
+        else:
+            client._proc_manager.wait_for_shutdown.assert_not_called()
         client._proc_manager.shutdown.assert_called_once_with(timeout=10)
 
     def test_shutdown_waits_for_clean_subprocess_exit(self):

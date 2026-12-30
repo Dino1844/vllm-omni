@@ -162,7 +162,7 @@ def test_mp_shutdown_preserves_npu_worker_grace(monkeypatch, npu, exits):
     if npu:
         manager.wait_for_shutdown.assert_called_once_with(timeout=80.0)
     else:
-        manager.wait_for_shutdown.assert_not_called()
+        manager.wait_for_shutdown.assert_called_once_with(timeout=30.0)
     if npu and exits:
         manager.shutdown.assert_not_called()
     else:
@@ -183,7 +183,13 @@ def test_cohort_shutdown_waits_before_signalling_stage(mocker, sent, exits):
     client.shutdown()
 
     if sent:
-        manager.wait_for_shutdown.assert_called_once_with(timeout=20.0)
+        from vllm_omni.diffusion.executor import multiproc_executor as executor
+
+        worker_deadline = (
+            executor._WORKER_SHUTDOWN_GRACE_S + executor._WORKER_TERMINATE_GRACE_S + executor._WORKER_KILL_GRACE_S
+        )
+        manager.wait_for_shutdown.assert_called_once()
+        assert manager.wait_for_shutdown.call_args.kwargs["timeout"] > worker_deadline
     else:
         manager.wait_for_shutdown.assert_not_called()
     if exits:

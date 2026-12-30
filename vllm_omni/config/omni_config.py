@@ -327,6 +327,7 @@ class _ParallelConfigEngineOverrides(TypedDict, total=False):
     vae_parallel_mode: str
     text_encoder_tp_size: int
     use_hsdp: bool
+    diffusion_dp_mode: Literal["wave", "cross_engine"]
     hsdp_data_parallel: bool
     mask_sp_padding: bool
     hsdp_shard_size: int
@@ -938,6 +939,7 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
     text_encoder_tp_size: int = Field(default=1, ge=1)
     vae_parallel_mode: str = "tile"
     use_hsdp: bool = False
+    diffusion_dp_mode: Literal["wave", "cross_engine"] = "wave"
     hsdp_data_parallel: bool = False
     mask_sp_padding: bool = False
     hsdp_shard_size: int = -1

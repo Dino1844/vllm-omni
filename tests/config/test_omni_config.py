@@ -2511,6 +2511,7 @@ def test_sub_config_fields_match_structured_scopes():
         "vae_parallel_mode",
         "text_encoder_tp_size",
         "use_hsdp",
+        "diffusion_dp_mode",
         "hsdp_data_parallel",
         "mask_sp_padding",
         "hsdp_shard_size",

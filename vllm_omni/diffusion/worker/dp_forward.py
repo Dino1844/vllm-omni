@@ -53,8 +53,6 @@ def bind_dp_forward(
     kind = shared_dp_backend(runner.od_config)
     if not modules.dits or (kind != "dlo" and len(modules.dits) != 1):
         raise ValueError(f"cross_engine requires exactly one DiT or decoder for {kind}, found {modules.dit_names}")
-    if getattr(runner.od_config, "cache_backend", None) == "step_cache" and type(pipeline).__name__ != "Wan22Pipeline":
-        raise ValueError("Independent step_cache requires a Wan22Pipeline")
     if kind not in vars(type(pipeline)).get("independent_dp_backends", ()):
         raise ValueError(f"{type(pipeline).__name__} does not declare support for independent {kind} forwards")
     roots: list[tuple[Scope, Callable[[], None]]] = []

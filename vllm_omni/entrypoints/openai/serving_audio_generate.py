@@ -7,6 +7,7 @@ import torch
 from fastapi import Request
 from fastapi.responses import Response
 from vllm.entrypoints.generate.base.serving import GenerateBaseServing as OpenAIServing
+from vllm.exceptions import GracefulHTTPError
 from vllm.logger import init_logger
 from vllm.utils import random_uuid
 
@@ -191,7 +192,7 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
 
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
-        except ValueError as e:
+        except (ValueError, GracefulHTTPError) as e:
             return self.create_error_response(e)
         except Exception as e:
             logger.exception("Audio generation failed: %s", e)

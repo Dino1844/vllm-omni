@@ -20,6 +20,7 @@ from vllm.transformers_utils.runai_utils import ObjectStorageModel, is_runai_obj
 from vllm_omni.config.endpoint_policy import EndpointRestriction
 from vllm_omni.config.omni_config import (
     VllmOmniConfig,
+    _stage_engine_overrides,
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
@@ -852,11 +853,15 @@ class StageConfigFactory:
         # the CLI-default degrees would overwrite YAML and leave SP/world size
         # inconsistent with the requested device layout.
         parallel_fields = {item.name for item in fields(DiffusionParallelConfig) if item.init}
+        stage_engine = _stage_engine_overrides(stage_deploy)
+        nested = stage_engine.get("parallel_config")
+        if nested is not None and not isinstance(nested, Mapping):
+            raise TypeError("Stage 0 parallel_config in the deploy config must be a mapping")
         deploy_parallel = {
             name: value
-            for source in (deploy, stage_deploy)
+            for source in (vars(deploy), stage_engine, nested or {})
             for name in parallel_fields
-            if (value := getattr(source, name, None)) is not None
+            if (value := source.get(name)) is not None
         }
         if deploy_parallel:
             cli_parallel = {name: kwargs[name] for name in parallel_fields if kwargs.get(name) is not None}

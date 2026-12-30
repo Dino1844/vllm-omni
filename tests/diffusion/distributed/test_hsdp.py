@@ -588,3 +588,38 @@ def test_independent_hsdp_guards_the_actual_sharded_children(cpu_process_group):
                 x = block(x)
     assert all(not hasattr(module, "_hsdp_assist") for module in pipe.modules())
 
+
+def test_is_transformer_block_module_excludes_nested_sequential_children(cpu_process_group):
+    from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
+
+    assert is_transformer_block_module("transformer_blocks.0", object())
+    assert is_transformer_block_module("model.transformer_blocks.12", object())
+    assert is_transformer_block_module("single_transformer_blocks.3", object())
+    assert not is_transformer_block_module("transformer_blocks.0.img_mod.0", object())
+    assert not is_transformer_block_module("transformer_blocks.0.img_mlp.net.2", object())
+    assert not is_transformer_block_module("transformer_blocks", object())
+
+    class _NestedBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.img_mod = nn.Sequential(nn.SiLU(), nn.Linear(4, 4))
+            self.mlp = nn.Sequential(nn.Linear(4, 4), nn.GELU(), nn.Linear(4, 4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.mlp(self.img_mod(x))
+
+    class _Pipe(nn.Module):
+        _dit_modules = ["transformer"]
+
+    pipe = _Pipe()
+    root = pipe.transformer = nn.Module()
+    root.transformer_blocks = nn.ModuleList([_NestedBlock() for _ in range(2)])
+    mesh = DeviceMesh("cpu", torch.tensor([[0]]), mesh_dim_names=("replicate", "shard"))
+    hsdp_module.shard_model(
+        root,
+        mesh=mesh,
+        hsdp_shard_conditions=[is_transformer_block_module],
+    )
+    with ExitStack() as stack:
+        _, layout = hsdp_module.register_hsdp_assist(pipe, root, [0], stack)
+        assert layout[0] == ["transformer_blocks.0", "transformer_blocks.1"]

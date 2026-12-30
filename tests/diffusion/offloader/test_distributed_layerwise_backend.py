@@ -2867,6 +2867,39 @@ class TestMmapValidation:
         )
         assert result.plan.planned_source_prefixes == frozenset({"transformer."})
 
+    def test_root_component_source_preserves_runtime_prefix_for_mmap(self, tmp_path):
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file({"transformer.weight": torch.ones((1, 4), dtype=torch.float32)}, str(checkpoint_file))
+
+        class Pipeline(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer = nn.Linear(4, 1, bias=False)
+                self.weights_sources = [
+                    SimpleNamespace(
+                        model_or_path=str(tmp_path),
+                        subfolder=None,
+                        revision=None,
+                        prefix="",
+                    )
+                ]
+
+        pipeline = Pipeline()
+        result = build_checkpoint_mmap_plan(
+            pipeline,
+            dit_modules=(("transformer", pipeline.transformer),),
+            sources=tuple(pipeline.weights_sources),
+            model_path=str(tmp_path),
+            tensor_parallel_size=1,
+            use_hsdp=False,
+            online_quantization=False,
+        )
+
+        assert result.fallback_reason is None
+        assert result.plan is not None
+        assert result.plan.bindings["transformer.weight"].checkpoint_key == "transformer.weight"
+        assert result.plan.planned_source_prefixes == frozenset({""})
+
     def test_non_dedicated_component_source_falls_back_before_discovery(self):
         pipeline = nn.Module()
         pipeline.transformer = nn.Linear(2, 2, bias=False)

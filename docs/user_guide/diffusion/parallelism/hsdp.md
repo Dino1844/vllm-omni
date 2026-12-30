@@ -4,6 +4,7 @@
 
 - [Overview](#overview)
 - [Quick Start](#quick-start)
+- [Independent Qwen-Image requests](#independent-qwen-image-requests)
 - [Example Script](#example-script)
 - [Configuration Parameters](#configuration-parameters)
 - [Best Practices](#best-practices)
@@ -100,6 +101,49 @@ hardware.
 
 ---
 
+## Independent Qwen-Image requests
+
+For Qwen-Image, save the following as `qwen-hsdp.yaml`. Omit the
+top-level `pipeline` key so the server uses generic diffusion model
+discovery. Each engine handles its own request while both GPUs share the
+DiT.
+
+```yaml
+async_chunk: false
+stages:
+  - stage_id: 0
+    devices: "0,1"
+    model_class_name: QwenImagePipeline
+    distributed_executor_backend: mp
+    max_num_seqs: 1
+    enforce_eager: true
+    step_execution: false
+    hsdp_weight_load_strategy: pre_sharded
+    parallel_config:
+      diffusion_dp_mode: cross_engine
+      data_parallel_size: 2
+      use_hsdp: true
+      hsdp_data_parallel: true
+      hsdp_replicate_size: 1
+      hsdp_shard_size: 2
+```
+
+```bash
+vllm serve Qwen/Qwen-Image --omni --deploy-config qwen-hsdp.yaml
+```
+
+Check the worker logs for both FSDP ranks and the independent HSDP block
+count. Each engine runs its own text encoder and VAE. Only the DiT and
+its transformer blocks participate in FSDP2.
+
+Keep `hsdp_shard_size` equal to `data_parallel_size` and shard every
+transformer block. Both `full` and `pre_sharded` loading support this
+layout for unquantized Qwen-Image. Each GPU participates in FSDP2
+gathers even when it has no request. Independent execution wraps the
+DiT root and its outer blocks so CFG caching inside a block cannot
+change the collective order. This can change peak memory relative to
+the default wave layout. See [shared restrictions](overview.md#independent-requests-on-one-host).
+
 ## Example Script
 
 ### Offline Inference
@@ -145,6 +189,8 @@ In `DiffusionParallelConfig`:
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `use_hsdp` | bool | False | Enable HSDP |
+| `hsdp_data_parallel` | bool | False | Use HSDP ranks to process separate requests. Keep TP, SP, PP and CFG parallel sizes at 1. |
+| `diffusion_dp_mode` | str | `wave` | Schedule compatible requests together in one engine (`wave`) or independently in separate engines (`cross_engine`). |
 | `hsdp_shard_size` | int | -1 | Number of GPUs to shard weights across. `-1` = auto (requires other parallelism > 1) |
 | `hsdp_replicate_size` | int | 1 | Number of replica groups. Each group holds a full sharded copy |
 | `hsdp_shard_layers` | int | -1 | Number of leading DiT blocks to shard. `-1` = shard every block; `N` > 0 keeps blocks `N` and above resident (MiniMax-H3 only) |
@@ -154,6 +200,9 @@ In `DiffusionParallelConfig`:
 - `hsdp_replicate_size × hsdp_shard_size == world_size`
 - HSDP cannot be used with Tensor Parallelism, ordinary Data Parallelism,
   Pipeline Parallelism, or Expert Parallelism.
+- For independent requests on Qwen-Image, set `hsdp_data_parallel: true`,
+  `diffusion_dp_mode: cross_engine`, `hsdp_replicate_size: 1` and
+  `hsdp_shard_size` equal to `data_parallel_size` (greater than 1).
 
 ---
 
