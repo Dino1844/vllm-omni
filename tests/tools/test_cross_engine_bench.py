@@ -90,6 +90,15 @@ def test_compare_rejects_images_that_do_not_match_the_reported_size(tmp_path):
     assert not summary["passed"] and summary["num_compared"] == 0
 
 
+@pytest.mark.parametrize("baseline_relative", ["repeat-1", "baseline-parent"])
+def test_qwen_rejects_baseline_overlapping_any_repeat_output(tmp_path, baseline_relative):
+    output_dir = tmp_path / "candidate"
+    baseline_dir = output_dir / "repeat-1" if baseline_relative == "repeat-1" else tmp_path
+
+    with pytest.raises(ValueError, match="every repeat output directory"):
+        bench._validate_qwen_output_paths(output_dir, baseline_dir, repeats=2)
+
+
 @pytest.mark.parametrize("field", ["status", "seed", "prompt", "height", "width", "steps"])
 def test_compare_rejects_matching_but_incomplete_metadata(tmp_path, field):
     paths = [_report(tmp_path / directory) for directory in ("base", "candidate")]

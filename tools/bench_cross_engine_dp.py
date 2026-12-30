@@ -6,10 +6,11 @@
 Supports two reproducible benchmark modes:
 1. ``micro``: Real multi-GPU NCCL + DLO AllGather + ``DPProgress`` benchmark
    comparing ``denoise_loop=False`` vs ``denoise_loop=True`` across alternating
-   runs to directly measure collective amplification (assist count) and makespan.
-2. ``qwen``: Real ``Qwen-Image`` end-to-end 2-GPU benchmark comparing
-   ``cross_engine`` (with and without ``denoise_loop``) against ``wave`` DP on
-   identical HSDP sharding, with output image parity checks and peak VRAM.
+   runs. Each reported collective counts a shared forward round. A round
+   can issue many layer collectives.
+2. ``qwen``: Run one ``Qwen-Image`` variant with HSDP or DLO. Supply a workload
+   via ``--cases`` and use ``--baseline-dir`` for image verification. Without a
+   baseline the report records timings and leaves verification pending.
 """
 
 from __future__ import annotations
@@ -20,21 +21,24 @@ import copy
 import json
 import math
 import os
+import queue
 import statistics
 import subprocess
-import sys
 import threading
 import time
-from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from PIL import Image
+
+if __package__:
+    from .compare_cross_engine import _compare_images
+else:
+    from compare_cross_engine import _compare_images
 
 
 # ---------------------------------------------------------------------------
@@ -57,21 +61,10 @@ def _micro_worker(
 ) -> None:
     from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
-    from vllm_omni.diffusion.distributed.parallel_state import (
-        destroy_model_parallel,
-        init_distributed_environment,
-        initialize_model_parallel,
-    )
+    from vllm_omni.diffusion.distributed.parallel_state import get_world_group
     from vllm_omni.diffusion.forward_context import denoise_loop, set_forward_context
-    from vllm_omni.diffusion.offloader.base import OffloadConfig
-    from vllm_omni.diffusion.offloader.config import (
-        DIT_COMPONENT,
-        TEXT_ENCODER_COMPONENT,
-        DLOTransfer,
-        OffloadStrategy,
-    )
-    from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
-    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+    from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
+    from vllm_omni.diffusion.offloader import enable_offload_backend
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     class _Block(torch.nn.Module):
@@ -95,126 +88,90 @@ def _micro_worker(
                 x = block(x)
             return x
 
-    class _BenchPipeline(torch.nn.Module):
+    class _BenchPipeline(torch.nn.Module, SupportsComponentDiscovery):
         independent_dp_backends = frozenset({"dlo"})
-        _dit_modules = ["transformer"]
-        _encoder_modules: list[str] = []
-        _vae_modules: list[str] = []
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = []
+        _vae_modules: ClassVar[list[str]] = []
 
         def __init__(self, dim: int, blocks: int) -> None:
             super().__init__()
             self.transformer = _DiT(dim, blocks)
 
-    torch.cuda.set_device(rank)
-    device = torch.device(f"cuda:{rank}")
-    store = dist.TCPStore("127.0.0.1", port, world_size, is_master=(rank == 0), timeout=timedelta(seconds=60))
-    init_distributed_environment(
-        world_size=world_size,
-        rank=rank,
-        local_rank=rank,
-        backend="nccl",
-        store=dist.PrefixStore("micro_bench", store),
+    od_config = OmniDiffusionConfig(
+        enforce_eager=True,
+        step_execution=False,
+        max_num_seqs=1,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        parallel_config=DiffusionParallelConfig(data_parallel_size=world_size, diffusion_dp_mode="cross_engine"),
     )
-    initialize_model_parallel(data_parallel_size=world_size, backend="nccl")
-
-    backend: DistributedLayerwiseOffloadBackend | None = None
-    worker: DiffusionWorker | None = None
-    try:
-        torch.manual_seed(1234)
-        pipeline = _BenchPipeline(hidden_dim, num_blocks).to(dtype=torch.bfloat16)
-        golden = copy.deepcopy(pipeline).to(device=device)
-
-        cfg = OffloadConfig(
-            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-            pin_cpu_memory=True,
-            dp_size=world_size,
-            dlo_use_allgather=True,
-            components=frozenset({DIT_COMPONENT}),
-            dlo_transfers={
-                DIT_COMPONENT: DLOTransfer.ALLGATHER,
-                TEXT_ENCODER_COMPONENT: DLOTransfer.RANK_LOCAL,
-            },
-            independent_requests=True,
-        )
-        backend = DistributedLayerwiseOffloadBackend(cfg, device)
-        backend.enable(pipeline)
-
-        od_config = OmniDiffusionConfig(
-            model="micro-bench",
-            enforce_eager=True,
-            step_execution=False,
-            max_num_seqs=1,
-            enable_distributed_layerwise_offload=True,
-            parallel_config=DiffusionParallelConfig(
-                data_parallel_size=world_size,
-                diffusion_dp_mode="cross_engine",
-            ),
-        )
-        runner = object.__new__(DiffusionModelRunner)
-        runner.od_config = od_config
-        runner.pipeline = pipeline
-        runner.offload_backend = backend
-        runner._install_private_cancellation_hooks = lambda *_a, **_k: None
-
-        worker = object.__new__(DiffusionWorker)
-        worker.model_runner = runner
-        worker.device = device
-        worker.bootstrap_spec = BootstrapSpec(
+    worker = DiffusionWorker(
+        local_rank=rank,
+        rank=rank,
+        od_config=od_config,
+        skip_load_model=True,
+        set_proc_title=False,
+        bootstrap_spec=BootstrapSpec(
             generation=0,
             master_addr="127.0.0.1",
             master_port=port,
             dp_rank=rank,
             dp_size=world_size,
-        )
+            startup_timeout_s=60.0,
+        ),
+    )
+    try:
+        device = worker.device
+        runner = worker.model_runner
+        assert runner is not None and device is not None
+        torch.manual_seed(1234)
+        pipeline = _BenchPipeline(hidden_dim, num_blocks).to(dtype=torch.bfloat16)
+        golden = copy.deepcopy(pipeline).to(device=device)
 
-        counters = {"dit_forward": 0, "assist": 0}
-        orig_prefetch = backend.prefetch_dit
-        orig_dit_forward = backend.dit_forward
-
-        def _counted_prefetch(index: int = 0) -> None:
-            counters["assist"] += 1
-            return orig_prefetch(index)
-
-        def _counted_dit_forward(index: int = 0):
-            counters["dit_forward"] += 1
-            return orig_dit_forward(index)
-
-        backend.prefetch_dit = _counted_prefetch  # type: ignore[method-assign]
-        backend.dit_forward = _counted_dit_forward  # type: ignore[method-assign]
-
+        runner.pipeline, runner.offload_backend = enable_offload_backend(od_config, pipeline, device=device)
+        pipeline = runner.pipeline
         worker._start_dp()
+        progress = worker._dp
+        assert progress is not None
 
         x_init = torch.randn((4, 128, hidden_dim), device=device, dtype=torch.bfloat16)
 
         def _warmup() -> None:
-            with torch.no_grad(), worker._dp.request(), set_forward_context(None, od_config):
+            with torch.no_grad(), progress.request(), set_forward_context(worker.vllm_config, od_config):
                 _ = pipeline.transformer(x_init)
 
-        worker._dp.warmup(_warmup, timeout_s=60.0)
+        progress.warmup(_warmup, timeout_s=60.0)
+        (metrics,) = progress.metrics
+        # A short rank can still assist its peer on the shared device group
+        # while its request thread waits at a trial boundary. Use CPU barriers.
+        control_group = get_world_group()
 
-        # Compute golden final outputs for exactness verification (question 4 & 7).
+        # Reference uses the same weights, without sharding.
         my_steps = steps_per_rank[rank]
         with torch.no_grad():
             expected = x_init.clone()
             for _ in range(my_steps):
                 expected = golden.transformer(expected)
-            torch.cuda.synchronize(device)
+            torch.accelerator.synchronize(device)
 
         records: list[dict[str, Any]] = []
         # Alternating A/B order across trials: (False, True, False, True, ...)
         schedule = [mode for _ in range(trials) for mode in (False, True)]
         for run_idx, use_denoise_loop in enumerate(schedule):
-            dist.barrier()
-            torch.cuda.synchronize(device)
-            counters["dit_forward"] = 0
-            counters["assist"] = 0
-            dist.barrier()
+            control_group.barrier()
+            torch.accelerator.synchronize(device)
+            real_before, assist_before = metrics.real_steps, metrics.assist_steps
+            control_group.barrier()
 
             t0 = time.perf_counter()
             if rank > 0 and stagger_ms > 0:
                 time.sleep((stagger_ms * rank) / 1000.0)
 
-            with torch.no_grad(), worker._dp.request(), set_forward_context(None, od_config):
+            with torch.no_grad(), progress.request(), set_forward_context(worker.vllm_config, od_config):
                 x = x_init.clone()
                 with denoise_loop(enabled=use_denoise_loop):
                     for step in range(my_steps):
@@ -222,17 +179,18 @@ def _micro_worker(
                         if step + 1 < my_steps and sampler_sleep_ms > 0:
                             # Simulate rank-local scheduler/CFG host work between denoise calls.
                             time.sleep(sampler_sleep_ms / 1000.0)
-            torch.cuda.synchronize(device)
+            torch.accelerator.synchronize(device)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             max_abs_err = float((x - expected).abs().max().item())
-            dist.barrier()
+            control_group.barrier()
             makespan_ms = (time.perf_counter() - t0) * 1000.0
 
-            # Note: prefetch_dit() enters dit_forward(), so dit_forward counts ALL
-            # collective rounds (real + assist) on this rank.
-            total_rounds = counters["dit_forward"]
-            assist_rounds = counters["assist"]
-            real_rounds = total_rounds - assist_rounds
+            # The same counters drive worker telemetry. A round is one real
+            # or assisting forward, independent of the number of sharded blocks.
+            real_rounds = metrics.real_steps - real_before
+            assist_rounds = metrics.assist_steps - assist_before
+            if real_rounds != my_steps or not math.isfinite(max_abs_err):
+                raise RuntimeError(f"Invalid result on rank {rank}: {real_rounds=} expected {my_steps}, {max_abs_err=}")
             records.append(
                 {
                     "run_idx": run_idx,
@@ -241,7 +199,7 @@ def _micro_worker(
                     "steps": my_steps,
                     "real_calls": real_rounds,
                     "assist_calls": assist_rounds,
-                    "total_collectives": total_rounds,
+                    "total_collectives": real_rounds + assist_rounds,
                     "rank_elapsed_ms": round(elapsed_ms, 2),
                     "makespan_ms": round(makespan_ms, 2),
                     "max_abs_err": max_abs_err,
@@ -251,21 +209,7 @@ def _micro_worker(
         worker.wait_for_shutdown(timeout_s=30.0)
         result_queue.put((rank, records))
     finally:
-        if worker is not None and getattr(worker, "_dp", None) is not None:
-            worker._dp.close()
-        if backend is not None and backend.enabled:
-            backend.disable()
-        destroy_model_parallel()
-        if dist.is_initialized():
-            dist.destroy_process_group()
-
-
-def _open_tcp_port() -> int:
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        worker.shutdown()
 
 
 def run_micro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
@@ -273,13 +217,20 @@ def run_micro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     steps = [int(x) for x in args.steps.split(",")]
     if len(steps) != world_size:
         raise ValueError(f"--steps must have {world_size} comma-separated entries, got {steps}")
-    port = _open_tcp_port()
+    if world_size < 2 or min(*steps, args.trials, args.num_blocks, args.hidden_dim) <= 0:
+        raise ValueError("micro requires at least two ranks and positive steps, trials, blocks and hidden size")
+    if not all(math.isfinite(ms) and ms >= 0 for ms in (args.stagger_ms, args.sampler_sleep_ms)):
+        raise ValueError("stagger and sampler sleep must be finite, nonnegative durations")
+    if os.environ.get("VLLM_OMNI_DP_DENOISE_LOOP", "1").strip().lower() in {"0", "false", "off", "no"}:
+        raise ValueError("micro requires VLLM_OMNI_DP_DENOISE_LOOP enabled to compare both modes")
+    # Own the rendezvous for the whole run, as the stage launcher does.
+    store = dist.TCPStore("127.0.0.1", 0, world_size=None, is_master=True, wait_for_workers=False)
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     procs = [
         ctx.Process(
             target=_micro_worker,
-            args=(rank, world_size, port),
+            args=(rank, world_size, store.port),
             kwargs={
                 "num_blocks": args.num_blocks,
                 "hidden_dim": args.hidden_dim,
@@ -292,30 +243,43 @@ def run_micro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         )
         for rank in range(world_size)
     ]
-    for p in procs:
-        p.start()
     per_rank: dict[int, list[dict[str, Any]]] = {}
     deadline = time.monotonic() + 300.0
-    while len(per_rank) < world_size:
-        try:
-            r, recs = q.get(timeout=0.5)
-            per_rank[r] = recs
-        except Exception:
-            for p in procs:
-                if not p.is_alive() and p.exitcode not in (0, None):
-                    for other in procs:
-                        if other.is_alive():
-                            other.terminate()
-                    raise RuntimeError(f"Micro worker exited early with code {p.exitcode}")
-            if time.monotonic() >= deadline:
-                for other in procs:
-                    if other.is_alive():
-                        other.terminate()
-                raise TimeoutError("Micro benchmark timed out waiting for workers")
-    for p in procs:
-        p.join(timeout=60)
-        if p.exitcode != 0:
-            raise RuntimeError(f"Micro worker exited with code {p.exitcode}")
+    try:
+        for p in procs:
+            p.start()
+        while len(per_rank) < world_size:
+            try:
+                rank, records = q.get(timeout=0.5)
+            except queue.Empty:
+                for p in procs:
+                    if p.exitcode not in (0, None):
+                        raise RuntimeError(f"Micro worker exited early with code {p.exitcode}")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Micro benchmark timed out waiting for workers")
+                continue
+            if rank not in range(world_size) or rank in per_rank or len(records) != 2 * args.trials:
+                raise RuntimeError(f"Invalid micro benchmark results from rank {rank}")
+            per_rank[rank] = records
+        for p in procs:
+            p.join(timeout=60)
+            if p.exitcode != 0:
+                raise RuntimeError(f"Micro worker exited with code {p.exitcode}")
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.pid is not None:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+        q.close()
+
+    for trial in zip(*(per_rank[rank] for rank in range(world_size))):
+        if len({r["total_collectives"] for r in trial}) != 1:
+            raise RuntimeError(f"Ranks disagree on shared forward counts: {trial}")
 
     def _summarize(enabled: bool) -> dict[str, Any]:
         runs_r0 = [r for r in per_rank[0] if r["denoise_loop"] is enabled]
@@ -350,6 +314,7 @@ def run_micro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     collective_reduction = 1.0 - (on_summary["total_collectives_median"] / off_summary["total_collectives_median"])
     return {
         "mode": "micro_nccl_dlo_dp_progress",
+        "collective_unit": "shared_forward_round",
         "config": {
             "dp_size": world_size,
             "num_blocks": args.num_blocks,
@@ -359,6 +324,7 @@ def run_micro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "stagger_ms": args.stagger_ms,
             "trials_per_side": args.trials,
         },
+        "rank_results": per_rank,
         "denoise_loop_off": off_summary,
         "denoise_loop_on": on_summary,
         "makespan_speedup": round(speedup, 3),
@@ -389,33 +355,6 @@ def _sample_gpu_memory_mib(gpu_indices: list[int], stop_evt: threading.Event, pe
         stop_evt.wait(0.25)
 
 
-def _compare_images(base_path: Path, cand_path: Path, *, min_psnr: float = 35.0, max_mae: float = 2.0) -> dict[str, Any]:
-    if not base_path.exists():
-        return {"status": "MISSING_BASELINE", "passed": False}
-    if not cand_path.exists():
-        return {"status": "MISSING_CANDIDATE", "passed": False}
-    base_img = Image.open(base_path).convert("RGB")
-    cand_img = Image.open(cand_path).convert("RGB")
-    if base_img.size != cand_img.size:
-        return {"status": "SIZE_MISMATCH", "passed": False}
-    base_arr = np.asarray(base_img, dtype=np.float64)
-    cand_arr = np.asarray(cand_img, dtype=np.float64)
-    diff = np.abs(base_arr - cand_arr)
-    mae = float(diff.mean())
-    mse = float(np.mean((base_arr - cand_arr) ** 2))
-    max_diff = int(diff.max())
-    psnr = float("inf") if mse == 0.0 else float(10.0 * math.log10((255.0**2) / mse))
-    passed = psnr >= min_psnr and mae <= max_mae
-    return {
-        "status": "EXACT" if max_diff == 0 else ("PASS" if passed else "FAIL"),
-        "passed": passed,
-        "psnr_db": None if math.isinf(psnr) else round(psnr, 3),
-        "psnr_inf": math.isinf(psnr),
-        "mae": round(mae, 5),
-        "max_abs_diff": max_diff,
-    }
-
-
 def _extract_first_pil(outputs: list[Any]) -> Image.Image:
     from diffusers.utils import numpy_to_pil
 
@@ -436,6 +375,19 @@ def _extract_first_pil(outputs: list[Any]) -> Image.Image:
     return first
 
 
+def _validate_qwen_output_paths(output_dir: Path, baseline_dir: Path | None, repeats: int) -> None:
+    """Reject output and baseline directories that could overwrite evidence."""
+    if baseline_dir is None:
+        return
+
+    baseline = baseline_dir.resolve()
+    output_dirs = [output_dir.resolve()]
+    output_dirs.extend((output_dir / f"repeat-{rep}").resolve() for rep in range(1, repeats))
+    for output in output_dirs:
+        if output == baseline or output.is_relative_to(baseline) or baseline.is_relative_to(output):
+            raise ValueError("baseline and every repeat output directory must be separate")
+
+
 async def _run_qwen_variant(
     *,
     model_path: str,
@@ -452,6 +404,15 @@ async def _run_qwen_variant(
     from vllm_omni.entrypoints.async_omni import AsyncOmni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
+    if not cases or repeats < 1:
+        raise ValueError("Qwen requires nonempty cases and at least one repeat")
+    ids = [case["id"] for case in cases]
+    if any(not isinstance(cid, str) or not cid.strip() or cid != Path(cid).name or cid == ".." for cid in ids):
+        raise ValueError("case IDs must be nonempty file names")
+    if len(set(ids)) != len(ids):
+        raise ValueError("case IDs must be unique")
+    _validate_qwen_output_paths(output_dir, baseline_dir, repeats)
+
     if backend == "hsdp":
         parallel_config = DiffusionParallelConfig(
             data_parallel_size=dp_size,
@@ -467,7 +428,13 @@ async def _run_qwen_variant(
             data_parallel_size=dp_size,
             diffusion_dp_mode=dp_mode,
         )
-        extra_kwargs = {"enable_distributed_layerwise_offload": True}
+        extra_kwargs = {
+            "diffusion_offload_config": {
+                "mode": "layer",
+                "components": ["dit"],
+                "layer_options": {"dit": {"weight_transfer": "allgather"}},
+            },
+        }
     else:
         raise ValueError(f"Unsupported backend {backend!r}")
 
@@ -503,6 +470,7 @@ async def _run_qwen_variant(
         return prompt_dict, [sp]
 
     run_summaries: list[dict[str, Any]] = []
+    verification: dict[str, Any] = {}
     errors = 0
     try:
         # Run 1 warmup pass (1 short request) + `repeats` timed concurrent heterogeneous passes.
@@ -512,6 +480,9 @@ async def _run_qwen_variant(
 
         for rep in range(repeats):
             per_case: dict[str, dict[str, Any]] = {}
+            images: dict[str, Image.Image] = {}
+            repeat_dir = output_dir if rep == 0 else output_dir / f"repeat-{rep}"
+            repeat_dir.mkdir(exist_ok=True)
             t_wall0 = time.perf_counter()
 
             async def _run_one(case: dict[str, Any], stagger_s: float) -> None:
@@ -523,14 +494,27 @@ async def _run_qwen_variant(
                 t0 = time.perf_counter()
                 try:
                     outs: list[Any] = []
-                    async for out in engine.generate(prompt_dict, request_id=f"{cid}-r{rep}", sampling_params_list=sp_list):
+                    async for out in engine.generate(
+                        prompt_dict, request_id=f"{cid}-r{rep}", sampling_params_list=sp_list
+                    ):
                         outs.append(out)
                     elapsed = time.perf_counter() - t0
-                    img = _extract_first_pil(outs)
-                    out_path = output_dir / f"{cid}.png"
-                    if rep == 0:
-                        img.save(out_path)
-                    per_case[cid] = {"latency_s": round(elapsed, 4), "status": "ok", "image_path": str(out_path)}
+                    image = _extract_first_pil(outs)
+                    if image.size != (sp_list[0].width, sp_list[0].height):
+                        raise ValueError(f"Unexpected image size for {cid}: {image.size}")
+                    images[cid] = image
+                    per_case[cid] = {
+                        "latency_s": round(elapsed, 4),
+                        "status": "ok",
+                        "seed": sp_list[0].seed,
+                        "prompt": case["prompt"],
+                        "negative_prompt": case.get("negative_prompt"),
+                        "height": sp_list[0].height,
+                        "width": sp_list[0].width,
+                        "steps": sp_list[0].num_inference_steps,
+                        "guidance_scale": sp_list[0].guidance_scale,
+                        "true_cfg_scale": sp_list[0].true_cfg_scale,
+                    }
                 except Exception as exc:
                     errors += 1
                     per_case[cid] = {"latency_s": round(time.perf_counter() - t0, 4), "status": f"error: {exc}"}
@@ -538,15 +522,23 @@ async def _run_qwen_variant(
             # Stagger request arrivals slightly (0s, 0.25s, 0.5s) to exercise realistic heterogeneous arrival.
             await asyncio.gather(*(_run_one(case, idx * 0.25) for idx, case in enumerate(cases)))
             wall_s = time.perf_counter() - t_wall0
+            # Image encoding and verification are outside the timed workload.
+            for cid, img in images.items():
+                out_path = repeat_dir / f"{cid}.png"
+                img.save(out_path)
+                per_case[cid]["image_path"] = str(out_path.relative_to(output_dir.parent))
+                if baseline_dir is not None:
+                    key = cid if rep == 0 else f"repeat-{rep}/{cid}"
+                    verification[key] = _compare_images(baseline_dir / f"{cid}.png", out_path, expected_size=img.size)
             run_summaries.append({"repeat": rep, "wall_s": round(wall_s, 4), "cases": per_case})
     finally:
         engine.shutdown()
 
-    verification: dict[str, Any] = {}
-    if baseline_dir is not None:
-        for case in cases:
-            cid = case["id"]
-            verification[cid] = _compare_images(baseline_dir / f"{cid}.png", output_dir / f"{cid}.png")
+    passed = None
+    if errors:
+        passed = False
+    elif baseline_dir is not None:
+        passed = len(verification) == repeats * len(cases) and all(v["passed"] for v in verification.values())
 
     walls = [r["wall_s"] for r in run_summaries]
     return {
@@ -562,6 +554,8 @@ async def _run_qwen_variant(
         "errors": errors,
         "runs": run_summaries,
         "verification": verification,
+        "verification_status": "UNVERIFIED" if passed is None else ("PASS" if passed else "FAIL"),
+        "passed": passed,
     }
 
 
@@ -578,8 +572,10 @@ def main() -> int:
     parser.add_argument("--stagger-ms", type=float, default=3.0)
     parser.add_argument("--trials", type=int, default=5)
     # Qwen mode args
-    parser.add_argument("--cases", type=Path, default=Path("/home/jiacheng/dep-work/qwen_benchmark/cases_qwen.json"))
-    parser.add_argument("--baseline-dir", type=Path, default=Path("/home/jiacheng/dep-work/qwen_benchmark/baseline_1gpu"))
+    parser.add_argument("--cases", type=Path, help="Qwen workload JSON with model_path and cases")
+    parser.add_argument(
+        "--baseline-dir", type=Path, help="Compare every repeat against <case_id>.png in this directory"
+    )
     parser.add_argument("--dp-mode", choices=["cross_engine", "wave"], default="cross_engine")
     parser.add_argument("--backend", choices=["hsdp", "dlo"], default="hsdp")
     parser.add_argument("--repeats", type=int, default=3)
@@ -590,10 +586,13 @@ def main() -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.mode == "micro":
         result = run_micro_benchmark(args)
+        result["passed"] = not any(result[key]["errors"] for key in ("denoise_loop_on", "denoise_loop_off"))
         args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
         print(json.dumps(result, indent=2), flush=True)
-        return 0
+        return 0 if result["passed"] else 1
 
+    if args.cases is None:
+        parser.error("--mode qwen requires --cases")
     spec = json.loads(args.cases.read_text(encoding="utf-8"))
     gpu_indices = [int(x.strip()) for x in args.gpu_indices.split(",") if x.strip()]
     peak_mib: dict[int, int] = {}
@@ -611,7 +610,7 @@ def main() -> int:
                 repeats=args.repeats,
                 init_timeout=args.init_timeout,
                 output_dir=args.output.parent / args.output.stem,
-                baseline_dir=args.baseline_dir if args.baseline_dir.exists() else None,
+                baseline_dir=args.baseline_dir,
             )
         )
     finally:
@@ -621,7 +620,7 @@ def main() -> int:
     result["peak_gpu_mib"] = peak_mib
     args.output.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2), flush=True)
-    return 0 if result["errors"] == 0 else 1
+    return int(result["errors"] > 0 or result["passed"] is False)
 
 
 if __name__ == "__main__":

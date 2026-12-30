@@ -62,8 +62,17 @@ skip an unpublished call locally.
 
 ### Where ranks meet
 
+Stage planning checks that the resolved role loads a DiT or decoder.
+Before creating the executor, the engine resolves the selected pipeline
+class, including custom classes and the Diffusers adapter. A known class
+must declare the selected backend directly in `independent_dp_backends`.
+A subclass can change collective order, so it must opt in separately.
+For DLO with `step_cache`, the cache backend also checks its own enabler
+registry. If the class is unknown at startup, the worker performs these
+checks on the loaded pipeline.
+
 The worker calls `bind_dp_forward` after the runner loads and wraps
-the pipeline. A single `BoundDPForward` owns the request hooks and
+the pipeline. It rechecks the actual class. A single `DPForwardBinding` owns the request hooks and
 assistance functions. Only DLO supports multiple roots. Collective
 encoders and parallel VAEs fail admission. Each implementation validates its installed ranks and
 layout. The workers compare a digest of the backend, root path and
@@ -88,7 +97,8 @@ failed call. The worker removes these hooks after progress stops.
 1. The model thread publishes that it is ready at the root. A progress
    thread runs even when the engine has no RPC. It calls
    `DataParallelGroupCoordinator.sync_dp_state` on the Omni DP CPU group.
-   A single reduction counts votes per root and checks lifecycle barriers.
+   A single `MAX` reduction checks the lifecycle barriers and sets one
+   demand bit per root. One requester and several requesters set the same bit.
    The coordinator selects the next requested root in round-robin order.
    Unselected requests keep their publication and assist the chosen root.
 2. If any rank has work, each worker checks its local publication under
@@ -102,9 +112,10 @@ failed call. The worker removes these hooks after progress stops.
    current work. Kernels can still be in flight.
 4. A globally idle group sleeps on an epoch key in the bootstrap store.
    The worker checks again under the publication lock before sleeping.
-   A publisher wakes sleeping peers. The waiter uses a separate store
-   connection so a blocking wait cannot block its own wakeup. Rank zero
-   reclaims the key after the next reduction.
+   A publisher captures the epoch under that lock and signals the store
+   after releasing it. The waiter uses a separate store connection. If a
+   peer wakes it first, it waits for the local write to finish before the
+   next reduction lets rank zero reclaim the key.
 
 Between consecutive calls in a `denoise_loop()`, the model may be
 updating its sampler locally. After the first real call, a worker in
@@ -115,14 +126,37 @@ only when it can reach the next call or exit using local work and
 previously submitted operations. Qwen-Image marks its denoising loop.
 HunyuanImage marks it when step callbacks and TeaCache are absent. A
 worker in a private encoder, VAE or idle engine helps immediately.
-Wan disables this wait when whole-step prediction caching is active.
-A local cache hit publishes no work and cannot delay peer assistance.
+Pipelines that skip entire predictions must disable this wait so a
+local cache hit cannot delay peer assistance.
 
 Warmup first runs a real request on rank zero while its peers help,
 then reverses the roles. Every rank must exercise both paths on every root. A rank at
 a warmup or shutdown barrier continues helping until the whole group
 reaches that phase. A failed collective or lost worker invalidates the
 whole sharing group.
+
+### Worker progress metrics
+
+Once both warmup phases finish, `DPProgress` counts each shared forward
+when it commits to the local or assisting role. A round can cover many
+layer collectives. Idle polls and lifecycle votes do not add rounds.
+The counters use the `vllm_omni:` prefix and labels `model_name`, `stage`,
+`backend`, `rank` (group-local) and `root` (one-based binding order).
+
+| Counter | Meaning per rank and root |
+| --- | --- |
+| `dp_real_steps_total` | Forward grants for local requests |
+| `dp_assist_steps_total` | Grants to perform the matching peer work |
+| `dp_collective_rounds_total` | Sum of local and assisting grants |
+| `dp_vote_wait_seconds_total` | Host time in the CPU vote that selected this root |
+| `dp_assist_seconds_total` | Host time in the assistance call, including submission to the shared stream |
+
+The watchdog publishes changed totals every ten seconds and the worker
+flushes them at close. Timing uses the host clock without synchronizing
+the GPU. Worker logs restart at zero on recovery. With Prometheus
+multiprocess collection enabled, the registry sums deltas from workers
+sharing these labels across groups and restarts. A hard process exit
+can drop the unpublished interval.
 
 ### Native model collectives
 
@@ -131,7 +165,11 @@ work inside a block on a cached CFG branch, so independent requests
 shard the outer blocks and root. The normal wave layout remains available.
 
 For expert parallelism, Omni DP, vLLM DP and EP have identical ordered
-ranks. The first MoE layer exchanges actual row counts, including zeros,
+ranks. Hunyuan creates vLLM's process-wide forward context around its
+decoder. The EP binding claims `forward_call` before that context is
+installed and releases the grant after it is restored. The decoder hooks
+still handle stream transfers. Both roles use the first MoE layer to
+exchange actual row counts, including zeros,
 on a separate vLLM DP CPU group. Later layers reuse those counts for
 that decoder call. Attention and the router still run on the input owner.
 The native `MoERunner` dispatches tokens, runs experts and combines results.

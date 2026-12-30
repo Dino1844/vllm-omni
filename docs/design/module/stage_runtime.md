@@ -156,6 +156,13 @@ groups to a single `DiffusionCohortController`. Ordinary stages keep their
 existing replica lifecycle. The controller validates control RPCs before
 any target receives a mixed-stage operation.
 
+For a coupled stage, `/health` requires one `ACTIVE` group whose members
+all pass the client probes and remain routable in that generation. Partial
+groups cannot combine their surviving replicas to satisfy the check. With
+no such group the endpoint returns 503, even before the orchestrator
+detaches the failed peers. An independent stage can still serve through
+one healthy replica.
+
 When a member dies, the controller moves its group from `ACTIVE` to
 `RETIRING` and detaches every member synchronously. Only losing the last
 group closes stage admission. A group can enter `RECOVERING` only after
@@ -163,6 +170,16 @@ all old peers have exited. Each attempt uses a new rendezvous generation.
 A complete replacement returns to `ACTIVE` in the original slots and
 wakes the output readers. Queued outputs and death notices carry their
 source client so a delayed event cannot target a replacement.
+
+Before spawning the first rank, the runtime allocates each endpoint under
+the rank's `runtime.env`. The frontend reserves all request and response
+addresses for the group together. It releases the lock before spawning
+workers and holds the reservations until all peers have confirmed exit,
+including startup rollback. The runtime rejects existing filesystem IPC
+paths before spawn and checks again before binding client sockets. Before
+publishing the group, the pool checks every replacement slot and input
+address together. A collision leaves the existing routes and request
+bindings intact and sends the candidate through normal recovery cleanup.
 
 Unconfirmed exits and exhausted restart budgets leave the group `FAILED`.
 Shutdown interrupts backoff, joins ongoing startup and closes unpublished
