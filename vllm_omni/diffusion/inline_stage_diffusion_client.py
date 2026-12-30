@@ -141,7 +141,7 @@ class InlineStageDiffusionClient(StageClientBase):
         request_id: str,
         prompt: Any,
         sampling_params: OmniDiffusionSamplingParams,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
     ) -> None:
@@ -377,8 +377,12 @@ class InlineStageDiffusionClient(StageClientBase):
             self._shutting_down = True
 
             # Cancel all pending tasks
-            for task in self._tasks.values():
-                task.cancel()
+            for task in self._tasks.copy().values():
+                loop = task.get_loop()
+                if loop.is_running():
+                    loop.call_soon_threadsafe(task.cancel)
+                elif not loop.is_closed():
+                    task.cancel()
 
             try:
                 # Stop the engine first so any control RPC running in the thread

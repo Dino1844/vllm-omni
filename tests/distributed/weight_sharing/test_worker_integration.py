@@ -70,6 +70,7 @@ def memory_worker(weight_sharing, monkeypatch, mocker):
         "vllm_omni/diffusion/worker/diffusion_worker.py", "DiffusionWorker", ["init_device"], namespace
     )
     worker = cls()
+    worker.bootstrap_spec = None
     worker.rank = worker.local_rank = 0
     worker.distributed_init_method = "tcp://localhost:12345"
     worker.set_proc_title = False
@@ -248,6 +249,7 @@ def test_loader_handles_are_reused_and_detached_before_release(weight_sharing, m
         ),
     )
     owner = cls()
+    owner.bootstrap_spec = None
     owner.model_runner = dit
     owner.lora_manager = None
     owner.device = "cpu"

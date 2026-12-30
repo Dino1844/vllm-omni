@@ -15,7 +15,7 @@ import gc
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -50,9 +50,18 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import (
     track_prompt_embed_cache_stats,
 )
 from vllm_omni.diffusion.cache.selector import get_cache_backend
-from vllm_omni.diffusion.cancellation import check_request_cancellation, request_cancellation_scope
+from vllm_omni.diffusion.cancellation import (
+    check_request_cancellation,
+    is_local_request_cancelled,
+    request_cancellation_scope,
+)
 from vllm_omni.diffusion.compile import regionally_compile
-from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
+from vllm_omni.diffusion.data import (
+    DiffusionOutput,
+    DiffusionRequestAbortedError,
+    OmniDiffusionConfig,
+    uses_independent_dp,
+)
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
@@ -117,8 +126,10 @@ from vllm_omni.metrics.execution import worker_runtime
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.distributed.group_coordinator import DataParallelGroupCoordinator
     from vllm_omni.diffusion.weight_management.interfaces import MemoryPools
     from vllm_omni.diffusion.weight_management.startup import WeightStackHandle
+    from vllm_omni.diffusion.worker.dp_forward import BoundDPForward
     from vllm_omni.inputs.data import OmniInteractionPrompt
 
 logger = init_logger(__name__)
@@ -255,6 +266,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     """
 
     _chunk_step_grouping: ClassVar[bool] = False
+    dp_forward: BoundDPForward | None = None
 
     def __init__(
         self,
@@ -734,6 +746,17 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self._install_runtime_services(enable_pec, pec_size)
         logger.info("Model runner: Initialization complete.")
 
+    def _install_private_cancellation_hooks(self, encoders: Sequence[torch.nn.Module], guards: ExitStack) -> None:
+        """A private encoder can skip work even while a peer is denoising."""
+        if getattr(self.pipeline, "supports_request_cancellation", False) is True:
+            return
+
+        def check_before_forward(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
+            check_request_cancellation()
+
+        for module in encoders:
+            guards.enter_context(module.register_forward_pre_hook(check_before_forward, prepend=True))
+
     def _require_attention_schedule_pipeline(self, load_format: str) -> None:
         """Fail startup, before any weight is loaded, when configured profiles cannot apply to this stage.
 
@@ -1003,7 +1026,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 target_device=self._target_device,
             )
         else:
-            self.kv_transfer_manager.receive_multi_kv_cache_distributed(
+            receive = (
+                self.kv_transfer_manager.receive_multi_kv_cache
+                if uses_independent_dp(od_config)
+                else self.kv_transfer_manager.receive_multi_kv_cache_distributed
+            )
+            receive(
                 req,
                 cfg_kv_collect_func=od_config.cfg_kv_collect_func,
                 target_device=self._target_device if use_prefetch else getattr(self.pipeline, "device", None),
@@ -1156,9 +1184,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
             self._refresh_cache_for_requests(reqs, od_config=od_config)
 
+            coupled_dp = self.dp_forward is not None
             batch = DiffusionRequestBatch(requests=reqs)
             is_primary = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-            if is_primary and record_output_peak_memory:
+            measure_peak = record_output_peak_memory and is_primary and not coupled_dp
+            if measure_peak:
                 current_omni_platform.reset_peak_memory_stats()
 
             paged_kv_runtime = None
@@ -1220,7 +1250,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 ),
                 request_cancellation_scope(
                     [getattr(req, "cancellation_signal", None) for req in reqs],
-                    enabled=getattr(self.pipeline, "supports_request_cancellation", False) is True,
+                    enabled=getattr(self.pipeline, "supports_request_cancellation", False) is True or coupled_dp,
+                    independent_dp=coupled_dp,
                 ),
                 # Batch keys carry whether each request sent its own schedule, so every request in a batch
                 # shares one source and any() equals all(). Only a request's own ranges are checked
@@ -1248,6 +1279,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             allow_single_output=allow_single_output,
                             pipeline_name=type(self.pipeline).__name__,
                         )
+                        if coupled_dp and is_local_request_cancelled():
+                            raise DiffusionRequestAbortedError("Request cancelled before output publication")
                     except DiffusionRequestAbortedError as exc:
                         # The checkpoint aborts only a fully cancelled wave;
                         # a mixed batch must keep running for its live peers.
@@ -1272,7 +1305,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         for req, output in zip(reqs, outputs, strict=True)
                     ]
 
-            if is_primary and outputs and record_output_peak_memory:
+            if measure_peak and outputs:
                 batch_peak_memory_mb = self._sample_peak_memory_mb()
                 for output in outputs:
                     output.peak_memory_mb = max(output.peak_memory_mb, batch_peak_memory_mb)
@@ -1335,6 +1368,21 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             output.completed_event_ids = list(meta.completed_event_ids)
             output.coalesced_event_ids = list(meta.coalesced_event_ids)
 
+    def bind_dp_forward(
+        self, group: DataParallelGroupCoordinator, generation: int, stream: Any | None
+    ) -> BoundDPForward:
+        from vllm_omni.diffusion.worker.dp_forward import bind_dp_forward
+
+        if self.dp_forward is not None:
+            raise RuntimeError("DP forward already bound")
+        self.dp_forward = bind_dp_forward(self, group, generation, stream)
+        return self.dp_forward
+
+    def unbind_dp_forward(self) -> None:
+        if self.dp_forward is not None:
+            self.dp_forward.close()
+            self.dp_forward = None
+
     def execute_model(
         self,
         req: OmniDiffusionRequest,
@@ -1365,6 +1413,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.install_diffusion_kv_metadata(diffusion_kv_metadata)
             installed_request = True
         try:
+            if self.dp_forward is None and uses_independent_dp(self.od_config):
+                raise RuntimeError("DP forward before root hook installation")
             runner_output = self._execute_request_list(
                 [req],
                 od_config=self.od_config,

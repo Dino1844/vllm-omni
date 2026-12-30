@@ -196,7 +196,7 @@ def test_worker_honors_explicit_kv_memory_budget(monkeypatch) -> None:
     worker.init_snapshot = SimpleNamespace(free_memory=16384)
     worker.requested_memory = 8192
     worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=1024)
-    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value: [value])
+    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value, **kwargs: [value])
     profile_request = object()
 
     assert worker.determine_available_kv_memory(profile_request) == [4096]
@@ -216,7 +216,7 @@ def test_worker_treats_zero_kv_memory_budget_as_profiled_auto_sizing(monkeypatch
         )
     )
     worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=100)
-    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value: [value])
+    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value, **kwargs: [value])
     profile_result = SimpleNamespace(
         non_kv_cache_memory=400,
         after_profile=SimpleNamespace(free_memory=500),
@@ -246,7 +246,7 @@ def test_worker_rejects_non_positive_profiled_kv_memory(monkeypatch, non_kv_cach
         )
     )
     worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=100)
-    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value: [value])
+    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value, **kwargs: [value])
     profile_result = SimpleNamespace(
         non_kv_cache_memory=non_kv_cache_memory,
         after_profile=SimpleNamespace(free_memory=100),
@@ -283,7 +283,7 @@ def test_worker_profiles_activation_headroom_instead_of_current_residency(monkey
         )
     )
     worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=250)
-    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value: [value])
+    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value, **kwargs: [value])
     profile_result = SimpleNamespace(
         non_kv_cache_memory=650,
         after_profile=SimpleNamespace(free_memory=550),
@@ -312,7 +312,7 @@ def test_worker_rejects_profile_without_preload_snapshot(monkeypatch) -> None:
     worker.requested_memory = None
     worker.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_memory_bytes=None))
     worker.model_runner = SimpleNamespace()
-    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value: [value])
+    monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", lambda value, **kwargs: [value])
 
     with pytest.raises(RuntimeError, match="snapshot was not captured before model loading"):
         worker.determine_available_kv_memory(object())
@@ -321,7 +321,8 @@ def test_worker_rejects_profile_without_preload_snapshot(monkeypatch) -> None:
 def test_rank_probe_gathers_local_failure_before_raising(monkeypatch) -> None:
     gathered = []
 
-    def gather(local_result):
+    def gather(local_result, *, bootstrap):
+        assert bootstrap is None
         gathered.append(local_result)
         return [local_result, (True, "peer-result")]
 
@@ -331,7 +332,8 @@ def test_rank_probe_gathers_local_failure_before_raising(monkeypatch) -> None:
     monkeypatch.setattr(diffusion_worker_module, "_all_gather_rank_values", gather)
 
     with pytest.raises(RuntimeError, match="rank 0: ValueError: local failure"):
-        diffusion_worker_module._run_and_gather_rank_values(
+        worker = object.__new__(diffusion_worker_module.DiffusionWorker)
+        worker._run_and_gather_rank_values(
             "test probe",
             fail_local_probe,
         )

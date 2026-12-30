@@ -138,9 +138,9 @@ def test_per_worker_result_queues_release_nested_numpy_shm_and_processes() -> No
         executor = object.__new__(MultiprocDiffusionExecutor)
         executor._result_mqs = result_mqs
         executor._result_mq = result_mqs[0]
-        executor._pump_running = False
         executor._pump_stop = threading.Event()
         executor._sync_result_buffer = queue.Queue()
+        executor._closed = False
         executor._is_failed = False
         executor._futures_lock = threading.RLock()
         executor._rpc_futures = {}
@@ -390,6 +390,37 @@ def test_rpc_result_envelope_dp_tagged_output_round_trips_through_shm() -> None:
     tagged = unpacked["result"]
     assert tagged["dp_rank"] == 1
     np.testing.assert_array_equal(tagged["output"].output, frames)
+
+
+def test_discard_nested_rpc_result_ignores_metadata_and_releases_all_packed_fields(monkeypatch):
+    monkeypatch.setattr(diffusion_ipc, "_SHM_TENSOR_THRESHOLD", 1)
+    array = np.ones(8)
+    tensor = torch.ones(8)
+    output = DiffusionOutput(output=({"image": [array]},), trajectory_latents=tensor)
+    packed = pack_diffusion_output_shm(
+        {"type": DIFFUSION_RPC_RESULT_ENVELOPE, "result": {"dp_rank": 1, "output": output}}
+    )
+    image = output.output[0]["image"][0]
+    video = _pack_value_if_large(tensor)
+    metadata = _pack_value_if_large(array)
+    try:
+        media = DiffusionOutput()
+        media.media = {
+            "__type__": "diffusion_media_v1",
+            "video": {"tensor": video},
+            "metadata": metadata,
+        }
+        diffusion_ipc.discard_diffusion_output_shm(packed)
+        diffusion_ipc.discard_diffusion_output_shm(packed)
+        diffusion_ipc.discard_diffusion_output_shm(
+            BatchRunnerOutput.from_list([RunnerOutput(request_id="video", finished=True, result=media)])
+        )
+        for handle in (image, output.trajectory_latents, video):
+            with pytest.raises(FileNotFoundError):
+                shared_memory.SharedMemory(name=handle["name"])
+        np.testing.assert_array_equal(_unpack_if_shm_handle(metadata), array)
+    finally:
+        diffusion_ipc._unlink_shm_handles([image, output.trajectory_latents, video, metadata])
 
 
 def test_batch_runner_output_round_trips_nested_results_through_shm() -> None:

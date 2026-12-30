@@ -7,10 +7,10 @@ import math
 import os
 import random
 import warnings
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import diffusers
 import huggingface_hub
@@ -56,6 +56,7 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.diffusion.distributed.bootstrap import BootstrapSpec
     from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
     from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 
@@ -87,15 +88,161 @@ def uses_independent_dp(od_config: object) -> bool:
 
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
-    """Whether sharded weights serve different requests on each rank."""
+    """Whether the wave scheduler batches different requests across ranks."""
     from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
 
     parallel_config = getattr(od_config, "parallel_config", None)
+    if uses_independent_dp(od_config):
+        return False
     if (getattr(parallel_config, "data_parallel_size", 1) or 1) <= 1:
         return False
     return bool(
         getattr(parallel_config, "hsdp_data_parallel", False) or execution_offload_facts(od_config).weight_collectives
     )
+
+
+def requires_helios_vae_warmup(od_config: object) -> bool:
+    """Only missing or empty profile sequences skip pipeline validation."""
+    profiles = (getattr(od_config, "additional_config", None) or {}).get("helios_vae_warmup_profiles")
+    return profiles is not None and not (
+        isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+    )
+
+
+def shared_dp_backend(od_config: object) -> Literal["dlo", "hsdp", "ep"] | None:
+    """Identify the collective shared by independently scheduled request ranks."""
+    parallel = getattr(od_config, "parallel_config", None)
+    if parallel is None or not uses_independent_dp(od_config):
+        return None
+    from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
+    hsdp = getattr(parallel, "use_hsdp", False)
+    ep = getattr(parallel, "enable_expert_parallel", False)
+    if not hsdp and not ep:
+        facts = execution_offload_facts(od_config)
+        if facts.text_encoder_allgather:
+            raise ValueError(
+                "cross_engine requires rank-local text_encoder transfer. Only the DiT may use DLO AllGather."
+            )
+        return "dlo" if facts.weight_collectives else None
+
+    offload = resolve_offload(od_config)
+    if (hsdp and ep) or offload.any_allgather:
+        raise ValueError("Independent requests support only one shared backend at a time (DLO AllGather, HSDP or EP)")
+    if offload.strategy != OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT):
+        raise ValueError("Independent HSDP and EP require ownership of DiT weights. Disable DiT offload.")
+    if hsdp:
+        if not getattr(parallel, "hsdp_data_parallel", False) or getattr(parallel, "hsdp_replicate_size", 1) != 1:
+            raise ValueError("Independent HSDP requires hsdp_data_parallel=True and one shard group")
+        if getattr(parallel, "hsdp_shard_layers", -1) != -1:
+            raise ValueError("Independent HSDP requires sharding every transformer block")
+        if parallel.hsdp_shard_size != parallel.data_parallel_size:
+            raise ValueError("Independent HSDP requires hsdp_shard_size == data_parallel_size")
+        return "hsdp"
+    return "ep"
+
+
+def validate_cohort_capabilities(od_config: object, bootstrap_spec: "BootstrapSpec | None") -> None:
+    """Validate the worker assignment and request mode before launch."""
+    if bootstrap_spec is None:
+        raise ValueError("Coupled DP requires an explicit BootstrapSpec")
+    parallel = getattr(od_config, "parallel_config", None)
+    size = getattr(parallel, "data_parallel_size", None)
+    if size is not None and size != bootstrap_spec.dp_size:
+        raise ValueError(f"Bootstrap dp_size={bootstrap_spec.dp_size} differs from data_parallel_size={size}")
+    validate_independent_requests(od_config)
+
+
+def validate_independent_requests(od_config: object) -> None:
+    """Check the common single-request, single-device execution contract."""
+    from vllm_omni.diffusion.weight_management.startup import is_unified
+    from vllm_omni.platforms import current_omni_platform
+
+    parallel = getattr(od_config, "parallel_config", None)
+    if not uses_independent_dp(od_config):
+        raise ValueError("A diffusion DP bootstrap requires diffusion_dp_mode='cross_engine'")
+    if is_unified(od_config):
+        raise ValueError("Cross-engine diffusion requires weight_backend='legacy'")
+    backend = shared_dp_backend(od_config)
+    if backend is None:
+        raise ValueError("cross_engine requires DLO AllGather, HSDP or EP. Use num_replicas for disjoint replicas.")
+    if backend == "ep":
+        if getattr(od_config, "lora_path", None) or getattr(od_config, "enable_moe_lora", False):
+            raise ValueError("Independent EP requires native MoE runners without LoRA adapters")
+        if getattr(od_config, "quantization_config", None) is not None:
+            raise ValueError("Independent EP currently requires unquantized experts")
+    for axis in (
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "cfg_parallel_size",
+        "vae_patch_parallel_size",
+        "text_encoder_tp_size",
+    ):
+        val = getattr(parallel, axis, 1) or 1
+        if val != 1:
+            raise ValueError(f"Independent diffusion DP currently requires {axis} == 1, got {val}")
+    sp_size = getattr(parallel, "sequence_parallel_size", None)
+    if sp_size is not None and sp_size != 1:
+        raise ValueError(f"Independent diffusion DP currently requires sequence_parallel_size == 1, got {sp_size}")
+    if (
+        (getattr(parallel, "ulysses_degree", 1) or 1) != 1
+        or (getattr(parallel, "ring_degree", 1) or 1) != 1
+        or (getattr(parallel, "allgather_degree", 1) or 1) != 1
+    ):
+        raise ValueError("Independent diffusion DP currently requires sequence parallel degrees to be 1")
+
+    if not getattr(od_config, "enforce_eager", False):
+        raise ValueError("Independent diffusion DP requires enforce_eager=True (CUDA graphs are unsupported)")
+
+    max_num_seqs = getattr(od_config, "max_num_seqs", 1)
+    if max_num_seqs is not None and int(max_num_seqs) != 1:
+        raise ValueError(f"Independent diffusion DP requires max_num_seqs == 1, got {max_num_seqs}")
+
+    if getattr(od_config, "step_execution", False):
+        raise ValueError("Independent diffusion DP requires step_execution=False (request-mode execution only)")
+    if (getattr(od_config, "omni_kv_config", None) or {}).get("enable_kv_async_prefetch"):
+        raise ValueError("Independent diffusion DP does not support cross-request KV prefetch")
+    if getattr(od_config, "enable_mixfusion", False):
+        raise ValueError("Independent diffusion DP does not support enable_mixfusion=True")
+    if getattr(od_config, "streaming_output", False):
+        raise ValueError("Independent diffusion DP does not support streaming_output=True")
+
+    kv_mode = getattr(od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
+    if kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER or str(kv_mode) == "paged_scheduler":
+        raise ValueError("Independent diffusion DP currently requires dense KV mode (paged_scheduler is unsupported)")
+
+    cache_backend = getattr(od_config, "cache_backend", None)
+    if cache_backend is not None and str(cache_backend).lower() not in ("", "none"):
+        if backend != "dlo" or cache_backend != "step_cache":
+            raise ValueError(
+                f"Independent diffusion DP requires cache_backend=None or DLO step_cache, got {cache_backend!r}"
+            )
+
+    if (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles") is not None:
+        raise ValueError("diffusion_graph_warmup_profiles requires non-eager execution")
+    if requires_helios_vae_warmup(od_config):
+        raise ValueError("Independent diffusion DP does not support additional_config.helios_vae_warmup_profiles")
+
+    if getattr(od_config, "enable_lora", False):
+        raise ValueError("Independent diffusion DP currently rejects dynamic LoRA (enable_lora=True)")
+    if (
+        getattr(od_config, "enable_sleep_mode", False)
+        or getattr(od_config, "_sharing_worker_registry", None) is not None
+    ):
+        raise ValueError("Independent requests do not support sleep mode or shared worker weights")
+    if getattr(od_config, "weight_transfer_config", None) is not None:
+        raise ValueError("Independent diffusion DP does not support weight_transfer_config")
+
+    if getattr(od_config, "enable_slg", False) or getattr(od_config, "skip_layer_guidance", None) is not None:
+        raise ValueError("Independent diffusion DP currently rejects request-time SLG")
+
+    backend = getattr(od_config, "distributed_executor_backend", None)
+    if backend not in (None, "mp"):
+        raise ValueError('Independent diffusion DP requires local distributed_executor_backend="mp"')
+
+    if current_omni_platform.is_npu():
+        raise NotImplementedError("Independent diffusion DP does not support NPU")
 
 
 def _move_diffusion_alias(
@@ -183,6 +330,16 @@ def normalize_omni_diffusion_kwargs(
 ) -> dict[str, Any]:
     """Normalize diffusion kwargs, deferring defaults until sources are merged."""
     config_kwargs = dict(raw_kwargs)
+
+    parallel = config_kwargs.get("parallel_config")
+    if isinstance(parallel, Mapping) and ("diffusion_dp_mode" in config_kwargs or "diffusion_dp_mode" in parallel):
+        mode = config_kwargs.pop("diffusion_dp_mode", None)
+        nested = dict(parallel)
+        if nested.get("diffusion_dp_mode") is None:
+            nested.pop("diffusion_dp_mode", None)
+            if mode is not None:
+                nested["diffusion_dp_mode"] = mode
+        config_kwargs["parallel_config"] = nested
 
     dtype = config_kwargs.get("dtype")
     if dtype is None:
@@ -368,6 +525,9 @@ class DiffusionParallelConfig:
     data_parallel_size: int | None = None
     """Number of data parallel groups. Inferred from WORLD when omitted."""
 
+    diffusion_dp_mode: Literal["wave", "cross_engine"] = field(default="wave", kw_only=True)
+    """Request ownership across DP replicas. The default preserves the original batch path."""
+
     tensor_parallel_size: int = 1
     """Number of tensor parallel groups."""
 
@@ -470,7 +630,7 @@ class DiffusionParallelConfig:
 
     HSDP still gathers sharded parameters collectively, but each rank computes
     different activations. This requires all other model-parallel dimensions
-    to be one and compatible requests to execute in lockstep.
+    to be one. Only wave mode requires compatible requests in lockstep.
     """
 
     mask_sp_padding: bool = False
@@ -612,8 +772,6 @@ class DiffusionParallelConfig:
                 # the same input, while HSDP request ranks own different prompts.
                 raise ValueError("hsdp_data_parallel requires text_encoder_tp_size to be 1")
             if self.hsdp_data_parallel and self.vae_patch_parallel_size > 1:
-                # Patch-parallel VAE decode splits and stitches tiles across WORLD,
-                # which would mix latents from the different requests on each rank.
                 raise ValueError("hsdp_data_parallel requires vae_patch_parallel_size to be 1")
             if self.hsdp_shard_size == -1:
                 # Auto-calculate: use other_parallel_world_size as shard_size
@@ -1444,8 +1602,6 @@ class OmniDiffusionConfig:
     # Request-mode batch admission: wait briefly for compatible requests to
     # accumulate in the scheduler waiting queue before the first schedule() of
     # a wave.  Improves fused forward batch sizes under bursty HTTP ingress.
-    # 0 disables admission. None resolves to
-    # HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS with hsdp_data_parallel, else 0.
     request_batch_max_wait_ms: float | None = None
 
     # Supplementary model specific parameters
@@ -1690,7 +1846,9 @@ class OmniDiffusionConfig:
             )
         if self.request_batch_max_wait_ms is None:
             self.request_batch_max_wait_ms = (
-                HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS if self.parallel_config.hsdp_data_parallel else 0.0
+                HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS
+                if self.parallel_config.hsdp_data_parallel and not uses_independent_dp(self)
+                else 0.0
             )
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
@@ -2421,7 +2579,7 @@ class DiffusionOutput:
     _ready_tensors: tuple[torch.Tensor, ...] = field(default=(), init=False, repr=False, compare=False)
 
     def _record_device_ready(self) -> None:
-        """Capture the producer stream before UNI hands output to another thread."""
+        """Capture the producer stream before handing output to another thread."""
 
         def tensors(value: object) -> Iterator[torch.Tensor]:
             if isinstance(value, torch.Tensor):
@@ -2456,12 +2614,12 @@ class DiffusionOutput:
             # Backends without events must still finish producing the output.
             current_omni_platform.synchronize()
 
-    def _wait_device_ready(self) -> None:
+    def _wait_device_ready(self, stream: torch.Stream | None = None) -> None:
         """Order consumer reads and keep storage alive on the consuming stream."""
         if self._ready_event is not None:
-            self._ready_event.wait()
+            self._ready_event.wait(stream)
         for tensor in self._ready_tensors:
-            tensor.record_stream(torch.accelerator.current_stream(tensor.device))
+            tensor.record_stream(stream if stream is not None else torch.accelerator.current_stream(tensor.device))
         self._ready_event = None
         self._ready_tensors = ()
 

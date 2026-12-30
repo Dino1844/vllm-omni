@@ -679,10 +679,13 @@ def test_both_modes_publish_denoise_progress_for_gated_attention():
     published: list[tuple[int | None, float | None]] = []
 
     class _Recorder:
+        denoise_step_idx: int | None
+
         def __init__(self):
-            self.denoise_step_idx = None
-            self.denoise_timestep = None
-            self.attention_sigma_schedule = None
+            object.__setattr__(self, "denoise_step_idx", None)
+            object.__setattr__(self, "denoise_timestep", None)
+            object.__setattr__(self, "attention_sigma_schedule", None)
+            object.__setattr__(self, "attention_schedule_trace", None)
 
         def __setattr__(self, name, value):
             object.__setattr__(self, name, value)
@@ -690,10 +693,7 @@ def test_both_modes_publish_denoise_progress_for_gated_attention():
                 published.append((self.denoise_step_idx, value))
 
     recorder = _Recorder()
-    published.clear()  # drop the pair __init__ recorded
-    original = fc._forward_context
-    fc._forward_context = recorder
-    try:
+    with fc.override_forward_context(recorder):
         minimax_h3_denoise_loop(
             model=model,
             positive=branch,
@@ -712,8 +712,6 @@ def test_both_modes_publish_denoise_progress_for_gated_attention():
         while not state.denoise_completed:
             assert pipeline.denoise_step(SimpleNamespace(states=(state,))) == {state.request_id: None}
         step_mode = list(published)
-    finally:
-        fc._forward_context = original
 
     num_steps = len(sigmas_video) - 1
     expected = [(step, sigmas_video[step]) for step in range(num_steps)]
@@ -738,13 +736,9 @@ def test_mixed_step_batch_leaves_gated_attention_dense():
     ]
     _set_step_index(states[1], 2)  # admitted later, so it trails the batch
 
-    recorder = SimpleNamespace(denoise_step_idx="unset", denoise_timestep="unset", attention_sigma_schedule=None)
-    original = fc._forward_context
-    fc._forward_context = recorder
-    try:
+    recorder = fc.ForwardContext(denoise_step_idx=1, denoise_timestep=0.5)
+    with fc.override_forward_context(recorder):
         _step_pipeline(model).denoise_step(InputBatch.make_batch(states), states=states)
-    finally:
-        fc._forward_context = original
 
     assert recorder.denoise_step_idx is None
     assert recorder.denoise_timestep is None

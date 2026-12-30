@@ -75,7 +75,17 @@ def _make_executor(num_gpus: int = 1):
     mock_rmq = SimpleNamespace(dequeue=lambda timeout=None: res_q.get(timeout=timeout if timeout is not None else 10))
 
     executor._broadcast_mq = mock_broadcast_mq
+    executor._broadcast_mq_lock = threading.Lock()
+    executor._shutdown_lock = threading.Lock()
+    executor._pump_stop = threading.Event()
+    executor._futures_lock = threading.RLock()
+    executor._rpc_futures = {}
+    executor._rpc_id_counter = 0
+    executor._rpc_id_lock = threading.Lock()
+    executor._output_futures = {}
+    executor._batch_split_map = {}
     executor._result_mq = mock_rmq
+    executor._sync_result_buffer = res_q
     executor._closed = False
     executor._processes = []
     executor._is_failed = False
@@ -154,8 +164,8 @@ def _inject_interleave(executor):
     b_complete = threading.Event()
     orig_enqueue = executor._broadcast_mq.enqueue  # points to req_q.put
 
-    def _controlled(item):
-        orig_enqueue(item)
+    def _controlled(item, *, timeout=None):
+        orig_enqueue(item, timeout=timeout)
         if threading.current_thread().name == "thread_a":
             a_enqueued.set()  # tell B: "A has enqueued"
             b_complete.wait(1)  # block A until B finishes
@@ -225,6 +235,45 @@ def _make_sched_output(*request_ids: str) -> DiffusionSchedulerOutput:
     )
 
 
+@pytest.mark.parametrize("dispatch", ["single", "dp", "batch", "step"])
+@pytest.mark.parametrize("published", [False, True])
+def test_wave_timeout_only_closes_workers_after_publication(dispatch, published, monkeypatch):
+    from vllm_omni.diffusion.executor import multiproc_executor as executor_module
+
+    executor, requests, results = _make_executor()
+    executor.od_config.step_execution = dispatch == "step"
+    executor.od_config.diffusion_attention_schedule = None
+    executor.od_config.parallel_config = SimpleNamespace(
+        data_parallel_size=2 if dispatch == "dp" else 1, hsdp_data_parallel=dispatch == "dp"
+    )
+    on_failure = Mock()
+    executor.register_failure_callback(on_failure)
+    clock = SimpleNamespace(monotonic=lambda: 0.0 if requests.empty() else 2.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(executor_module, "time", clock)
+        patch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 1.0)
+        if not published:
+            patch.setattr(executor_module, "_BROADCAST_ENQUEUE_TIMEOUT_S", 0)
+        if dispatch in ("step", "batch"):
+            with pytest.raises(TimeoutError):
+                if dispatch == "step":
+                    executor.execute_step(_make_sched_output("A"))
+                else:
+                    executor.execute_batch(_make_sched_output("A", "B"))
+        else:
+            scheduled = _make_sched_output("A", "B") if dispatch == "dp" else _make_sched_output("A")
+            out = executor.execute_request(scheduled)
+            assert len(out.runner_outputs) == len(scheduled.scheduled_new_reqs)
+            assert all("timed out" in item.result.error.lower() for item in out.runner_outputs)
+
+    assert requests.qsize() == int(published)
+    assert not executor._rpc_futures and executor.is_dead == published
+    assert on_failure.call_count == int(published)
+    if not published:
+        results.put("healthy")
+        assert executor.collective_rpc("ping", timeout=1) == ["healthy"]
+
+
 class TestStepModeTimeout:
     def test_missing_reply_closes_executor_and_prevents_dispatch(self, monkeypatch):
         from vllm_omni.diffusion.executor import multiproc_executor as executor_module
@@ -241,11 +290,6 @@ class TestStepModeTimeout:
         executor._result_mq = SimpleNamespace(dequeue=dequeue)
         executor._shutdown_cleaner = None
         executor._finalizer = weakref.finalize(executor, lambda: None)
-        executor._pump_stop = threading.Event()
-        executor._futures_lock = threading.RLock()
-        executor._rpc_futures = {}
-        executor._output_futures = {}
-        executor._batch_split_map = {}
         failure_callback = Mock()
         executor.register_failure_callback(failure_callback)
         monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 0.05)
@@ -348,7 +392,6 @@ class TestRequestModeDispatch:
             step_execution=False,
             parallel_config=SimpleNamespace(data_parallel_size=2),
         )
-        executor._sync_result_buffer = res_q
 
         def worker():
             request = req_q.get(timeout=2)
@@ -407,7 +450,7 @@ class TestRequestModeDispatch:
             ),
         )
         request: dict = {}
-        executor._broadcast_mq = SimpleNamespace(enqueue=lambda value: request.update(value))
+        executor._broadcast_mq = SimpleNamespace(enqueue=lambda value, *, timeout=None: request.update(value))
 
         def result_queue(global_rank):
             result_mq = MagicMock()
@@ -624,7 +667,6 @@ class TestRequestModeDispatch:
             enable_distributed_layerwise_offload=True,
             dlo_use_allgather=True,
         )
-        executor._sync_result_buffer = res_q
         executor._fail_closed_on_dp_wave_timeout = Mock()
         monkeypatch.setattr(executor_module, "_DLO_DP_WAVE_TIMEOUT_S", 0.05)
 
@@ -1023,11 +1065,10 @@ class TestWorkerProcRpcRankStatus:
         cpu_group = object()
 
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-        monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
         monkeypatch.setattr(
             diffusion_worker_module,
             "get_world_group",
-            lambda: SimpleNamespace(cpu_group=cpu_group),
+            lambda: SimpleNamespace(cpu_group=cpu_group, world_size=2),
         )
 
         def _all_gather_object(out, local, *, group):
@@ -1202,12 +1243,7 @@ class TestMultiprocExecutorRaisesEngineDeadError:
     """``collective_rpc`` raises ``EngineDeadError`` when the engine is failed."""
 
     def test_collective_rpc_raises_when_is_failed(self):
-        executor = object.__new__(MultiprocDiffusionExecutor)
-        executor.od_config = SimpleNamespace(step_execution=True)
-        executor._closed = False
-        executor._broadcast_mq = MagicMock()
-        executor._result_mq = MagicMock()
-        executor._result_mq.dequeue = MagicMock(side_effect=TimeoutError)
+        executor, req_q, _ = _make_executor()
         executor._is_failed = True
 
         with pytest.raises(EngineDeadError):
@@ -1217,6 +1253,7 @@ class TestMultiprocExecutorRaisesEngineDeadError:
                 unique_reply_rank=0,
                 exec_all_ranks=True,
             )
+        assert req_q.empty()
 
     def test_collective_rpc_raises_mid_dequeue_when_is_failed(self):
         """Worker dies while we are polling the dequeue loop."""
@@ -1338,8 +1375,7 @@ class TestStageDiffusionClientErrorPropagation:
         client.engine_input_source = None
 
         client._output_queue = asyncio.Queue()
-        client._rpc_results = {}
-        client._pending_rpcs = set()
+        client._pending_rpcs = {}
         client._tasks = {}
         client._shutting_down = False
         client._engine_dead = engine_dead
@@ -1347,7 +1383,7 @@ class TestStageDiffusionClientErrorPropagation:
             is_alive=MagicMock(return_value=proc_alive),
             exitcode=1,
         )
-        client._proc_manager = SimpleNamespace(proc=proc)
+        client._proc_manager = SimpleNamespace(proc=proc, bootstrap_spec=None)
         client._request_socket = MagicMock()
         client._response_socket = MagicMock()
         client._encoder = MagicMock()
@@ -1539,10 +1575,8 @@ class TestStageDiffusionClientErrorPropagation:
             lambda: SimpleNamespace(hex=rpc_id),
         )
 
-        def _drain() -> None:
-            client._rpc_results[rpc_id] = None
-
-        client._drain_responses = _drain
+        client._response_socket.recv.side_effect = [b"response", zmq.Again]
+        client._decoder.decode.return_value = {"type": "rpc_result", "rpc_id": rpc_id, "result": None}
 
         result = await client.collective_rpc_async(
             method="profile",
@@ -1553,6 +1587,89 @@ class TestStageDiffusionClientErrorPropagation:
         assert result is None
         client._request_socket.send.assert_called_once_with(b"encoded-rpc", flags=zmq.NOBLOCK)
         assert rpc_id not in client._pending_rpcs
+
+    @pytest.mark.asyncio
+    async def test_rpc_skips_send_after_slow_encoding(self, monkeypatch):
+        client = self._make_client()
+        clock = SimpleNamespace(monotonic=lambda: 0.0)
+        monkeypatch.setattr("vllm_omni.diffusion.stage_diffusion_client.time", clock)
+
+        def encode(_):
+            clock.monotonic = lambda: 1.0
+            return b"request"
+
+        client._encoder.encode.side_effect = encode
+        client._request_socket.send.side_effect = AssertionError("expired RPC was published")
+        with pytest.raises(TimeoutError, match="waiting to send"):
+            await client.collective_rpc_async("check_health", timeout=1)
+        client._request_socket.send.assert_not_called()
+        assert not client._pending_rpcs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arrival", ["before_timeout", "at_timeout", "during_poll", "after_timeout", "cancel"])
+    async def test_rpc_discards_late_or_cancelled_reply(self, monkeypatch, arrival):
+        client = self._make_client()
+        now = 0.0
+        monkeypatch.setattr("vllm_omni.diffusion.stage_diffusion_client.time", SimpleNamespace(monotonic=lambda: now))
+
+        def send(data, flags):
+            nonlocal now
+            if now == 0:
+                now = 0.75
+                raise zmq.Again
+
+        def receive():
+            rpc_id = client._encoder.encode.call_args.args[0]["rpc_id"]
+            client._response_socket.recv.side_effect = [b"response", zmq.Again]
+            client._decoder.decode.return_value = {"type": "rpc_result", "rpc_id": rpc_id, "result": 1}
+            client._drain_responses()
+            client._response_socket.recv.side_effect = zmq.Again
+
+        async def poll(timeout_ms):
+            nonlocal now
+            assert timeout_ms == 50
+            if arrival == "at_timeout":
+                now = 0.8
+            if arrival in ("before_timeout", "at_timeout"):
+                receive()
+            now += 0.06
+            if arrival in ("during_poll", "cancel"):
+                receive()
+            if arrival == "cancel":
+                raise asyncio.CancelledError
+
+        client._request_socket.send.side_effect = send
+        client._response_socket.recv.side_effect = zmq.Again
+        client._poll_response = poll
+        if arrival in ("before_timeout", "at_timeout"):
+            assert await client.collective_rpc_async("check_health", timeout=0.8) == 1
+        else:
+            with pytest.raises(asyncio.CancelledError if arrival == "cancel" else TimeoutError):
+                await client.collective_rpc_async("check_health", timeout=0.8)
+        if arrival == "after_timeout":
+            receive()
+        assert client._pending_rpcs == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ready", [True, False])
+    async def test_zero_timeout_rpc_never_polls_or_retries(self, ready):
+        client = self._make_client()
+        client._encoder.encode.return_value = b"probe"
+        client._poll_response = Mock(side_effect=AssertionError("unexpected poll"))
+        if ready:
+            client._response_socket.recv.side_effect = [b"reply", zmq.Again]
+            client._decoder.decode.side_effect = lambda _: {
+                "type": "rpc_result",
+                "rpc_id": client._encoder.encode.call_args.args[0]["rpc_id"],
+                "result": None,
+            }
+            assert await client.collective_rpc_async("check_health", timeout=0) is None
+        else:
+            client._request_socket.send.side_effect = zmq.Again
+            with pytest.raises(TimeoutError):
+                await client.collective_rpc_async("check_health", timeout=0)
+        client._request_socket.send.assert_called_once_with(b"probe", flags=zmq.NOBLOCK)
+        assert not client._pending_rpcs
 
 
 class TestExecutorShutdownCleaner:
@@ -1847,9 +1964,11 @@ class TestMultiprocExecutorWorkerMonitor:
         executor = object.__new__(MultiprocDiffusionExecutor)
         executor._closed = False
         executor._is_failed = False
+        executor._shutdown_lock = threading.Lock()
         executor._failure_callbacks = []
         executor._broadcast_mq = None
         executor._result_mq = None
+        executor._sync_result_buffer = queue.Queue()
         executor._shutdown_cleaner = None
         # Use a no-op so shutdown() doesn't crash on None resources.
         executor._finalizer = weakref.finalize(executor, lambda: None)
@@ -1922,7 +2041,7 @@ class TestStageDiffusionClientProcMonitor:
         client._engine_dead = False
 
         proc = _make_short_lived_process()
-        client._proc_manager = SimpleNamespace(proc=proc)
+        client._proc_manager = SimpleNamespace(proc=proc, bootstrap_spec=None)
 
         client._start_proc_monitor()
         proc.join(5)
@@ -1943,8 +2062,7 @@ class TestDrainResponsesDeathSentinel:
         client._engine_dead = False
         client._shutting_down = False
         client._output_queue = asyncio.Queue()
-        client._rpc_results = {}
-        client._pending_rpcs = set()
+        client._pending_rpcs = {}
         client._response_socket = MagicMock()
         client._decoder = MagicMock()
         return client
@@ -2004,6 +2122,7 @@ def test_engine_close_interrupts_only_ray_before_join(backend):
     engine._unclaimed_async_outputs = {}
     engine._shutdown_output_futures = {}
     engine._request_chunk_states = {}
+    engine._rpc_queue = queue.Queue()
     interrupted = threading.Event()
     engine.executor = MagicMock()
     engine.executor.shutdown.side_effect = interrupted.set

@@ -65,6 +65,7 @@ def executor(request):
     executor._is_failed = False
     executor._result_mq = Mock()
     executor._broadcast_mq = Mock()
+    executor._broadcast_mq_lock = threading.Lock()
     executor.collective_rpc = Mock()
     return executor
 
@@ -290,7 +291,7 @@ def unserializable_extra_args(request):
         return {1: "x", "a": "y"}, TypeError, "not supported between"
     if request.param == "nested_tuple_key":
         return {"custom": {("a", "b"): 1}}, TypeError, "keys must be"
-    circular = {}
+    circular: dict[str, object] = {}
     circular["self"] = circular
     return circular, ValueError, "Circular reference"
 
